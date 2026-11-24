@@ -3,11 +3,12 @@ import { normalizeQuotaResetEvent } from "./reset-events.js";
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 export const WORKLOAD_POLICY = Object.freeze({
-  version: "task-workload-v16", bucketMs: 5 * MINUTE, historyMs: 168 * HOUR,
+  version: "task-workload-v18", bucketMs: 5 * MINUTE, historyMs: 168 * HOUR,
   // currentMs retains the historical unresolved-task lookback; recent display
   // windows must not change task-boundary detection when their lengths change.
   currentMs: 15 * MINUTE, shortTermMs: 15 * MINUTE, trendMs: 60 * MINUTE,
   minimumBins: 9, minimumClassBins: 3, minimumClassMs: MINUTE,
+  minimumForecastWorkMs: 15 * MINUTE,
   comparisonWindowMs: 168 * HOUR,
   comparisonDeadlineUncertaintyMs: 5 * MINUTE,
 });
@@ -492,12 +493,12 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
     if(delta<=0)continue;
     const summary=summaryFor(b);summary.closedIntervals++;summary.observedPp+=delta;
     const ms = measure(a.atMs, b.atMs);
-    const incompleteHistory=!completeUsage(a.atMs,b.atMs);
+    const costs = usageBetween(a.atMs,b.atMs);
+    const incompleteHistory=!completeUsage(a.atMs,b.atMs)||costs.some(u=>u.quotaUnattributed===true);
     const unknown = incompleteHistory||!completeWork(a.atMs,b.atMs);
     if (ms > 0 && !unknown) { actualPp += delta; actualWorkMs += ms; }
     const estimate=forEstimate(a)&&forEstimate(b),inferred=a.planAttribution==='inferred'||b.planAttribution==='inferred';
     if(estimate&&ms>0&&!unknown){estimationPp+=delta;estimationWorkMs+=ms;estimateInferred ||= inferred;}
-    const costs = usageBetween(a.atMs,b.atMs);
     const totalUsd = costs.reduce((s,u) => s+(hasPrice(u) ? u.usd : 0),0);
     const priced = costs.every(hasPrice);
     segmentPriceMissing ||= !priced;
@@ -546,11 +547,15 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
   const workHours = ["heavy","medium","light"].map((level) => {
     const rows = bins.filter((b) => b.level === level && b.actualCovered);
     const ms = rows.reduce((s,b) => s+b.coveredWorkMs,0), pp=rows.reduce((s,b) => s+b.actualPp,0);
-    const rate = ms>0 ? pp/hours(ms) : null;
+    // Classification can use brief bursts. A remaining-hours forecast needs
+    // enough observed work in intervals with an actual quota change.
+    const rate = ms >= WORKLOAD_POLICY.minimumForecastWorkMs ? pp/hours(ms) : null;
     return { level, ratePpPerHour: rate, hours: ratioHours(estimateRemaining,rate), inferred:estimateInferred };
   });
   const overallRate = estimationWorkMs>0 ? estimationPp/hours(estimationWorkMs) : null;
-  workHours.push({ level:"composite", ratePpPerHour: overallRate, hours:ratioHours(estimateRemaining,overallRate), inferred:estimateInferred });
+  const overallHours = estimationWorkMs >= WORKLOAD_POLICY.minimumForecastWorkMs
+    ? ratioHours(estimateRemaining,overallRate) : null;
+  workHours.push({ level:"composite", ratePpPerHour: overallRate, hours:overallHours, inferred:estimateInferred });
   const capacityUsd = finite(capacity?.usd) && capacity.usd>0 ? capacity.usd : null;
   // Recent rates use elapsed hours. Train their independent cuts on complete,
   // non-overlapping 15-minute receipt windows; lifecycle gaps do not define
@@ -572,10 +577,11 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
     const usdRate=finite(candidate)&&candidate>=0?candidate:null;
     const state=usdRate===null?'unknown':'available';
     const inPeriod=estimatePlan===null||estimatePeriod!==null&&start>=estimatePeriod;
-    const converted=inPeriod&&usdRate!==null&&capacityUsd!==null ? 100*usdRate/capacityUsd:null;
+    const quotaComparable = recent.every(u=>u.quotaUnattributed!==true);
+    const converted=inPeriod&&quotaComparable&&usdRate!==null&&capacityUsd!==null ? 100*usdRate/capacityUsd:null;
     const rate=finite(converted)&&converted>=0?converted:null;
     return {windowMinutes:windowMs/MINUTE,state,usdPerHour:usdRate,level:state==='available'?classify(usdRate,recentModel):null,
-      ratePpPerHour:rate,hours:ratioHours(remainingPercent,rate)};
+      ratePpPerHour:rate,hours:ratioHours(estimateRemaining,rate)};
   }
   function recentQuotaTrend(){
     const empty={windowMinutes:WORKLOAD_POLICY.trendMs/MINUTE,state:'unknown',ratePpPerHour:null,usdPerHour:null,level:null,
@@ -681,7 +687,8 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
     if(range&&u.atMs>range[0]&&u.atMs<=range[1])comparisonUsage.push(u);
   }
   const comparisonPriced=comparisonUsage.every(u=>u.priced&&finite(u.usd));
-  const comparisonHistoryComplete=comparisonRanges.every(([from,to])=>completeUsage(from,to));
+  const comparisonHistoryComplete=comparisonRanges.every(([from,to])=>completeUsage(from,to))
+    &&!comparisonUsage.some(u=>u.quotaUnattributed===true);
   const expectedKnown=comparisonPriced||comparisonUsage.some(u=>u.priced&&finite(u.usd));
   const partial=blocked||comparisonConflict||resetGap||resetAmbiguous
     ||identityChanged||comparisonEvidenceError!==null||!comparisonPriced||!comparisonHistoryComplete;

@@ -60,6 +60,13 @@ CI result does not requalify those artifacts or deployments.
 
 ## Evidence boundaries
 
+GPT-6.2 Sol and GPT-6.2 Astra have separate reviewed identities and published
+Standard, Batch, Fast and Ultrafast API-equivalent prices. Requests above 272,000
+input tokens use the long-context rates. The Ultrafast multiplier changes from
+3× to 6× at midnight Pacific time on March 1, 2027. Flex remains unpriced.
+The model recognition revision queues eligible previously unknown records for
+bounded replay. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
+
 The [2026-11-11 final-review repairs](./receipts/2026-11-11-final-review-repairs.md)
 bind export/discard removal to exact native file identity and content, preserve
 dated same-scope workload results on real quota-history read failures, and

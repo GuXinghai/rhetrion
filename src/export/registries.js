@@ -1,6 +1,6 @@
 import { REVIEWED_CODEX_MODEL_IDS } from "@app-usagemonitor/codex-catalog";
-export const LOCAL_EXPORT_REGISTRY_VERSION = "local-export-registry-2026-10-31.1";
-export const LOCAL_EXPORT_REVIEWED_AT = "2026-10-31";
+export const LOCAL_EXPORT_REGISTRY_VERSION = "local-export-registry-2026-11-19.1";
+export const LOCAL_EXPORT_REVIEWED_AT = "2026-11-19";
 
 export const OPENAI_CODEX_MODEL_IDS = REVIEWED_CODEX_MODEL_IDS;
 

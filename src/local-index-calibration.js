@@ -52,6 +52,7 @@ import {
 } from "./weekly-api-intervals.js";
 import { speedApiPrice } from "./speed-api-cost.js";
 import { createLocalRefreshTimer } from "./local-refresh-timing.js";
+import { declaredSharedSshQuota, SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
 
 // ---------------------------------------------------------------------------
 // Layer C over the local index store.
@@ -85,6 +86,7 @@ export async function openLocalIndexCalibrationCorpus({
   endMs,
   limits,
   declaredSpeedBaselines = [],
+  sharedSshQuota = declaredSharedSshQuota(),
   signal = null,
   checkRuntimeMemory = () => {},
   onTiming = null, monotonicClock = undefined,
@@ -109,8 +111,14 @@ export async function openLocalIndexCalibrationCorpus({
     const usageGraceMs = endMs + 5 * 60_000;
     const price = createAccountingPricer();
     let weeklyApiOrigins = new Map();
-    const weeklyApiAccountScopes=new Map(database.prepare("SELECT id,status,scope_local FROM account_scope").all()
+    const accountRows = database.prepare("SELECT id,status,reason,scope_local FROM account_scope").all();
+    const weeklyApiAccountScopes=new Map(accountRows
       .map(row=>[Number(row.id),row.status==='available'&&row.scope_local!==null?Number(row.id):null]));
+    const linkedSshScopes=new Set(accountRows
+      .filter(row=>row.status==="available"&&row.reason==="ssh_weekly_match"&&row.scope_local!==null)
+      .map(row=>Number(row.id)));
+    const sshSources = new Set(database.prepare("SELECT id FROM source WHERE path GLOB ?")
+      .all(SSH_ROLLOUT_SOURCE_PREFIX + "*").map(row => Number(row.id)));
     const planEvidence = calibrationPlanEvidence({ ordered: true, maximum: limits.weeklySnapshots });
     let processed = 0;
     const cadence = async () => {
@@ -455,20 +463,25 @@ export async function openLocalIndexCalibrationCorpus({
       };
       const event = eventProjection(rawEvent, price);
       if (event === null || event.isSpark) return null;
-      event.declaredSpeed = event.speed === "unknown"
+      const ssh = sshSources.has(Number(row.source_id));
+      const sshQuotaUnattributed = ssh && !sharedSshQuota && !linkedSshScopes.has(Number(row.account_scope_id));
+      event.declaredSpeed = event.speed === "unknown" && !ssh
         ? declaredSpeedModeAt(declaredSpeedBaselines, observedMs) ?? "unknown"
         : "unknown";
       const projected = transitionUsageProjection(rawEvent, event);
       const apiPrice=speedApiPrice(event.speedPricingEvent,event.speedPricingComponents,event.priced,
         event.declaredSpeed==='unknown'?'standard':event.declaredSpeed,event.speedPricer);
-      const sessionId=Number(row.session_id),accountScope=weeklyApiAccountScopes.get(Number(row.account_scope_id))??null;
+      const sessionId=Number(row.session_id);
+      // A linked SSH scope is an interval receipt, not a collector account ID.
+      // Unlinked SSH events are handled by sshQuotaUnattributed separately.
+      const accountScope=ssh ? null : weeklyApiAccountScopes.get(Number(row.account_scope_id))??null;
       const apiInfo={apiUsd:apiPrice.totalUsd,apiCoverage:apiPrice.coverageStatus,
         priceCardIds:apiPrice.selectedPriceCardIds??[],
         unknownSpeed:event.speed==='unknown'&&event.declaredSpeed==='unknown'};
       // Process-local metadata only; compact corpus and persisted accounting
       // contracts retain their existing 21 cells.
       Object.defineProperty(projected, "weeklyApiOrigin", { get: () => ({...weeklyApiOrigins.get(sessionId),
-        ...apiInfo,accountScope}) });
+        ...apiInfo,accountScope,sshQuotaUnattributed}) });
       return projected;
     }
     const pageSql = (lowerOperator) => database.prepare(`

@@ -972,6 +972,12 @@ const EXACT_SCALED = Symbol("exactUsdScaledPending");
 // it rather than pricing the row again.
 const PROJECTED_EVENT = Symbol("projectedUsageEvent");
 
+function declaredSpeedFor(raw, speed, baselines, observedMs) {
+  return speed === "unknown" && raw.skipLocalSpeedDeclaration !== true
+    ? declaredSpeedModeAt(baselines, observedMs) ?? "unknown"
+    : "unknown";
+}
+
 // Every numeric monetary margin is a projection of exact decimal evidence.
 // A binary-float fold can cross a six-place half boundary when the same rows
 // are grouped differently. Keep the shared event/group path exact without
@@ -1959,9 +1965,7 @@ export async function buildReplaySafeAccountingPeriod({
       if (observedMs < startMs || observedMs > endMs) return;
       const event = eventProjection(rawEvent, price);
       if (event === null) return;
-      event.declaredSpeed = event.speed === "unknown"
-        ? declaredSpeedModeAt(baselines, observedMs) ?? "unknown"
-        : "unknown";
+      event.declaredSpeed = declaredSpeedFor(rawEvent, event.speed, baselines, observedMs);
       addEvent(period, event);
       acceptedEvents += 1;
       if (acceptedEvents % ACCOUNTING_RSS_CHECK_INTERVAL === 0) {
@@ -2055,9 +2059,7 @@ export async function buildAccountingPeriodAccumulatorsByDay({
     if (observedMs < startMs || observedMs > endMs) return;
     const event = eventProjection(rawEvent, price);
     if (event === null) return;
-    event.declaredSpeed = event.speed === "unknown"
-      ? declaredSpeedModeAt(baselines, observedMs) ?? "unknown"
-      : "unknown";
+    event.declaredSpeed = declaredSpeedFor(rawEvent, event.speed, baselines, observedMs);
     const dayStart = Math.floor(observedMs / 86_400_000) * 86_400_000;
     let period = periods.get(dayStart);
     if (period === undefined) {
@@ -2632,9 +2634,7 @@ export async function buildReplaySafeAccountingCache({
     if (event === undefined) {
       event = eventProjection(rawEvent, price);
       if (event === null) return;
-      event.declaredSpeed = event.speed === "unknown"
-        ? declaredSpeedModeAt(baselines, observedMs) ?? "unknown"
-        : "unknown";
+      event.declaredSpeed = declaredSpeedFor(rawEvent, event.speed, baselines, observedMs);
     }
     addEvent(historyPeriod, event);
     // The windowed consumer already owns days inside [startMs, endMs]; the
@@ -2671,9 +2671,7 @@ export async function buildReplaySafeAccountingCache({
         if (event === null) return;
         // An observed tier always wins, so a declaration is only ever looked
         // up for the turns the rollout log left unobserved.
-        event.declaredSpeed = event.speed === "unknown"
-          ? declaredSpeedModeAt(baselines, observedMs) ?? "unknown"
-          : "unknown";
+        event.declaredSpeed = declaredSpeedFor(rawEvent, event.speed, baselines, observedMs);
         if (Object.isExtensible(rawEvent)) {
           Object.defineProperty(rawEvent, PROJECTED_EVENT, {
             value: event,
@@ -3196,8 +3194,7 @@ export async function projectReplaySafeAccountingTime({ cache, scan, calibration
     if (!Number.isFinite(observedMs) || observedMs < startMs || observedMs > endMs) return;
     const event = eventProjection(raw, price);
     if (event === null) return;
-    event.declaredSpeed = event.speed === "unknown"
-      ? declaredSpeedModeAt(declaredSpeedBaselines, observedMs) ?? "unknown" : "unknown";
+    event.declaredSpeed = declaredSpeedFor(raw, event.speed, declaredSpeedBaselines, observedMs);
     for (const [id, period] of periods) if (observedMs >= starts[id]) addEvent(period, event);
     addTimelineEvent(event.isSpark ? sparkTimeline : timeline, event);
   };
@@ -3411,9 +3408,7 @@ export async function projectReplaySafeAccountingRetainedSlices({
             || observedMs < rescanFromMs || observedMs > endMs) return;
         const event = eventProjection(raw, price);
         if (event === null) return;
-        event.declaredSpeed = event.speed === "unknown"
-          ? declaredSpeedModeAt(declaredSpeedBaselines, observedMs) ?? "unknown"
-          : "unknown";
+        event.declaredSpeed = declaredSpeedFor(raw, event.speed, declaredSpeedBaselines, observedMs);
         addTimelineEvent(event.isSpark ? sparkTimeline : timeline, event);
       },
     }));

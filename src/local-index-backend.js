@@ -1,4 +1,9 @@
 import { existsSync } from "node:fs";
+import { win32 } from "node:path";
+import { REVIEWED_CODEX_MODEL_IDS } from "@app-usagemonitor/codex-catalog";
+import { createSshCodexRolloutReader } from "./platform/index.js";
+import { createLocalIndexSshPoller } from "./local-index-ssh-rollouts.js";
+import { declaredSharedSshQuota } from "./local-index-ssh-identity.js";
 
 import { refreshLocalIndexAccountingCache } from "./local-index-accounting-cache.js";
 import { buildLocalIndexCacheDropThreadLinks } from "./local-index-cache-drop-links.js";
@@ -47,6 +52,35 @@ import { createLocalIndexCompanionProjectionReader } from "./local-index-compani
 
 export const LOCAL_INDEX_BACKEND_VERSION = "local-index-backend-v1";
 
+export function configureLocalIndexSshPolling(environment) {
+  const selected = environment.USAGE_MONITOR_CODEX_SSH_TARGETS;
+  if (!selected) return null;
+  const aliases = [...new Set(selected.split(",").map(value => value.trim()))];
+  if (!win32.isAbsolute(environment.SystemRoot ?? "") || aliases.length > 2
+      || aliases.some(alias => !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u.test(alias))) {
+    throw fixedError("local_index_ssh_configuration_invalid");
+  }
+  const executable = win32.join(environment.SystemRoot, "System32", "OpenSSH", "ssh.exe");
+  const proof = parseSshQuotaObservationProof(environment.USAGE_MONITOR_CODEX_SSH_QUOTA_PROOF);
+  return createLocalIndexSshPoller(aliases.map(alias => ({
+    alias, reader: createSshCodexRolloutReader({ executable, alias, reviewedModelIds: REVIEWED_CODEX_MODEL_IDS, timeoutMs: 5_000 }),
+  })), { quotaProof: proof, sharedSubscription: declaredSharedSshQuota(environment) });
+}
+
+function parseSshQuotaObservationProof(input) {
+  if (!input) return null;
+  try {
+    const proof = JSON.parse(input);
+    if (Object.keys(proof).sort().join(",") !== "fromMs,plan,resetAt,throughMs"
+        || !["pro","prolite","plus"].includes(proof.plan)
+        || ![proof.fromMs,proof.throughMs,proof.resetAt].every(n => Number.isSafeInteger(n) && n > 0)
+        || proof.fromMs >= proof.throughMs || proof.throughMs - proof.fromMs > 2 * 60 * 60_000
+        || proof.throughMs > Date.now() || proof.throughMs >= proof.resetAt * 1000
+        || proof.fromMs < (proof.resetAt - 10080 * 60) * 1000) throw Error();
+    return proof;
+  } catch { throw fixedError("local_index_ssh_quota_proof_invalid"); }
+}
+
 function fixedError(code) {
   const error = new Error(code);
   error.code = code;
@@ -92,6 +126,7 @@ export function createLocalIndexBackend({
   secretFile = null,
   legacyIndexFile = null,
   workerCount = null,
+  sshPoll = null,
   refresh = refreshLocalIndex,
   readOrdinalMap = readLegacyOrdinalMap,
   maintenance = maintainLocalIndex,
@@ -174,6 +209,7 @@ export function createLocalIndexBackend({
       indexFile: file,
       secretFile: requestedSecret ?? secretFile,
       workerCount,
+      ...(sshPoll === null ? {} : { sshPoll }),
       signal,
       onTiming, monotonicClock, onReuseDiagnostic,
       ordinalSeed: legacyOrdinalSeed(file),

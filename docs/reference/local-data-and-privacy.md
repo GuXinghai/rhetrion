@@ -219,6 +219,17 @@ for the selected Codex home's plain `.jsonl` session and archived-session files.
 This diagnostic population spans accounts on this device. It reads timestamps,
 allowlisted model and speed-mode metadata, token counters, and response/turn boundaries to
 reconstruct timing; raw content and raw IDs are never persisted or returned.
+For enrolled SSH sources, the host projects only recognized model and speed
+fields, timing timestamps, numeric token counts and hashed correlations before
+transfer. The performance worker checkpoints projected evidence separately
+from quota accounting. Local rollouts take precedence for a thread found in
+both inventories. The existing timing eligibility rules still apply.
+For a filename-bound SSH fork, only turns reconciled to its own response
+receipts and same-turn model evidence qualify. A speed setting must name the
+same thread. Copied headers and ancestor settings do not carry into this
+evidence. A delayed completion record can retain independently bounded and
+reconciled response speed and first-token timing. Full-turn duration and the
+tool-free fallback still require the original elapsed-time consistency check.
 Compressed-only histories and missing timing remain unavailable.
 
 Page reads renew a 60-second lease. Discovery is capped at 50,000 entries;

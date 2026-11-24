@@ -2,7 +2,8 @@ import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openS
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { RAW_SESSION_UUID } from "./local-index-identity.js";
+import { localDigest, RAW_SESSION_UUID } from "./local-index-identity.js";
+import { isSshRolloutSource, SSH_ROLLOUT_SOURCE_PREFIX, sshRolloutThreadKey } from "./local-index-ssh-identity.js";
 import {
   PAIRING_SCHEMA,
   PAIRING_TRIGGER_SCHEMA,
@@ -68,7 +69,7 @@ export { IMPACT_SCHEMA_VERSION };
 export const EVENT_FLAG_RUNTIME_MODEL = 32;
 // Increment when reviewed identity additions can repair previously unknown
 // models. Only affected sources reparse, with a per-source committed receipt.
-export const LOCAL_INDEX_MODEL_RECOGNITION_VERSION = 2;
+export const LOCAL_INDEX_MODEL_RECOGNITION_VERSION = 3;
 // Names the shared extractor revision it was built with, so a change to the
 // extractor's semantics cannot leave facts that no reparse will replace.
 // test/local-index-refresh.test.js pins the two together.
@@ -91,6 +92,7 @@ export const EVENT_FLAG_STATUS_ONLY = 8;
 export const EVENT_FLAG_RESPONSE_USAGE = 16;
 
 const DIAGNOSTIC_CODES = new Set([
+  "sshLegacyOverlapHeld",
   "malformedWorkRecords",
   "relevantLines", "malformedLines", "malformedTimestamps",
   "malformedAccountingRecords", "malformedUsageRecords",
@@ -909,7 +911,7 @@ export function readPendingModelRecognitionSources(database) {
     JOIN source s ON s.id=u.source_id JOIN model m ON m.id=u.model_id
     LEFT JOIN source_diagnostic v ON v.source_id=s.id AND v.code='modelRecognitionVersion'
     WHERE m.model_id='unknown' AND u.source_offset<=s.scanned_bytes
-      AND COALESCE(v.count,0)<?`).all(LOCAL_INDEX_MODEL_RECOGNITION_VERSION)
+      AND s.path NOT GLOB ? AND COALESCE(v.count,0)<?`).all(SSH_ROLLOUT_SOURCE_PREFIX + "*", LOCAL_INDEX_MODEL_RECOGNITION_VERSION)
     .map(row => Number(row.source_id)));
 }
 
@@ -1008,9 +1010,13 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
   // this transaction-local comparison, deleting its old facts first would let
   // a changed quantity under the same response identity pass unnoticed.
   database.exec('CREATE TEMP TABLE IF NOT EXISTS prior_response_usage(event_key BLOB PRIMARY KEY,u INTEGER,c INTEGER,w INTEGER,o INTEGER,r INTEGER) WITHOUT ROWID');
-  void deviceSalt;
+  const localSessionUuid = database.prepare("SELECT session_uuid FROM session WHERE id=?");
+  const remoteSessionUsage = database.prepare(
+    "SELECT 1 FROM usage_event u JOIN session s ON s.id=u.session_id JOIN source f ON f.id=u.source_id "
+    + "WHERE s.session_local=? AND u.source_offset<=f.scanned_bytes LIMIT 1");
+  const sshOverlap = new Map();
   const statements = {
-    response: database.prepare('SELECT source_id,observed_at_ms at,model_id model,tier_id tier,tier_observed_at_ms tier_at,(flags & 4) assumed,tokens_in_uncached u,tokens_in_cache_read c,tokens_in_cache_write w,tokens_out_combined o,tokens_out_reasoning r FROM usage_event WHERE event_key=? AND (flags & 16)<>0 LIMIT 1'),
+    response: database.prepare('SELECT source_id,observed_at_ms at,model_id model,tier_id tier,tier_observed_at_ms tier_at,(flags & 4) assumed,tokens_in_uncached u,tokens_in_cache_read c,tokens_in_cache_write w,tokens_out_combined o,tokens_out_reasoning r,(SELECT path FROM source WHERE id=source_id) path FROM usage_event WHERE event_key=? AND (flags & 16)<>0 LIMIT 1'),
     priorResponse: database.prepare('SELECT u,c,w,o,r FROM prior_response_usage WHERE event_key=?'),
     preserveResponses: database.prepare('INSERT OR IGNORE INTO prior_response_usage SELECT event_key,tokens_in_uncached,tokens_in_cache_read,tokens_in_cache_write,tokens_out_combined,tokens_out_reasoning FROM usage_event WHERE source_id=? AND source_offset>=? AND source_offset<=(SELECT scanned_bytes FROM source WHERE id=?) AND (flags & 16)<>0'),
     hasUsage: database.prepare('SELECT 1 FROM usage_event WHERE source_id=? AND source_offset=?'),
@@ -1602,9 +1608,10 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
             // A duplicate physical source cannot choose the response's date,
             // model, speed or availability by arrival order. Re-evaluating the
             // canonical source itself remains a versioned, atomic correction.
-            if (active.at !== event.observedAtMs || active.model !== event.modelId
-                || active.tier !== event.tierId || active.tier_at !== (event.tierObservedAtMs ?? null)
-                || active.assumed !== (event.cacheWriteAssumedZero ? EVENT_FLAG_CACHE_WRITE_ASSUMED_ZERO : 0)) {
+            if (active.at !== event.observedAtMs
+                || active.assumed !== (event.cacheWriteAssumedZero ? EVENT_FLAG_CACHE_WRITE_ASSUMED_ZERO : 0)
+                || (!isSshRolloutSource(active.path) && (active.model !== event.modelId
+                  || active.tier !== event.tierId || active.tier_at !== (event.tierObservedAtMs ?? null)))) {
               throw fixedError('codex_response_usage_identity_conflict');
             }
             return 0;
@@ -1628,6 +1635,16 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
       ).changes);
       eventsAdded += changed;
       return changed;
+    },
+    hasSshUsageForLocalSession(sessionId) {
+      if (deviceSalt === null || sessionId === null) return false;
+      if (!sshOverlap.has(sessionId)) {
+        const uuid = localSessionUuid.get(sessionId)?.session_uuid;
+        const overlap = uuid ? remoteSessionUsage.get(
+          localDigest(deviceSalt, "unified-index-ssh-thread", sshRolloutThreadKey(uuid))) !== undefined : false;
+        sshOverlap.set(sessionId, overlap);
+      }
+      return sshOverlap.get(sessionId);
     },
     writeBoundary(boundary) {
       assertTransaction();

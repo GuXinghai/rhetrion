@@ -180,6 +180,7 @@ export interface PriceUsageOptions {
 export const OPENAI_PRICE_EVIDENCE_START_DATE: string;
 export const APP_OFFICIAL_PRICE_CARDS: readonly PriceCard[];
 export const APP_PRICE_REGISTRY_MANIFEST: OfficialPriceRegistryManifest;
+export const APP_INTRADAY_PRICE_CHANGE_TIMES_MS: readonly number[];
 
 export function addUsdStrings(...values: Array<string | number>): DecimalString;
 /** Mix priced USD endpoints, rounding half up at nanodollar precision. */
@@ -231,9 +232,11 @@ export type FastModeModelFamily =
   | "gpt-5" | "gpt-5-mini" | "gpt-5.1" | "gpt-5.1-codex" | "gpt-5.2"
   | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.5"
   | "gpt-5.6-luna" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-6-astra"
-  | "gpt-6-sol" | "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra";
+  | "gpt-6-sol" | "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra"
+  | "gpt-6.2-astra" | "gpt-6.2-sol";
 export type FastModeModelFamilyKey = FastModeModelFamily | "unsupported";
-export type UltrafastModeModelFamily = "gpt-6-astra";
+export type UltrafastModeModelFamily = "gpt-6-astra" | "gpt-6.2-astra" | "gpt-6.2-sol"
+  | "gpt-6.2-astra:ultrafast-list" | "gpt-6.2-sol:ultrafast-list";
 export type SpeedModeModelFamily = FastModeModelFamily | UltrafastModeModelFamily;
 export type SpeedModeModelFamilyKey = SpeedModeModelFamily | "unsupported";
 export type PremiumSpeedMode = "fast" | "ultrafast";

@@ -18,6 +18,8 @@ for dashboard features and settings.
   retain the local subscription model.
 - Incremental refreshes reuse verified local data, revalidate changed sources,
   and count each usage record once.
+- When a Codex update replaces its Microsoft Store installation, quota refresh
+  can rediscover the currently registered package without restarting Rhetrion.
 - Quota observations, estimated remaining work and actual/expected consumption
   have separate coverage. The interface labels stale, partial and unavailable
   results; estimates depend on the available evidence.
@@ -28,6 +30,17 @@ Usage analysis runs offline, and the companion serves the dashboard over
 loopback. Local inputs include Codex session files, thread and project metadata,
 speed configuration, and bounded runtime model evidence. Account and quota
 observations use the Codex app-server.
+
+On Windows, you can opt in to SSH rollout collection by setting
+`USAGE_MONITOR_CODEX_SSH_TARGETS` to up to two comma-separated, existing OpenSSH
+aliases before starting the companion or desktop app. The remote login needs
+Python 3 and non-interactive SSH with a known host key. Supported response
+records enter the same local index as local usage. Remote transcripts stay on
+the host. See the [SSH ingestion plan and coverage limits](docs/plans/2026-11-21-remote-codex-usage.md).
+When the owner confirms the enrolled SSH sources share the profile's local quota
+account, setting `USAGE_MONITOR_CODEX_SSH_QUOTA_ACCOUNT=local` uses that declaration
+for weekly-equivalent and overview calculations. Model and speed evidence still
+come from the source records.
 
 Reports, exports and diagnostics use privacy-filtered projections. Private source
 paths stay in protected local state, including the index and explicitly created

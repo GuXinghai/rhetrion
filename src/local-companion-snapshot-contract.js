@@ -2,6 +2,7 @@ import { types } from "node:util";
 import {
   FAST_MODE_MODEL_FAMILY_KEYS,
   OBSERVED_SPEED_MODE_KEYS,
+  SPEED_MODE_MODEL_FAMILY_KEYS,
 } from "@app-usagemonitor/accounting";
 import { REVIEWED_CODEX_MODEL_IDS } from "@app-usagemonitor/codex-catalog";
 import {
@@ -207,7 +208,7 @@ const pricingCoverage = fields("fullyPricedEvents partiallyPricedEvents unpriced
 const attribution = fields("attributedPseudonymousEvents unattributedEvents");
 const dimension = fields("events totalTokens apiPriceEquivalentUsd");
 const speedWeighting = keyed(OBSERVED_SPEED_MODE_KEYS,
-  keyed(FAST_MODE_MODEL_FAMILY_KEYS, fields("events apiPriceEquivalentUsd")));
+  keyed(SPEED_MODE_MODEL_FAMILY_KEYS, fields("events apiPriceEquivalentUsd")));
 const model = fields("model pricingStatus allowanceTrack apiPriceEquivalentApplicable events totalTokens apiPriceEquivalentUsd", {
   components, componentCosts, pricingCoverage, ...speedFields,
 });
@@ -237,7 +238,7 @@ const fastMode = fields(`unresolvedScenario metricKey metricLabel metricShortLab
   multipliers: keyed(FAST_MODE_MODEL_FAMILY_KEYS, SCALAR),
   multiplierSource: fields("publisher basis statement recordedAt priceRegistryVersion appliesTo observability"),
   appliedMultipliers: keyed([...FAST_MODE_MODEL_FAMILY_KEYS,
-    ...FAST_MODE_MODEL_FAMILY_KEYS.map((key) => `ultrafast:${key}`)], SCALAR),
+    ...SPEED_MODE_MODEL_FAMILY_KEYS.map((key) => `ultrafast:${key}`)], SCALAR),
   coverage: speedCoverage,
   inference: fields("status reasonCode inferredFastWindows appliedToWeighting appliedToWeightingReason referenceWindowCount scoredWindowCount relativeTolerance"),
 });

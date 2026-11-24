@@ -37,6 +37,7 @@ import {
   readCommitSeq,
 } from "./local-index-store.js";
 import { createAccountingPricer } from "./accounting-pricing.js";
+import { SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
 
 // The report read over the local index store.
 //
@@ -144,6 +145,7 @@ export function* iterateLocalIndexUsageGroups(database, {
   boundaryMs = [],
   expandedBuckets = new Set(),
   accounting = false,
+  declaredSpeedBaselines = [],
 } = {}) {
   if (!rollupBasisCurrent(database)) throw fixedError("local_index_rollup_basis_stale");
   const starts = storedContextStarts(database);
@@ -151,6 +153,20 @@ export function* iterateLocalIndexUsageGroups(database, {
   const expanded = new Set(expandedBuckets);
   for (const at of [startMs, endMs, ...boundaryMs]) {
     if (Number.isFinite(at)) expanded.add(bucketOf(at));
+  }
+  // The rollup key has no source identity. Read mixed buckets as individual
+  // receipts only where the local speed declaration could affect their price.
+  const windows = validSpeedWindows(declaredSpeedBaselines);
+  if (windows.length > 0) {
+    const { bucket_ms } = rollupKeyExpressions("u");
+    const remoteBuckets = database.prepare(`SELECT DISTINCT ${bucket_ms} AS bucket_ms
+      FROM usage_event u JOIN source s ON s.id = u.source_id
+      WHERE s.path GLOB ? AND u.source_offset <= s.scanned_bytes
+        AND u.observed_at_ms BETWEEN ? AND ?`);
+    for (const window of windows) {
+      for (const row of remoteBuckets.iterate(SSH_ROLLOUT_SOURCE_PREFIX + "*",
+        Math.max(startMs, window.startMs), Math.min(endMs, window.endMs))) expanded.add(Number(row.bucket_ms));
+    }
   }
   if (accounting) {
     // Flags are not represented in rollup v1. Expand the entire affected
@@ -217,7 +233,8 @@ export function* iterateLocalIndexUsageGroups(database, {
            u.account_scope_id, u.total_input_context, u.tier_observed_at_ms, u.flags,
            u.source_offset, u.event_key, s.source_local, s.source_ordinal, u.tokens_in_uncached,
            u.tokens_in_cache_read, u.tokens_in_cache_write, u.tokens_out_text,
-           u.tokens_out_reasoning, u.tokens_out_combined
+           u.tokens_out_reasoning, u.tokens_out_combined,
+           s.path GLOB '${SSH_ROLLOUT_SOURCE_PREFIX}*' AS ssh_rollout
     FROM usage_event u JOIN source s ON s.id = u.source_id
     WHERE u.observed_at_ms >= ? AND u.observed_at_ms < ? AND u.observed_at_ms <= ?
       AND u.observed_at_ms >= ? AND ${committedPredicate("u")}
@@ -321,11 +338,11 @@ export function readLocalIndexUsage(database, {
   }
 
   let usageEvents = 0;
-  const fold = (record, tier, observedMs, weight) => {
+  const fold = (record, tier, observedMs, weight, ssh) => {
     usageEvents += weight;
     const projection = usageProjection(
       record,
-      safeSpeed(tier.codexSpeedMode) === "unknown"
+      !ssh && safeSpeed(tier.codexSpeedMode) === "unknown"
         ? declaredSpeedModeAt(declaredSpeedBaselines, observedMs) ?? "unknown"
         : "unknown",
       pricer,
@@ -342,11 +359,12 @@ export function readLocalIndexUsage(database, {
     );
   };
 
-  for (const { record, observedMs, eventCount } of iterateLocalIndexUsageGroups(database, {
+  for (const { record, row, observedMs, eventCount } of iterateLocalIndexUsageGroups(database, {
     endMs: futureLimitMs,
     expandedBuckets: expanded,
+    declaredSpeedBaselines,
   })) {
-    fold(record, record.tierSemantics, observedMs, eventCount);
+    fold(record, record.tierSemantics, observedMs, eventCount, row?.ssh_rollout === 1);
   }
 
   const { firstObservedMs, lastObservedMs } = readUsageObservedBounds(database, futureLimitMs);
@@ -878,7 +896,10 @@ export function readLocalIndexCoverage(database) {
         : null;
   };
   const responseUnverifiedPrefixTurns = prefixCount('responseUnverifiedPrefixTurns');
-  const cumulativePrefixUnattributed = prefixCount('cumulativePrefixUnattributed');
+  const heldLegacy = prefixCount("sshLegacyOverlapHeld");
+  const unattributedPrefix = prefixCount("cumulativePrefixUnattributed");
+  const cumulativePrefixUnattributed = heldLegacy > 0
+    ? (unattributedPrefix ?? 0) + heldLegacy : unattributedPrefix;
   return {
     sourceCount: Number(totals.sources),
     sourceBytes: Number(totals.bytes),

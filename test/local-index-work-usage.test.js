@@ -10,6 +10,7 @@ import { readLocalIndexWorkUsage } from "../src/local-index-work-usage.js";
 import { auditWorkRollups } from "../src/local-index-work-rollup.js";
 import { createLocalIndexWriter, openLocalIndexStore } from "../src/local-index-store.js";
 import { createWorkspace } from "./helpers/local-index-facts.js";
+import { normalizeProviderTier } from "../src/providers/codex/logs.js";
 
 const END_MS = Date.parse("2026-09-01T00:00:00.000Z");
 const CORPUS = {
@@ -212,6 +213,29 @@ async function pathFixture(t, options = {}) {
   });
   return { workspace, database, read };
 }
+
+test("project costs keep both Ultrafast tariffs on the Pacific transition day", async t => {
+  const { database, read } = await pathFixture(t);
+  const facts=database.prepare(`SELECT source_id,source_offset FROM usage_event
+    WHERE tokens_in_uncached IS NOT NULL ORDER BY source_id,source_offset LIMIT 2`).all();
+  assert.equal(facts.length,2);
+  const writer=createLocalIndexWriter(database);
+  writer.begin();
+  database.prepare("DELETE FROM usage_event WHERE (source_id,source_offset) NOT IN ((?, ?), (?, ?))")
+    .run(...facts.flatMap(row=>[row.source_id,row.source_offset]));
+  const model=writer.internModel("gpt-6.2-astra","recognized");
+  const tier=writer.internTier(normalizeProviderTier("ultrafast",{billingSurface:"chatgpt_subscription",tierSource:"turn_override"}));
+  const update=database.prepare(`UPDATE usage_event SET observed_at_ms=?,model_id=?,tier_id=?,flags=16,
+    total_input_context=100000,tokens_in_uncached=100000,tokens_in_cache_read=0,tokens_in_cache_write=0,
+    tokens_out_text=NULL,tokens_out_reasoning=0,tokens_out_combined=0 WHERE source_id=? AND source_offset=?`);
+  update.run(Date.parse("2027-03-01T07:59:59.999Z"),model,tier,facts[0].source_id,facts[0].source_offset);
+  update.run(Date.parse("2027-03-01T08:00:00.000Z"),model,tier,facts[1].source_id,facts[1].source_offset);
+  writer.commit();
+  const result=await read({database},{nowMs:Date.parse("2027-03-02T12:00:00Z")});
+  const whole=result.periods.all;
+  const scoped=whole.snapshots[whole.scopes[0].id];
+  assert.ok(Math.abs(scoped.cells.reduce((sum,cell)=>sum+Number(cell.costUsdExact??0),0)-7.2)<1e-10);
+});
 
 test("work source paths batch requested UUIDs case-insensitively without changing path selection", async t => {
   const { database, read } = await pathFixture(t, { files: 260, events: 520 });

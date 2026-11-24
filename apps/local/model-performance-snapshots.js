@@ -38,6 +38,8 @@ export const MODEL_PERFORMANCE_MAX_WINDOWS = MODEL_PERFORMANCE_PERIODS.length * 
 export const modelPerformanceSnapshotKey = (period, speedMode) => `${period}:${speedMode}`;
 const DAY = 86_400_000;
 const MODEL_NAMES = Object.freeze({
+  'gpt-6.2-astra': 'GPT-6.2 Astra',
+  'gpt-6.2-sol': 'GPT-6.2 Sol',
   'gpt-6.1-sol': 'GPT-6.1 Sol',
   'gpt-6.1-terra': 'GPT-6.1 Terra',
   'gpt-6-luna': 'GPT-6 Luna', 'gpt-6-sol': 'GPT-6 Sol',

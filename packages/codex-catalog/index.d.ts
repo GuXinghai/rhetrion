@@ -47,7 +47,9 @@ export type ReviewedCodexModelId =
   | "gpt-6.1-astra"
   | "gpt-6.1-sol"
   | "gpt-5.1-codex-max"
-  | "gpt-6.1-terra";
+  | "gpt-6.1-terra"
+  | "gpt-6.2-sol"
+  | "gpt-6.2-astra";
 
 export interface ReviewedModelIdentity {
   readonly id: ReviewedCodexModelId;
@@ -57,7 +59,7 @@ export interface ReviewedModelIdentity {
   readonly pricingStatus: "published" | "assumed_alias" | "unpriced";
   readonly priceModelId: ReviewedCodexModelId | null;
 }
-export const REVIEWED_MODEL_CATALOG_VERSION: "reviewed-model-catalog-2026-10-28.1";
+export const REVIEWED_MODEL_CATALOG_VERSION: "reviewed-model-catalog-2026-11-19.1";
 export const REVIEWED_MODEL_CATALOG: readonly ReviewedModelIdentity[];
 export const REVIEWED_CODEX_MODEL_IDS: readonly ReviewedCodexModelId[];
 export function reviewedModelIdentity(value: unknown): ReviewedModelIdentity | null;

@@ -189,7 +189,8 @@ export {
 export { createWorkUsageProjectResolver, createCodexWorkUsageProjectResolver, normalizeWorkUsageRepositoryOrigin } from "./work-usage-projects.js";
 export { readCodexLocalProjectMemberships } from "./local-codex-projects.js";
 
-export { openTimingStore, ingestTimingFile, timingReport, readTimingRows } from './inference-timing-store.js';
+export { openTimingStore, ingestTimingFile, ingestSshTimingSource, timingReport, readTimingRows } from './inference-timing-store.js';
 export { forEachRolloutLine, ROLLOUT_LINE_BYTES } from './rollout-line-reader.js';
 export { readCodexRuntimeLogBatch } from './codex-runtime-log-reader.js';
 export { createOwnerOnlyAtomicFilePublisher } from "./owner-only-atomic-file-storage.js";
+export { createSshCodexRolloutReader } from "./ssh-codex-rollout-reader.js";

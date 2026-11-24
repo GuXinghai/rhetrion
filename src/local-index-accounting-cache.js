@@ -5,6 +5,7 @@ import {
 import { describeLocalIndexGeneration } from "./local-index-companion-source.js";
 import { openLocalIndexCalibrationCorpus } from "./local-index-calibration.js";
 import { iterateLocalIndexUsageGroups, readLocalIndexReportMetadata } from "./local-index-report.js";
+import { SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
 import {
   EVENT_FLAG_CACHE_WRITE_ASSUMED_ZERO,
   EVENT_FLAG_PARTIAL,
@@ -198,7 +199,7 @@ export function createLocalIndexAccountingScan({
                  u.total_input_context, u.flags,
                  u.tokens_in_uncached, u.tokens_in_cache_read, u.tokens_in_cache_write,
                  u.tokens_out_text, u.tokens_out_reasoning, u.tokens_out_combined,
-                 s.source_local, s.source_ordinal,
+                 s.source_local, s.source_ordinal, s.path GLOB '${SSH_ROLLOUT_SOURCE_PREFIX}*' AS ssh_rollout,
                  m.model_id,
                  t.billing_surface, t.codex_speed_mode, t.api_service_tier, t.tier_source,
                  c.surface, c.thread_source, c.agent_scope, c.lineage_disposition
@@ -224,6 +225,7 @@ export function createLocalIndexAccountingScan({
         ]);
         const groups = grouped ? iterateLocalIndexUsageGroups(database, {
           startMs: scanStartMs, endMs: scanEndMs, accounting: true,
+          declaredSpeedBaselines,
           boundaryMs: [startMs, endMs, history?.startMs, history?.endMs,
             ...usageBoundaryMs, ...speedBoundaries],
         }) : null;
@@ -303,6 +305,7 @@ export function createLocalIndexAccountingScan({
           const usage = {
             timestamp,
             timestampMs: observedAtMs,
+            ...(row.ssh_rollout === 1 ? { skipLocalSpeedDeclaration: true } : {}),
             model: row.model_id,
             components: usageComponents,
             componentAvailability,

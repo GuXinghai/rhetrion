@@ -18,12 +18,20 @@ import {
   speedModeModelFamilyKey,
   summarizeQuotaWeightedAccounting,
 } from "@app-usagemonitor/accounting";
+import { safeSpeedWeighting } from "../src/local-companion-usage-model.js";
 
 const EVENT_TIME = "2026-09-29T00:00:00.000Z";
 const EVIDENCE = { eventTime: EVENT_TIME, totalInputContextTokens: 272_000 };
 const ULTRAFAST_CARDS = APP_OFFICIAL_PRICE_CARDS.filter(
-  (card) => card.provider === "openai" && card.service_tier === "ultrafast",
+  (card) => card.model === "gpt-6-astra" && card.service_tier === "ultrafast",
 );
+const EXPECTED_ULTRAFAST_MULTIPLIERS = {
+  "gpt-6-astra": 6,
+  "gpt-6.2-astra": 3,
+  "gpt-6.2-astra:ultrafast-list": 6,
+  "gpt-6.2-sol": 3,
+  "gpt-6.2-sol:ultrafast-list": 6,
+};
 
 function crossing(cells) {
   const value = emptySpeedWeightingCrossing();
@@ -33,13 +41,13 @@ function crossing(cells) {
   return value;
 }
 
-test("generic API multipliers retain Fast prices and publish only Astra Ultrafast", () => {
+test("generic API multipliers retain Fast prices and distinguish Ultrafast price epochs", () => {
   assert.equal(SPEED_MODE_API_MULTIPLIERS.fast, FAST_MODE_QUOTA_MULTIPLIERS);
-  assert.deepEqual(SPEED_MODE_API_MULTIPLIERS.ultrafast, { "gpt-6-astra": 6 });
+  assert.deepEqual(SPEED_MODE_API_MULTIPLIERS.ultrafast, EXPECTED_ULTRAFAST_MULTIPLIERS);
   assert.ok(Object.isFrozen(SPEED_MODE_API_MULTIPLIERS));
   assert.ok(Object.isFrozen(SPEED_MODE_API_MULTIPLIERS.ultrafast));
   assert.deepEqual(deriveSpeedModeApiRatiosFromRegistry("fast"), FAST_MODE_QUOTA_MULTIPLIERS);
-  assert.deepEqual(deriveSpeedModeApiRatiosFromRegistry("ultrafast"), { "gpt-6-astra": 6 });
+  assert.deepEqual(deriveSpeedModeApiRatiosFromRegistry("ultrafast"), EXPECTED_ULTRAFAST_MULTIPLIERS);
   assert.throws(() => deriveSpeedModeApiRatiosFromRegistry("invented"), /Unsupported API speed mode/u);
   assert.deepEqual(OBSERVED_SPEED_MODE_KEYS, ["standard", "fast", "ultrafast", "unknown"]);
   assert.deepEqual(Object.keys(emptySpeedWeightingCrossing().ultrafast), SPEED_MODE_MODEL_FAMILY_KEYS);
@@ -54,6 +62,25 @@ test("generic API multipliers retain Fast prices and publish only Astra Ultrafas
   assert.equal(speedModeApiMultiplier("gpt-6-astra", "unknown", EVIDENCE), null);
   assert.equal(speedModeApiMultiplier("gpt-6-astra", "invented", EVIDENCE), null);
   assert.equal(speedModeModelFamilyKey("gpt-6-astra", "invented", EVIDENCE), "unsupported");
+});
+
+test("GPT-6.2 Ultrafast weights events on opposite sides of the Pacific cutoff independently", () => {
+  for (const model of ["gpt-6.2-astra", "gpt-6.2-sol"]) {
+    const promotion = { ...EVIDENCE, eventTime: "2027-03-01T07:59:59.999Z" };
+    const list = { ...EVIDENCE, eventTime: "2027-03-01T08:00:00.000Z" };
+    const promotionFamily = speedModeModelFamilyKey(model, "ultrafast", promotion);
+    const listFamily = speedModeModelFamilyKey(model, "ultrafast", list);
+    assert.equal(promotionFamily, model);
+    assert.equal(listFamily, `${model}:ultrafast-list`);
+    assert.equal(speedModeApiMultiplier(model, "ultrafast", promotion), 3);
+    assert.equal(speedModeApiMultiplier(model, "ultrafast", list), 6);
+    assert.equal(speedModeApiMultiplier(model, "ultrafast"), null);
+    const summary = summarizeQuotaWeightedAccounting({ speedWeighting: safeSpeedWeighting(crossing([
+      ["ultrafast", promotionFamily, 1, 5],
+      ["ultrafast", listFamily, 1, 5],
+    ])) });
+    assert.equal(summary.quotaWeightedApiPriceEquivalentUsd, 45);
+  }
 });
 
 test("every eligible Ultrafast card equals six times the exact Standard component cost", () => {

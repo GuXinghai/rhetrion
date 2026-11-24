@@ -43,8 +43,8 @@ function legacyFixture() {
   return [x[0], count(0, 1000, 10), x[1], x[2], x[3], output(1000), x[5],
     count(201000, 1100, 100), x[6], output(202000), count(202000, 1200, 100), x[8]];
 }
-function parse(rows) {
-  const result = []; const parser = createParser(key, null, t => result.push(t));
+function parse(rows, options) {
+  const result = []; const parser = createParser(key, null, t => result.push(t), options);
   rows.forEach((r, i) => parser.line(Buffer.from(JSON.stringify(r)), i + 1, false));
   return { result, parser };
 }
@@ -68,6 +68,26 @@ test('TTFT stays independent and missing TTFT does not become zero', () => {
   const x = fixture(); x.splice(3, 1); assert.equal(parse(x).result[0].ttft, 100);
   const y = fixture(); delete y.at(-1).payload.time_to_first_token_ms;
   assert.equal(parse(y).result[0].ttft, null); assert.equal(parse(y).result[0].duration, 2000);
+});
+test('a delayed task-complete log retains reconciled response measurements without validating full-turn duration', () => {
+  const x=fixture();
+  x.at(-1).timestamp=new Date(BASE+262000).toISOString();
+  const [t]=parse(x).result;
+  assert.equal(t.turn_duration,null);
+  assert.equal(t.sample_duration,2000);
+  assert.equal(t.sample_tokens,200);
+  assert.equal(t.ttft,100);
+
+  const impossible=structuredClone(x);
+  impossible.at(-1).payload.time_to_first_token_ms=1200;
+  assert.equal(parse(impossible).result[0].ttft,null);
+  const wrongOrder=structuredClone(x);
+  wrongOrder.at(-1).timestamp=new Date(BASE+200000).toISOString();
+  assert.equal(parse(wrongOrder).result[0].sample_method,null);
+  const duplicate=structuredClone(x);
+  duplicate.splice(2,0,structuredClone(duplicate[1]));
+  assert.equal(parse(duplicate).result[0].sample_method,null);
+  assert.equal(parse(duplicate).result[0].ttft,null);
 });
 test('partial receipt coverage retains only the matching response numerator and duration', () => {
   const x = fixture(); x.splice(3, 1);
@@ -170,6 +190,30 @@ test('forks are excluded and retained fields contain no raw identities or item c
   const y = fixture(); y[3].payload.item.text = 'PRIVATE_SENTINEL';
   const { result, parser } = parse(y);
   assert.doesNotMatch(JSON.stringify({ result, state: parser.state() }), /PRIVATE_SENTINEL|synthetic-session|synthetic-turn|response-one/);
+});
+test('a bound SSH fork needs own response evidence, same-turn model and own speed settings', () => {
+  const x=fixture();
+  Object.assign(x[0].payload,{forked_from_id:'synthetic-parent',ssh_source_owner:true});
+  x.splice(1,0,rec(0,'session_meta',{id:'synthetic-parent',ssh_source_owner:false}),
+    event(0,'thread_settings_applied',{thread_id:'synthetic-parent',thread_settings:{service_tier:'fast'}}),
+    event(0,'thread_settings_applied',{thread_id:'synthetic-session',thread_settings:{service_tier:'default'}}));
+  const options={boundSshSource:true};
+  assert.equal(parse(x).result.length,0,'raw local input cannot self-authorize a fork');
+  const [verified]=parse(x,options).result;
+  assert.equal(verified.sample_tokens,200);
+  assert.equal(verified.speed_mode,'standard');
+  assert.equal(verified.ttft,100);
+  const unbound=structuredClone(x);
+  unbound[0].payload.ssh_source_owner=false;
+  assert.equal(parse(unbound,options).result.length,0);
+  const inherited=structuredClone(x);
+  inherited.splice(3,1);
+  assert.equal(parse(inherited,options).result[0].speed_mode,'unknown');
+  const mismatched=structuredClone(x);
+  mismatched.find(record=>record.type==='token_usage_record').payload.thread_id='synthetic-parent';
+  assert.equal(parse(mismatched,options).result.length,0);
+  const noModel=x.filter(record=>record.type!=='turn_context');
+  assert.equal(parse(noModel,options).result.length,0);
 });
 async function setup(t) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'timing-test-'));

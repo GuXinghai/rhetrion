@@ -26,7 +26,7 @@
     {
       "schemaName": "compatibility.schema.json",
       "schemaId": "https://app-usagemonitor.local/schemas/local-export-v1/compatibility.schema.json",
-      "schemaSha256": "faa17358c162c14c42db4107d15644ffb95b8f643340837073613d8a8d6b541f",
+      "schemaSha256": "d9b9a2abdbd5ac7c70bfe5205bdc066d5a28a92a6ae0ccdbd94e62705925f189",
       "propertyCount": 44
     },
     {
@@ -44,7 +44,7 @@
     {
       "schemaName": "usage-event.schema.json",
       "schemaId": "https://app-usagemonitor.local/schemas/local-export-v1/usage-event.schema.json",
-      "schemaSha256": "4f5f1c9b9246611af73515d31b77557cb765183b2dcab801a67ed5ef7cd3a4b8",
+      "schemaSha256": "6ea7eb7563357d792328604c41697becfdfa0d658cda64ee8c4e8fbbc1fff272",
       "propertyCount": 40
     }
   ],

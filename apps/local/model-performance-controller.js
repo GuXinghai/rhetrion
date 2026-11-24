@@ -11,6 +11,7 @@ import { createModelPerformanceSnapshotStore, isCompleteModelPerformanceSnapshot
   MODEL_PERFORMANCE_DIAGNOSTICS } from './model-performance-snapshots.js';
 
 export function createModelPerformanceController({ directory, codexHome,
+  sshTargets, sshSystemRoot,
   idleMs = 60_000, snapshotNow = () => Date.now(), snapshotWriteIntervalMs = 60 * 60 * 1_000,
   workerFactory = options => new Worker(new URL('./model-performance-worker.js', import.meta.url), options),
   snapshotStoreFactory = options => createModelPerformanceSnapshotStore(options), onSettled = () => {} }) {
@@ -133,7 +134,8 @@ export function createModelPerformanceController({ directory, codexHome,
     if (closed || worker || stopping || Date.now() - failedAt < 60_000) return;
     try {
       const current = workerFactory({ workerData: { modelPerformance: true,
-        directory: workerDirectory, timingRoot, codexHome },
+        directory: workerDirectory, timingRoot, codexHome,
+        ...(sshTargets ? { sshTargets, sshSystemRoot } : {}) },
         resourceLimits: { maxOldGenerationSizeMb: 128 } });
       worker = current;
       for (const [period, value] of settled) cache.set(period, { ...value, collecting: true, historyProgress: null });

@@ -12,6 +12,8 @@ export {
   sanitizePlanType,
 } from "./account-scope.js";
 
+export { diffCodexThreadUsage, isCodexThreadUsageProjection, isCodexThreadUsageSeriesKey } from "./thread-usage.js";
+
 export {
   CodexAppServerClient,
   CodexAppServerError,

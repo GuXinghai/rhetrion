@@ -2,7 +2,7 @@ import { speedApiPrice, addSpeedApiCost, speedApiCostSummary } from "./speed-api
 import { ExactUsdSum, projectRecordedTokenComponents } from "./reporting/index.js";
 import {
   emptySpeedWeightingCrossing,
-  FAST_MODE_MODEL_FAMILY_KEYS,
+  SPEED_MODE_MODEL_FAMILY_KEYS,
   speedModeModelFamilyKey,
   OBSERVED_SPEED_MODE_KEYS,
   priceCodexUsageEvent,
@@ -444,7 +444,7 @@ function finalizeSpeedWeighting(crossing) {
 export function safeSpeedWeighting(value) {
   const crossing = emptySpeedWeightingCrossing();
   for (const speed of OBSERVED_SPEED_MODE_KEYS) {
-    for (const family of FAST_MODE_MODEL_FAMILY_KEYS) {
+    for (const family of SPEED_MODE_MODEL_FAMILY_KEYS) {
       const cell = value?.[speed]?.[family];
       crossing[speed][family] = {
         events: Number.isSafeInteger(cell?.events) && cell.events >= 0

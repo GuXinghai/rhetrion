@@ -1,12 +1,14 @@
 // Reviewed provider price evidence shared by local and edge accounting adapters.
-export const APP_PRICE_REGISTRY_OBSERVED_AT = "2026-10-27T17:58:54Z";
+export const APP_PRICE_REGISTRY_OBSERVED_AT = "2026-11-19T12:53:04Z";
 // First official-page review. This is the review boundary, not a lower bound
 // on the reviewed model rates: recognized OpenAI/Codex events before this date
 // remain priceable unless a card has an explicit vendor-effective boundary.
 const OPENAI_FIRST_OBSERVED_DATE = "2026-07-26";
 export const OPENAI_PRICE_EVIDENCE_START_DATE = OPENAI_FIRST_OBSERVED_DATE;
 const PER_MILLION = "1000000";
-export const APP_PRICE_REGISTRY_VERSION = "app-official-api-prices-v0.12";
+const GPT62_ULTRAFAST_LIST_PRICE_START = Date.parse("2027-03-01T08:00:00Z");
+export const APP_INTRADAY_PRICE_CHANGE_TIMES_MS = Object.freeze([GPT62_ULTRAFAST_LIST_PRICE_START]);
+export const APP_PRICE_REGISTRY_VERSION = "app-official-api-prices-v0.13";
 
 export const OFFICIAL_PRICE_SOURCE_URLS = Object.freeze({
   openai: "https://developers.openai.com/api/docs/pricing",
@@ -96,14 +98,51 @@ const SOURCE_DEFINITIONS = Object.freeze({
     provider: "openai",
     name: "openai-official-terra61-api-pricing",
     url: "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
-    observedAt: APP_PRICE_REGISTRY_OBSERVED_AT,
+    observedAt: "2026-10-27T17:58:54Z",
     evidenceVersion: "openai-terra61-api-pricing-reviewed-2026-10-28",
     evidenceUrls: Object.freeze([
       OFFICIAL_PRICE_SOURCE_URLS.openai,
       "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
     ]),
   }),
+  openaiGpt62: Object.freeze({
+    provider: "openai",
+    name: "openai-official-gpt62-api-pricing",
+    url: OFFICIAL_PRICE_SOURCE_URLS.openai,
+    observedAt: APP_PRICE_REGISTRY_OBSERVED_AT,
+    evidenceVersion: "openai-gpt62-api-pricing-reviewed-2026-11-19",
+    evidenceUrls: Object.freeze([
+      OFFICIAL_PRICE_SOURCE_URLS.openai,
+      "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+      "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+    ]),
+  }),
 });
+
+// Short and long rates from the published Standard, Batch, Fast and Ultrafast
+// tables. Cache write prices follow the existing 30-minute cache component.
+const OPENAI_GPT62_ROWS = Object.freeze([
+  ["gpt-6.2-astra", "standard", "8", "0.4", "10", "40", "short"],
+  ["gpt-6.2-astra", "standard", "16", "0.8", "20", "60", "long"],
+  ["gpt-6.2-astra", "batch", "4", "0.2", "5", "20", "short"],
+  ["gpt-6.2-astra", "batch", "8", "0.4", "10", "30", "long"],
+  ["gpt-6.2-astra", "priority", "16", "0.8", "20", "80", "short"],
+  ["gpt-6.2-astra", "priority", "32", "1.6", "40", "120", "long"],
+  ["gpt-6.2-astra", "ultrafast", "24", "1.2", "30", "120", "short", "through-2027-02-28"],
+  ["gpt-6.2-astra", "ultrafast", "48", "2.4", "60", "180", "long", "through-2027-02-28"],
+  ["gpt-6.2-astra", "ultrafast", "48", "2.4", "60", "240", "short", "from-2027-03-01"],
+  ["gpt-6.2-astra", "ultrafast", "96", "4.8", "120", "360", "long", "from-2027-03-01"],
+  ["gpt-6.2-sol", "standard", "2", "0.1", "2.5", "10", "short"],
+  ["gpt-6.2-sol", "standard", "4", "0.2", "5", "15", "long"],
+  ["gpt-6.2-sol", "batch", "1", "0.05", "1.25", "5", "short"],
+  ["gpt-6.2-sol", "batch", "2", "0.1", "2.5", "7.5", "long"],
+  ["gpt-6.2-sol", "priority", "4", "0.2", "5", "20", "short"],
+  ["gpt-6.2-sol", "priority", "8", "0.4", "10", "30", "long"],
+  ["gpt-6.2-sol", "ultrafast", "6", "0.3", "7.5", "30", "short", "through-2027-02-28"],
+  ["gpt-6.2-sol", "ultrafast", "12", "0.6", "15", "45", "long", "through-2027-02-28"],
+  ["gpt-6.2-sol", "ultrafast", "12", "0.6", "15", "60", "short", "from-2027-03-01"],
+  ["gpt-6.2-sol", "ultrafast", "24", "1.2", "30", "90", "long", "from-2027-03-01"],
+]);
 
 // Review date is provenance, not an invented vendor launch/effective date.
 // No Ultrafast card is published for Terra; leave that pair unpriced.
@@ -378,6 +417,7 @@ export const NORMALIZED_PRICE_EVIDENCE_ROWS = deepFreeze({
   openaiSol61Ultrafast: [OPENAI_SOL61_ULTRAFAST_ROWS],
   openaiCodexMax: [OPENAI_CODEX_MAX_ROWS],
   openaiTerra61: [OPENAI_TERRA61_ROWS],
+  openaiGpt62: [OPENAI_GPT62_ROWS],
 });
 
 // These hashes are generated from the normalized reviewed rows during an
@@ -390,6 +430,7 @@ const EVIDENCE_HASHES = Object.freeze({
   openaiSol61Ultrafast: "aaba22387dcf21551b86be6abe7ffea6d88a33447fa46e91b442f5d6ef265687",
   openaiCodexMax: "10328a483af5fdbc38f39789a9126fc5308835dca6a1443f25d2c396143f9024",
   openaiTerra61: "678660ea125150541117ec83f93cbbb45671bec0c88a8976c7b5f28cebc815b5",
+  openaiGpt62: "15da05fd4d82924a511e491c9464f1531899359dcbf368814dab4cfb8d2c91e4",
 });
 
 function component(usageComponent, amount, conditions) {
@@ -507,9 +548,25 @@ const OPENAI_ALIAS_ASSUMPTIONS = Object.freeze({
     "Work Mode routing alias for gpt-5.6-sol; the picker describes it as a routing alias, so it is billed at the gpt-5.6-sol rates and is not listed separately on the official pricing page.",
 });
 
+function isGpt62(model) {
+  return model === "gpt-6.2-astra" || model === "gpt-6.2-sol";
+}
+
+// RunCost selects on a calendar date. On the one UTC day that straddles
+// the transition, map events before Pacific midnight to the promotional date.
+export function gpt62UltrafastPriceDate(model, tier, instant, priceCards = null) {
+  if (tier === "ultrafast" && isGpt62(model) && instant?.startsWith("2027-03-01T")
+      && Date.parse(instant) < GPT62_ULTRAFAST_LIST_PRICE_START
+      && (priceCards === null || priceCards.some((card) => card?.model === model
+        && card.service_tier === tier && card.source?.version === SOURCE_DEFINITIONS.openaiGpt62.evidenceVersion))) {
+    return "2027-02-28";
+  }
+  return null;
+}
+
 function hasStrictAbove272KBoundary(model) {
   return model === "gpt-6-astra" || model === "gpt-6-sol" || model === "gpt-6-luna"
-    || model === "gpt-6.1-sol" || model === "gpt-6.1-terra";
+    || model === "gpt-6.1-sol" || model === "gpt-6.1-terra" || isGpt62(model);
 }
 
 function openAiCard([model, tier, input, cacheRead, cacheWrite, output, contextBand = null, period = null]) {
@@ -517,8 +574,9 @@ function openAiCard([model, tier, input, cacheRead, cacheWrite, output, contextB
   const isSolLuna = model === "gpt-6-sol" || model === "gpt-6-luna";
   const isSol61 = model === "gpt-6.1-sol";
   const isTerra61 = model === "gpt-6.1-terra";
+  const is62 = isGpt62(model);
   const strictAbove272K = hasStrictAbove272KBoundary(model);
-  const sourceKey = isTerra61 ? "openaiTerra61" : model === "gpt-5.1-codex-max" ? "openaiCodexMax"
+  const sourceKey = is62 ? "openaiGpt62" : isTerra61 ? "openaiTerra61" : model === "gpt-5.1-codex-max" ? "openaiCodexMax"
     : isSol61 || (isAstra && tier === "ultrafast")
     ? "openaiSol61Ultrafast"
     : isAstra ? "openaiAstra" : isSolLuna ? "openaiSolLuna" : "openai";
@@ -552,6 +610,8 @@ function openAiCard([model, tier, input, cacheRead, cacheWrite, output, contextB
       pricing_basis: "official_api_price_not_subscription_allowance",
       api_service_tier: tier,
       subscription_speed_tier: null,
+      ...(is62 && tier === "ultrafast" && period === "from-2027-03-01"
+        ? { speed_weighting_family: `${model}:ultrafast-list` } : {}),
       total_input_context_band: contextBand,
       provenance: provenance(sourceKey, validity),
       ...(aliases ? {
@@ -560,7 +620,9 @@ function openAiCard([model, tier, input, cacheRead, cacheWrite, output, contextB
         ),
       } : {}),
       ...(contextBand ? {
-        coverage_note: isAstra
+        coverage_note: is62
+          ? "GPT-6.2 short-context prices apply through 272,000 total request input tokens; above 272,000, long prices apply to the entire request."
+          : isAstra
           ? "Astra short-context prices apply through 272,000 total request input tokens; above 272,000, long prices apply to the entire request."
           : isTerra61
           ? "GPT-6.1 Terra short-context prices apply through 272,000 total request input tokens; above 272,000, long prices apply to the entire request."
@@ -607,6 +669,7 @@ export const OPENAI_OFFICIAL_PRICE_CARDS = deepFreeze([
   ...OPENAI_SOL61_ULTRAFAST_ROWS,
   ...OPENAI_CODEX_MAX_ROWS,
   ...OPENAI_TERRA61_ROWS,
+  ...OPENAI_GPT62_ROWS,
 ].map(openAiCard));
 export const PROVIDER_TOOL_PRICE_CARDS = deepFreeze([
   providerToolCard("openai", "openai-provider-tools", OPENAI_TOOL_ROWS),
@@ -617,7 +680,7 @@ export const APP_OFFICIAL_PRICE_CARDS = deepFreeze([
 ]);
 
 export const APP_PRICE_REGISTRY_SHA256 =
-  "3a7ebcf503e482f879ebca6097bfc9dc66ad8650304ee54b20076713917a1c0b";
+  "6169141f3235887bcbb406f49e545a6ec8394d2d17e6a21d6828a3ca5a659930";
 
 export const APP_PRICE_REGISTRY_MANIFEST = deepFreeze({
   version: APP_PRICE_REGISTRY_VERSION,

@@ -792,7 +792,10 @@ export function blendedCompositionCapacityUsd(
 export interface WorkInterval { startMs: number; endMs: number }
 /** Ancestors are the complete validated session chain; incomplete or cyclic evidence cannot prove ownership. */
 export interface WorkLifecycleEvent { key: string; session: string; kind: "start" | "complete" | "abort"; atMs: number; durationMs?: number | null; ancestors?: string[] }
-export interface WorkUsageEvent { session: string; atMs: number; usd: number | null; priced: boolean }
+export interface WorkUsageEvent {
+  session: string; atMs: number; usd: number | null; priced: boolean;
+  quotaUnattributed?: boolean;
+}
 export interface WorkQuotaObservation { atMs: number; usedPercent: number; resetKey: string;
   resetAtMs?: number; planType?: string; limitId?: string; accountKey?: string | null; direct?: boolean;
   /** Stable local collector order for distinct completed reads at the same timestamp. */
@@ -859,7 +862,7 @@ export interface WorkloadResult {
 }
 export const WORKLOAD_POLICY: Readonly<{ version: string; bucketMs: number; historyMs: number; currentMs: number;
   shortTermMs: number; trendMs: number;
-  minimumBins: number; minimumClassBins: number; minimumClassMs: number;
+  minimumBins: number; minimumClassBins: number; minimumClassMs: number; minimumForecastWorkMs: number;
   comparisonWindowMs: number; comparisonDeadlineUncertaintyMs: number }>;
 export function unionWorkIntervals(intervals: readonly WorkInterval[], fromMs: number, toMs: number): WorkInterval[];
 export function taskWorkIntervals(events: readonly WorkLifecycleEvent[], options: Pick<WorkloadInput,"nowMs" | "liveSinceMs" | "sourceFresh" | "usage">): {

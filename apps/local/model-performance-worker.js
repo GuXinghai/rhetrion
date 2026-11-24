@@ -1,11 +1,14 @@
 import { parentPort, workerData, isMainThread } from 'node:worker_threads';
 import { opendir, lstat, mkdir, realpath } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, win32 } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { MODEL_PERFORMANCE_MAX_WINDOWS, MODEL_PERFORMANCE_SOURCE_DIAGNOSTICS } from './model-performance-snapshots.js';
-import { openTimingStore, ingestTimingFile, readTimingRows, createCompressedTimingReader, timingLogicalSourcePath } from '../../src/platform/index.js';
+import { openTimingStore, ingestTimingFile, ingestSshTimingSource, readTimingRows, createCompressedTimingReader,
+  createSshCodexRolloutReader, timingLogicalSourcePath } from '../../src/platform/index.js';
 import { createModelPerformanceContext } from '../../src/application/index.js';
+import { sshRolloutThreadKey } from '../../src/local-index-ssh-identity.js';
+import { REVIEWED_CODEX_MODEL_IDS } from '@app-usagemonitor/codex-catalog';
 
 // The Windows native SQLite guard retains the two nearest parent-directory
 // handles with delete sharing disabled. A nested supplemental store would
@@ -22,6 +25,7 @@ export function modelPerformanceSupplementDirectory({ directory, timingRoot, pla
 
 const PERFORMANCE_DAY = /^\d{4}-\d{2}-\d{2}$/u;
 const PERFORMANCE_PROVIDER = 'openai_codex';
+const ROLLOUT_SESSION = /-(\p{ASCII_Hex_Digit}{8}(?:-\p{ASCII_Hex_Digit}{4}){3}-\p{ASCII_Hex_Digit}{12})(?:_\p{ASCII_Hex_Digit}{8}(?:-\p{ASCII_Hex_Digit}{4}){3}-\p{ASCII_Hex_Digit}{12})?\.jsonl(?:\.zst)?$/iu;
 
 export async function discoverModelPerformanceSources(codexHome, signal = null) {
   const result = new Map(); let entries = 0;
@@ -102,6 +106,14 @@ async function run() {
   let timer, store, supplement, files = null, cursor = 0, discoveryAt = 0, stopped = false, degraded = false, passFailed = false;
   let publishedRevision = null;
   let discoveredDigests = null;
+  let localThreadKeys = [];
+  const sshAliases = typeof workerData.sshTargets === 'string'
+    ? [...new Set(workerData.sshTargets.split(',').map(alias => alias.trim()))] : [];
+  const sshTargets = sshAliases.length <= 2 && win32.isAbsolute(workerData.sshSystemRoot ?? '')
+    ? sshAliases.map(alias => ({ alias, reader: createSshCodexRolloutReader({ alias,
+      executable: win32.join(workerData.sshSystemRoot, 'System32', 'OpenSSH', 'ssh.exe'),
+      reviewedModelIds: REVIEWED_CODEX_MODEL_IDS, timeoutMs: 8000 }) })) : [];
+  let sshFiles = [], sshCursor = 0, sshDiscoveryAt = 0, sshDiscoveryFailed = false;
   const diagnostics = new Set();
   const sourceFailures = new Map();
   const sourceRecoveryReasons = new Map();
@@ -125,14 +137,14 @@ async function run() {
   function publish(collecting) {
     let rows, revision, history, sourceFacts;
     try {
-      const result = readTimingRows(store, { supplement, withRevision: true });
+      const result = readTimingRows(store, { supplement, withRevision: true, localThreadKeys });
       rows = result.rows; revision = result.revision;
       sourceFacts = result.sources;
       history = modelPerformanceHistoryState(result.sources, context.parserVersion, discoveredDigests);
     } catch {
       degraded = true; passFailed = true;
       diagnostics.add('timing_store_failed');
-      const result = readTimingRows(store, { withRevision: true });
+      const result = readTimingRows(store, { withRevision: true, localThreadKeys });
       rows = result.rows; revision = result.revision;
       sourceFacts = result.sources;
       history = modelPerformanceHistoryState(result.sources, context.parserVersion, discoveredDigests);
@@ -161,7 +173,7 @@ async function run() {
     ].map(({period, speedMode, end, requestKey}) => ({
       ...(requestKey ? { requestKey } : {}),
       ...context.project(rows, { period, speedMode, now: end, rolling: Boolean(requestKey), historyProgress: files === null ? null : {
-        checked: Math.min(cursor, files.length), total: files.length,
+        checked: Math.min(cursor, files.length) + sshCursor, total: files.length + sshFiles.length,
       } }), updatedAt: new Date(now).toISOString(), collecting,
       stale: degraded || history.pending > 0 || history.unavailable > 0,
     })) });
@@ -198,9 +210,26 @@ async function run() {
         if (files === null || (cursor >= files.length && Date.now() - discoveryAt >= 60_000)) {
           stage = 'timing_scan_failed';
           files = await discoverModelPerformanceSources(workerData.codexHome, abort.signal); cursor = 0; discoveryAt = Date.now(); passFailed = !supplement;
+          localThreadKeys = [...new Set(files.flatMap(file => {
+            const id = ROLLOUT_SESSION.exec(basename(file.path))?.[1];
+            return id ? [sshRolloutThreadKey(id)] : [];
+          }))];
           discoveredDigests = new Set(files.map(file => store.digest(store.key, 'source-path', file.logicalPath)));
           diagnostics.delete('timing_scan_failed');
           if (supplement) diagnostics.delete('timing_store_failed');
+        }
+        if (sshTargets.length > 0 && sshCursor >= sshFiles.length && Date.now() - sshDiscoveryAt >= 60_000) {
+          sshDiscoveryAt = Date.now(); sshDiscoveryFailed = false;
+          const inventories = await Promise.all(sshTargets.map(async target => {
+            const result = await target.reader.discover({ signal: abort.signal });
+            if (result.status !== 'discovered') { sshDiscoveryFailed = true; return []; }
+            return result.sources.map(source => ({ ...target, source }));
+          }));
+          sshFiles = inventories.flat().sort((a,b) => b.source.stat.mtime.localeCompare(a.source.stat.mtime));
+          sshCursor = 0;
+        }
+        for (const { alias, source } of sshFiles) {
+          discoveredDigests?.add(store.digest(store.key, 'ssh-timing-source', `${alias}\0${source.key}`));
         }
         const started = performance.now(); let bytes = 0;
         while (!stopped && cursor < files.length && bytes < 32 * 1024 ** 2 && performance.now() - started < 750) {
@@ -238,8 +267,22 @@ async function run() {
           }
           await yieldTurn();
         }
-        if (files && cursor >= files.length) degraded = passFailed;
-        const collecting = cursor < files.length;
+        if (!stopped && sshCursor < sshFiles.length) {
+          const { alias, reader, source } = sshFiles[sshCursor];
+          const sourceDigest = store.digest(store.key, 'ssh-timing-source', `${alias}\0${source.key}`);
+          try {
+            const result = await ingestSshTimingSource(store, { reader, namespace: alias, source, signal: abort.signal });
+            if (result.unchanged || !result.remaining || result.partial) sshCursor++;
+            sourceFailures.delete(sourceDigest);
+          } catch (error) {
+            if (stopped) break;
+            sshCursor++;
+            sourceFailures.set(sourceDigest, new Set([modelPerformanceSourceFailure(error)]));
+          }
+        }
+        if (sshDiscoveryFailed) diagnostics.add('timing_scan_failed');
+        if (files && cursor >= files.length) degraded = passFailed || sshDiscoveryFailed || sourceFailures.size > 0;
+        const collecting = cursor < files.length || sshCursor < sshFiles.length;
         if (!stopped && (windowsChanged || lastCollecting !== collecting || Date.now() - lastPublished >= 5_000))
           publish(collecting);
       } catch {
@@ -250,7 +293,7 @@ async function run() {
       }
       if (!stopped) await new Promise(resolve => {
         const done = () => { clearTimeout(timer); abort.signal.removeEventListener('abort', done); resolve(); };
-        timer = setTimeout(done, files && cursor < files.length ? 250 : 5000);
+        timer = setTimeout(done, files && (cursor < files.length || sshCursor < sshFiles.length) ? 250 : 5000);
         abort.signal.addEventListener('abort', done, { once: true });
       });
     }

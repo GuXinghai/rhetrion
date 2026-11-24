@@ -14,9 +14,10 @@ import { openLocalIndexStore, readCalculationRevision, withReadSnapshot } from "
 import { createOriginEvidenceCache, readLocalOriginMetadataIdentity } from "./local-origin-evidence-cache.js";
 import { readLocalCollectorAccountingReuse, serializeLocalCollectorAccountingCache, writeLocalCollectorAccountingCache } from "./local-collector-state.js";
 import { assertReplaySafeAccountingCache } from "./replay-safe-accounting-cache.js";
+import { declaredSharedSshQuota } from "./local-index-ssh-identity.js";
 
 // Bump when historical calculation semantics change without another input revision.
-const CALCULATION_VERSION = "local-accounting-calculation-v1";
+const CALCULATION_VERSION = "local-accounting-calculation-v4";
 const PROOF_VERSION = "local-accounting-reuse-proof-v1";
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const sameGeneration = (a, b) => a?.id === b?.id && a?.fingerprint === b?.fingerprint;
@@ -46,6 +47,7 @@ export function createLocalIndexAccountingReuse({
   originMetadataIdentity = readLocalOriginMetadataIdentity,
   write = writeLocalCollectorAccountingCache,
   read = readLocalCollectorAccountingReuse,
+  sharedSshQuota = declaredSharedSshQuota(),
 } = {}) {
   let retained = null;
   // Injected origin readers are test seams and must keep their exact call
@@ -162,16 +164,17 @@ export function createLocalIndexAccountingReuse({
     if (!sameGeneration(identity, generation) || identity.calculationRevision !== snapshot.calculationRevision
         || digest(fileKey) !== digest(fileIdentity(indexFile))) { report("identity_changed"); return null; }
     report("proof_available");
+    const speedPolicy = unknownSpeedCalculationIdentity(unknownSpeedPolicy);
     return { ...snapshot, sessions: undefined, fileKey, fingerprint: identity.fingerprint,
       originCount,
       ...(originPrefixKey === null ? {} : { originPrefixKey }),
-      unknownSpeedPolicyIdentity: unknownSpeedCalculationIdentity(unknownSpeedPolicy),
+      unknownSpeedPolicyIdentity: speedPolicy,
       components: { file: digest(fileKey), revision: snapshot.calculationRevision,
         baselines: digest(relevantBaselines(declaredSpeedBaselines, snapshot.usageRange)),
-        origins: originKey, policy: unknownSpeedCalculationIdentity(unknownSpeedPolicy) },
+        origins: originKey, policy: [CALCULATION_VERSION, speedPolicy, sharedSshQuota].join("|") },
       key: digest([CALCULATION_VERSION, fileKey, snapshot.calculationRevision, snapshot.admission,
         relevantBaselines(declaredSpeedBaselines, snapshot.usageRange), originKey,
-        unknownSpeedCalculationIdentity(unknownSpeedPolicy)]) };
+        speedPolicy, sharedSshQuota]) };
   }
 
   function remember({ cache, before, after, onReuseDiagnostic = null }) {

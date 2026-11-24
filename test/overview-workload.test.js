@@ -29,6 +29,17 @@ test('fifteen-minute API intensity and sixty-minute quota trend use separate obs
   assertConserved(v);
 });
 
+test('unattributed SSH usage retains API intensity but does not forecast the local quota balance',()=>{
+  const input=recentWindowFixture();
+  const baseline=analyzeWorkload(input);
+  input.usage.at(-1).quotaUnattributed=true;
+  const value=analyzeWorkload(input);
+  assert.equal(value.current.usdPerHour,baseline.current.usdPerHour);
+  assert.equal(value.current.ratePpPerHour,null);
+  assert.equal(value.current.hours,null);
+  assert.deepEqual(value.trend,baseline.trend);
+});
+
 test('quota trend converts observed points through current capacity and shares API workload cuts',()=>{
   const input=recentWindowFixture(),before=structuredClone(input);
   for(const [usd,level] of [[100,'light'],[600,'medium'],[1000,'heavy']]){
@@ -266,6 +277,7 @@ test('equal balances retain the first-change anchor, freshness and closed work t
   const before=structuredClone(input),v=analyzeWorkload(input);
   assert.deepEqual(input,before);assert.equal(sumDaily(v),2);assertConserved(v);
   assert.equal(v.coverage.estimationWorkMs,10*M);assert.equal(v.workHours.at(-1).ratePpPerHour,12);
+  assert.equal(v.workHours.at(-1).hours,null);
   assert.equal(v.segmentation.pendingSince,new Date(nowMs-50*M).toISOString());
   assert.equal(v.allowance.observedAt,new Date(nowMs).toISOString());
   assert.deepEqual(analyzeWorkload({...input,quota:[...quota,...quota].toReversed()}),v);
@@ -585,7 +597,8 @@ test("current direct quota displays a rebound without changing historical consum
   assert.equal(r.allowance.remainingPercent,79);
   assert.equal(r.allowance.observedAt,new Date(nowMs).toISOString());
   assert.deepEqual(r.coverage,historical.coverage);
-  assert.equal(r.workHours.at(-1).hours,79/36);
+  assert.equal(r.workHours.at(-1).ratePpPerHour,36);
+  assert.equal(r.workHours.at(-1).hours,null);
   assert.equal(analyzeWorkload({...input,quota:quota.toReversed()}).allowance.remainingPercent,79);
   const duplicate=analyzeWorkload({...input,quota:[...quota,{...quota.at(-1),direct:false}]});
   assert.equal(duplicate.allowance.remainingPercent,79);
@@ -982,6 +995,20 @@ test("receipts at five-minute boundaries use the preceding completed work bucket
     quota:[{atMs:nowMs-60*M,usedPercent:0,resetKey:"r"},{atMs:nowMs,usedPercent:24,resetKey:"r"}]});
   assert.deepEqual(v.classification.centers,[12,24,36]);
   assert.deepEqual(v.workHours.slice(0,3).map(x=>x.ratePpPerHour),[36,24,12]);
+});
+test("a minute of measured heavy work can classify consumption but cannot forecast remaining hours",()=>{
+  const from = nowMs - 60*M;
+  const events = [], usage = [];
+  for (let i=0;i<12;i++) {
+    const end=from+(i+1)*5*M, duration=i<8?5*M:16_000;
+    events.push(event("start",end-duration,{key:String(i)}),event("complete",end,{key:String(i)}));
+    usage.push({atMs:end,session:"session",usd:i<4?1:i<8?2:3,priced:true});
+  }
+  const result=analyzeWorkload({nowMs,events,usage,quota:[{atMs:from,usedPercent:0,resetKey:"r"},
+    {atMs:nowMs,usedPercent:24,resetKey:"r"}]});
+  assert.ok(result.daily.reduce((sum,day)=>sum+day.heavy,0)>0);
+  assert.equal(result.workHours.find(row=>row.level==="heavy").hours,null);
+  assert.ok(result.workHours.find(row=>row.level==="medium").hours>0);
 });
 test("lifecycle whitelist discards contents and malformed identifiers",()=>{
   assert.deepEqual(codexWorkLifecycle({type:"event_msg",timestamp:new Date(nowMs).toISOString(),payload:{type:"task_complete",turn_id:"synthetic",duration_ms:600000,private:"never retain"}}),

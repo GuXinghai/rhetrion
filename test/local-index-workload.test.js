@@ -14,7 +14,7 @@ import {createWindowsFilesystemAdapter,createWindowsProtectedStateStore} from ".
 const at=Date.parse("2026-09-01T00:00:00Z"),M=60000;
 const line=(atMs,type,payload)=>JSON.stringify({timestamp:new Date(atMs).toISOString(),type,payload})+"\n";
 
-function writeUsageStore(indexFile,rows){
+function writeUsageStore(indexFile,rows,{sourcePath="synthetic.jsonl",accountReason=null}={}){
   const db=openLocalIndexStore(indexFile,{create:true});
   const writer=createLocalIndexWriter(db);
   try{
@@ -25,10 +25,10 @@ function writeUsageStore(indexFile,rows){
       codexSpeedMode:"standard",tierSource:"turn_override",providerTierRaw:"default"});
     const surfaceId=writer.internSurface({agentScope:"root",surface:"codex",threadSource:"cli",
       lineageDisposition:"standalone"});
-    const accountScopeId=writer.internAccountScope({status:"available",reason:null,planType:"pro",
+    const accountScopeId=writer.internAccountScope({status:"available",reason:accountReason,planType:"pro",
       scopeLocal:Buffer.alloc(32,9)});
     const source=writer.registerSource({sourceLocal:Buffer.alloc(32,2),ordinal:0,sessionId,surfaceId,
-      path:"synthetic.jsonl",rolloutKey:"synthetic",sizeBytes:1000,mtimeMs:1});
+      path:sourcePath,rolloutKey:"synthetic",sizeBytes:1000,mtimeMs:1});
     rows.forEach((row,index)=>{
       const {model,...values}=row;
       const rowModelId=model===undefined?modelId:writer.internModel(model,"missing");
@@ -37,11 +37,37 @@ function writeUsageStore(indexFile,rows){
         reasoningEffort:1,tokensInUncached:1000,tokensInCacheRead:0,tokensInCacheWrite:0,
         tokensOutText:50,tokensOutReasoning:50,tokensOutCombined:100,...values});
     });
-    writer.commitSourceState(source.id,{sessionId,surfaceId,path:"synthetic.jsonl",rolloutKey:"synthetic",
+    writer.commitSourceState(source.id,{sessionId,surfaceId,path:sourcePath,rolloutKey:"synthetic",
       sizeBytes:1000,mtimeMs:1,scannedBytes:1000,diagnostics:{tokenCounts:rows.length}});
     writer.commit();
   }finally{db.close();}
 }
+
+test("overview quota comparison uses verified SSH facts in both raw and bucket reads", t=>{
+  const w=createWorkspace({files:1,events:1});t.after(()=>w.cleanup());
+  const indexFile=join(w.state,"verified-ssh-workload.sqlite");
+  writeUsageStore(indexFile,[{observedAtMs:at+11*M}],
+    {sourcePath:"codex-ssh-rollout:synthetic",accountReason:"ssh_weekly_match"});
+  const reset=at+7*86400000;
+  const q=(min,usedPercent)=>({atMs:at+min*M,usedPercent,resetAtMs:reset,
+    planType:"pro",limitId:"codex",resetKey:`${reset}:pro:codex`});
+  const input={indexFile,nowMs:at+20*M,liveSinceMs:at,timeZone:"UTC",
+    quotaWindows:[{limitId:"codex",durationMinutes:10080,planType:"pro",usedPercent:11,
+      observedAt:new Date(at+19*M).toISOString(),resetAt:new Date(reset).toISOString()}],
+    quotaEvidence:{observations:[q(5,10),q(19,11)]},
+    storedState:{comparison:{startedAtMs:at,capacityUsd:100,planType:"pro",baseline:null}}};
+  const db=openLocalIndexStore(indexFile);
+  try{
+    const update=db.prepare("UPDATE projection_watermark SET status=? WHERE projection_name='workload_bucket'");
+    for(const status of ["pending","ready"]){
+      update.run(status);
+      assert.ok(readLocalIndexWorkload(input).comparison.expectedPp>0);
+    }
+    db.exec("UPDATE account_scope SET reason=NULL WHERE reason='ssh_weekly_match'");
+    assert.equal(readLocalIndexWorkload(input).comparison.expectedPp,null);
+    assert.ok(readLocalIndexWorkload({...input,sharedSshQuota:true}).comparison.expectedPp>0);
+  }finally{db.close();}
+});
 
 function comparableWorkload(value){
   const copy=structuredClone(value);
@@ -384,7 +410,7 @@ test('reader preserves orphan receipts without extending work into later same-se
       work:db.prepare('SELECT * FROM work_lifecycle_fact ORDER BY source_offset').all(),
       usage:db.prepare('SELECT * FROM usage_event ORDER BY source_offset').all()};}finally{db.close();}};
     const before=facts(),v=readLocalIndexWorkload({indexFile,nowMs:end,timeZone:'UTC'});
-    assert.equal(v.policyVersion,'task-workload-v16');assert.equal(v.coverage.workMs,5*M);
+    assert.equal(v.policyVersion,'task-workload-v18');assert.equal(v.coverage.workMs,5*M);
     assert.equal(v.coverage.estimationPp,0);assert.equal(v.segmentation.plans[0].observedPp,2);
     assert.equal(v.daily.reduce((s,d)=>s+d.light+d.medium+d.heavy+d.unclassified,0),2);
     assert.ok(v.errors.some(e=>e.code==='work_boundary_incomplete'));

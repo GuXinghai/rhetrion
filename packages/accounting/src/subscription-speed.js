@@ -13,6 +13,7 @@
 // remaining unknown events use the explicit Standard/Fast sensitivity choice.
 import {
   APP_PRICE_REGISTRY_VERSION,
+  gpt62UltrafastPriceDate,
   OPENAI_OFFICIAL_PRICE_CARDS,
 } from "./price-registry.js";
 
@@ -100,10 +101,16 @@ function effectiveRangesOverlap(left, right) {
   return from(left) <= to(right) && from(right) <= to(left);
 }
 
+function speedWeightingFamily(card) {
+  return card.metadata?.speed_weighting_family ?? card.model;
+}
+
 /**
  * Canonical model -> published Fast or Ultrafast API price relative to Standard,
  * proven uniform across every token component, eligible context band, and
- * dated price epoch of that exact model before it is used. A non-uniform registry
+ * dated price epoch of that exact model before it is used. Distinct rates use
+ * distinct families so historical and current costs can be aggregated together.
+ * A non-uniform family
  * throws here rather than shipping a wrong multiplier.
  */
 export function deriveSpeedModeApiRatiosFromRegistry(
@@ -116,13 +123,10 @@ export function deriveSpeedModeApiRatiosFromRegistry(
   const serviceTier = API_TIER_BY_SPEED_MODE[mode];
   const ratios = {};
   const openAiCards = cards.filter((card) => card.provider === "openai");
-  const priorityModels = [...new Set(openAiCards.filter(
-    (card) => card.service_tier === serviceTier,
-  ).map((card) => card.model))].sort();
-  for (const model of priorityModels) {
-    const priorityCards = openAiCards.filter(
-      (card) => card.model === model && card.service_tier === serviceTier,
-    );
+  const premiumCards = openAiCards.filter((card) => card.service_tier === serviceTier);
+  const families = [...new Set(premiumCards.map(speedWeightingFamily))].sort();
+  for (const family of families) {
+    const priorityCards = premiumCards.filter((card) => speedWeightingFamily(card) === family);
     let reference = null;
     let referenceLabel = null;
     for (const priorityCard of priorityCards) {
@@ -180,14 +184,14 @@ export function deriveSpeedModeApiRatiosFromRegistry(
             referenceLabel = `${priorityCard.id}/${component.usage_component}`;
           } else if (!sameRatio(reference, pair)) {
             throw new TypeError(
-              `${serviceTier}/Standard price ratio is not uniform for ${model}: `
+              `${serviceTier}/Standard price ratio is not uniform for ${family}: `
               + `${referenceLabel} vs ${priorityCard.id}/${component.usage_component}.`,
             );
           }
         }
       }
     }
-    ratios[model] = ratioNumber(reference);
+    ratios[family] = ratioNumber(reference);
   }
   return Object.freeze(ratios);
 }
@@ -388,8 +392,12 @@ function speedModeModelFamily(model, mode, evidence = undefined) {
   if (typeof model !== "string"
       || !Object.hasOwn(SPEED_MODE_API_MULTIPLIERS, mode)) return null;
   const canonicalModel = REGISTERED_MODEL_NAMES.get(model);
-  if (!Object.hasOwn(SPEED_MODE_API_MULTIPLIERS[mode], canonicalModel ?? "")) return null;
-  if (evidence === undefined) return canonicalModel;
+  const registeredCards = REGISTERED_SPEED_CARDS[mode].get(canonicalModel);
+  if (!registeredCards) return null;
+  if (evidence === undefined) {
+    const families = new Set(registeredCards.map(speedWeightingFamily));
+    return families.size === 1 ? families.values().next().value : null;
+  }
   if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)
       || Object.keys(evidence).some((key) => ![
         "eventTime", "totalInputContextTokens", "standardPriceCardIds",
@@ -398,8 +406,9 @@ function speedModeModelFamily(model, mode, evidence = undefined) {
   if (typeof eventTime !== "string" || eventTime.length > 32
       || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u.test(eventTime)
       || !Number.isFinite(Date.parse(eventTime))) return null;
-  const day = new Date(eventTime).toISOString().slice(0, 10);
-  if (day !== eventTime.slice(0, 10)) return null;
+  const utcDay = new Date(eventTime).toISOString().slice(0, 10);
+  if (utcDay !== eventTime.slice(0, 10)) return null;
+  const day = gpt62UltrafastPriceDate(canonicalModel, API_TIER_BY_SPEED_MODE[mode], eventTime) ?? utcDay;
   const coversDay = (card) => (card.effective?.from ?? "0000-00-00") <= day
     && day <= (card.effective?.to ?? "9999-99-99");
   const context = evidence.totalInputContextTokens;
@@ -414,24 +423,28 @@ function speedModeModelFamily(model, mode, evidence = undefined) {
       && (conditions?.max_total_input_tokens === undefined || context <= Number(conditions.max_total_input_tokens))
     ));
   };
-  const speedCards = REGISTERED_SPEED_CARDS[mode].get(canonicalModel).filter(coversDay);
+  const speedCards = registeredCards.filter(coversDay);
+  const matchedFamilies = new Set();
   if (evidence.standardPriceCardIds !== undefined) {
     const ids = evidence.standardPriceCardIds;
     if (!Array.isArray(ids) || ids.length === 0 || ids.length > 8) return null;
     for (const id of ids) {
       const standard = REGISTERED_STANDARD_CARDS.get(id);
       if (!standard || standard.model !== canonicalModel || !coversDay(standard)
-          || (contextProvided && !matchingBand(standard))
-          || !speedCards.some((card) => matchingContext(standard, card))) {
-        return null;
-      }
+          || (contextProvided && !matchingBand(standard))) return null;
+      const matches = speedCards.filter((card) => matchingContext(standard, card));
+      if (matches.length === 0) return null;
+      for (const card of matches) matchedFamilies.add(speedWeightingFamily(card));
     }
-    return canonicalModel;
+  } else {
+    const standardCards = REGISTERED_STANDARD_CARDS_BY_MODEL.get(canonicalModel);
+    for (const card of speedCards) {
+      if (matchingBand(card) && standardCards.some(
+        (standard) => coversDay(standard) && matchingContext(standard, card),
+      )) matchedFamilies.add(speedWeightingFamily(card));
+    }
   }
-  return speedCards.some((card) => matchingBand(card)
-    && REGISTERED_STANDARD_CARDS_BY_MODEL.get(canonicalModel).some(
-      (standard) => coversDay(standard) && matchingContext(standard, card),
-    )) ? canonicalModel : null;
+  return matchedFamilies.size === 1 ? matchedFamilies.values().next().value : null;
 }
 
 export function fastModeModelFamily(model, evidence = undefined) {

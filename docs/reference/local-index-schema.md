@@ -398,7 +398,24 @@ source cursor are provisional; recovery and source replacement remove them with
 the other affected facts. Work includes tools and necessary waiting, and parallel
 intervals count once. Inference performance timing remains independent.
 
-Workload policy `task-workload-v16` projects, rather than rewrites, these facts.
+Workload policy `task-workload-v18` projects, rather than rewrites, these facts.
+SSH rollout sources project content-free task starts, completions and aborts.
+An older SSH source backfills the already committed prefix with a bounded
+work-only cursor so neither usage receipts nor quota deltas are replayed.
+A workload level and the composite each need at least 15 minutes of measured
+work in quota-change intervals before they can display a remaining-hours
+forecast. A short-term window with SSH usage of unresolved quota ownership can
+report API-equivalent intensity, while the local quota conversion is unavailable.
+The usage report and accounting cache expand combined local/SSH rollup buckets
+where a local speed declaration could affect the result. The declaration
+cannot supply speed evidence for SSH receipts. Project pricing splits UTC days
+at reviewed intraday tariff boundaries so each event retains its own rate.
+When the owner declares that the enrolled SSH targets use the local ChatGPT
+subscription, their recorded tiers are normalized as subscription speeds.
+Existing indexed sources matched to those targets are corrected in bounded
+fact-correction transactions, without rereading log contents or changing
+response identities, token quantities or cursors. Explicit API sources remain
+outside this scope. Missing tier evidence still yields an unknown speed.
 Retained unambiguous ancestry identifies copied task boundaries, including
 paginated forks; a copied completion must also match the ancestor's reported
 duration. New child work remains included, and unsupported/cyclic ancestry does

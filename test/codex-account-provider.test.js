@@ -9,6 +9,7 @@ import { PassThrough, Writable } from "node:stream";
 import * as accountFacade from "../src/providers/codex/account.js";
 import * as accountScope from "../src/providers/codex/account-scope.js";
 import * as appServer from "../src/providers/codex/app-server.js";
+import * as threadUsage from "../src/providers/codex/thread-usage.js";
 import {
   sanitizeProviderQuotaLimitDisplayName,
   sanitizeProviderQuotaLimitId,
@@ -25,8 +26,11 @@ const EXPECTED_PUBLIC_EXPORTS = [
   "codexAppServerChildEnv",
   "deriveOpenAIAccountScope",
   "deriveOpenAIAccountScopeWithSecretLoader",
+  "diffCodexThreadUsage",
   "findCodexBinary",
   "inspectCodexBinary",
+  "isCodexThreadUsageProjection",
+  "isCodexThreadUsageSeriesKey",
   "readCodexAccountSnapshot",
   "sanitizeAccountScope",
   "sanitizeBracketedCodexAccountSnapshotWithSecretLoader",
@@ -42,7 +46,7 @@ test("Codex account facade exposes only reviewed exports with exact identities",
   for (const name of EXPECTED_PUBLIC_EXPORTS) {
     assert.equal(
       accountFacade[name],
-      accountScope[name] ?? appServer[name],
+      accountScope[name] ?? appServer[name] ?? threadUsage[name],
       name,
     );
   }
@@ -255,6 +259,45 @@ test("Windows discovery skips malformed versions, missing candidates, and redire
   assert.equal(await accountFacade.findCodexBinary(fixture.options), join(fixture.root, "old", "codex.exe"));
   fixture.probes.length = 0;
   fixture.options.resolvePath = async candidate => candidate === fixture.root ? join(tmpdir(), "redirected") : candidate;
+  assert.equal(await accountFacade.findCodexBinary(fixture.options), "codex");
+  assert.deepEqual(fixture.probes, []);
+});
+
+test("Windows quota refresh follows the registered Store package across an update with unchanged PATH", async () => {
+  const fixture = windowsDiscoveryFixture();
+  fixture.files.clear();
+  fixture.options.binaryCache = {};
+  const windowsApps = join(tmpdir(), "synthetic-program-files", "WindowsApps");
+  const packageRoot = version => join(windowsApps, "OpenAI.Codex_" + version + "_x64__2p2nqsd0c76g0");
+  const oldRoot = packageRoot("26.1111.9664.0");
+  const newRoot = packageRoot("26.1117.3838.0");
+  const resources = root => join(root, "app", "resources");
+  const oldBinary = join(resources(oldRoot), "codex.exe");
+  const newBinary = join(resources(newRoot), "codex.exe");
+  for (const binary of [oldBinary, newBinary]) {
+    fixture.files.add(binary);
+    fixture.versions.set(binary, "codex-cli 0.171.0-alpha.13");
+  }
+  fixture.options.environment.Path = resources(oldRoot);
+  let registered = oldRoot;
+  fixture.options.readRegisteredWindowsLocation = async () => registered;
+
+  assert.equal(await accountFacade.findCodexBinary(fixture.options), oldBinary);
+  registered = newRoot;
+  // Even while the old executable is still on disk, its registration was replaced.
+  assert.equal(await accountFacade.findCodexBinary(fixture.options), newBinary);
+  assert.deepEqual(fixture.probes, [oldBinary, newBinary]);
+});
+
+test("Windows package discovery fails closed on unexpected identity or redirected executable", async () => {
+  const fixture = windowsDiscoveryFixture();
+  fixture.files.clear();
+  const root = join(tmpdir(), "OpenAI.Codex_26.1117.3838.0_x64__2p2nqsd0c76g0");
+  fixture.options.readRegisteredWindowsLocation = async () => root.replace("2p2nqsd0c76g0", "otherpublisher");
+  assert.equal(await accountFacade.findCodexBinary(fixture.options), "codex");
+  fixture.options.readRegisteredWindowsLocation = async () => root;
+  fixture.files.add(join(root, "app", "resources", "codex.exe"));
+  fixture.options.resolvePath = async candidate => candidate.endsWith(".exe") ? join(tmpdir(), "redirected.exe") : candidate;
   assert.equal(await accountFacade.findCodexBinary(fixture.options), "codex");
   assert.deepEqual(fixture.probes, []);
 });

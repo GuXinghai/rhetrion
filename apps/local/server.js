@@ -32,7 +32,7 @@ import {
 import {
   resolveLocalLegacyReportReadPath,
 } from "../../src/local-legacy-report-storage.js";
-import { createLocalIndexBackend } from "../../src/local-index-backend.js";
+import { configureLocalIndexSshPolling, createLocalIndexBackend } from "../../src/local-index-backend.js";
 import {createRuntimeModelEvidenceCapture} from '../../src/local-index-runtime-model-evidence.js';
 import {
   createModelPerformanceController,
@@ -1062,6 +1062,7 @@ function createPreparedLocalCompanionServer({
     indexFile: statePaths.localIndexStoreFile,
     secretFile: statePaths.unifiedIndexSecretFile,
     legacyIndexFile: statePaths.unifiedIndexFile,
+    sshPoll: configureLocalIndexSshPolling(environment),
   }),
   // The store every index consumer below reads.
   unifiedStoreFile = localIndexBackend.indexFile,
@@ -1198,6 +1199,8 @@ function createPreparedLocalCompanionServer({
     modelPerformanceController ??= createModelPerformanceController({
       directory: join(stateRoot, "inference-timing-v2"),
       codexHome,
+      sshTargets: environment.USAGE_MONITOR_CODEX_SSH_TARGETS,
+      sshSystemRoot: environment.SystemRoot,
       onSettled: status => progressEvents.publish({ kind: "model_performance", status }),
     });
     return modelPerformanceController.read(period, options);

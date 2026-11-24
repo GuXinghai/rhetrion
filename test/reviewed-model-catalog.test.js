@@ -14,8 +14,8 @@ test("reviewed identity catalog covers priced OpenAI models and explicit aliases
     && card.model !== "openai-provider-tools").flatMap((card) => [card.model, ...(card.aliases ?? [])]));
   assert.deepEqual(models.filter((entry) => entry.pricingStatus !== "unpriced").map((entry) => entry.id).sort(), [...priced].sort());
   assert.deepEqual(models.filter((entry) => entry.pricingStatus === "unpriced").map((entry) => entry.id), ["gpt-5.3-codex-spark", "gpt-6.1-astra"]);
-  assert.equal(models.length, 45);
-  for (const id of ["gpt-6.1-terra", "gpt-5.1-codex-max", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"]) {
+  assert.equal(models.length, 47);
+  for (const id of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-5.1-codex-max", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"]) {
     assert.equal(reviewedModelIdentity(id).priceModelId, id);
     assert.equal(reviewedModelIdentity(id).pricingStatus, "published");
   }

@@ -6,7 +6,7 @@
     "transportReady": false
   },
   "fieldContract": {
-    "sha256": "df1f9013445db46f8e68a4f695d11fd42d427621cd01490c9efd34599daf9987",
+    "sha256": "eef140ad71793dbd595a624b8fecf20ae1300778bdf99bfa37ac9ccd87a2f58e",
     "version": "local-export-field-dictionary-v1"
   },
   "implementation": {
@@ -44,8 +44,8 @@
     }
   },
   "registry": {
-    "sha256": "76c8982b7a6fc6135bfd83878189ae1a066f5dbec85bc29f97b722f3bc11edb3",
-    "version": "local-export-registry-2026-10-31.1"
+    "sha256": "403d43d29b0e20ec7710fc221300cdb41a0f99b3e00929a95641fb9a523449e0",
+    "version": "local-export-registry-2026-11-19.1"
   },
   "schemas": {
     "members": [
@@ -62,7 +62,7 @@
       {
         "id": "https://app-usagemonitor.local/schemas/local-export-v1/compatibility.schema.json",
         "name": "compatibility.schema.json",
-        "sha256": "faa17358c162c14c42db4107d15644ffb95b8f643340837073613d8a8d6b541f"
+        "sha256": "d9b9a2abdbd5ac7c70bfe5205bdc066d5a28a92a6ae0ccdbd94e62705925f189"
       },
       {
         "id": "https://app-usagemonitor.local/schemas/local-export-v1/privacy-receipt.schema.json",
@@ -77,10 +77,10 @@
       {
         "id": "https://app-usagemonitor.local/schemas/local-export-v1/usage-event.schema.json",
         "name": "usage-event.schema.json",
-        "sha256": "4f5f1c9b9246611af73515d31b77557cb765183b2dcab801a67ed5ef7cd3a4b8"
+        "sha256": "6ea7eb7563357d792328604c41697becfdfa0d658cda64ee8c4e8fbbc1fff272"
       }
     ],
-    "setSha256": "e29804d16bd1fa88608daf5841d2d36eb03440b0f5738df6571d7e75b2a3b6b4"
+    "setSha256": "483d177a0b413d6e0a3a03844d988f8d43b79ca018d3680229110860f160b36b"
   },
   "tupleVersion": "local-export-compatibility-v1"
 }

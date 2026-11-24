@@ -9,6 +9,7 @@ import {
   RESPONSE_MODEL_RECOVERY_VERSION,
 } from "./providers/codex/logs.js";
 import { localCodexLogScanner } from "./local-codex-runtime.js";
+import { isSshRolloutSource } from "./local-index-ssh-identity.js";
 import { recognizedExportModelId } from "./export/index.js";
 import {
   createLineageSnapshots,
@@ -314,6 +315,7 @@ function carriedCompaction(row) {
 function createFactSink({ writer, deviceSalt, accountScope, counts }) {
   const gates = new Map();
   const quotaSuppressed = new Map();
+  const legacyOverlap = new Map();
 
   function gateFor(state) {
     let gate = gates.get(state.sourceId);
@@ -397,6 +399,10 @@ function createFactSink({ writer, deviceSalt, accountScope, counts }) {
         }
       }
       const components = event.components;
+      if (!event.responseUsage && !event.statusOnly && writer.hasSshUsageForLocalSession(state.sessionId)) {
+        legacyOverlap.set(state.sourceId, (legacyOverlap.get(state.sourceId) ?? 0) + 1);
+        return 0;
+      }
       const inserted = writer.writeUsageEvent({
         sourceId: state.sourceId,
         sourceOffset: event.sourceOffset,
@@ -469,9 +475,13 @@ function createFactSink({ writer, deviceSalt, accountScope, counts }) {
     suppressedFor(state) {
       return quotaSuppressed.get(state.sourceId) ?? 0;
     },
+    legacyOverlapFor(state) {
+      return legacyOverlap.get(state.sourceId) ?? 0;
+    },
     discardSource(state) {
       gates.delete(state.sourceId);
       quotaSuppressed.delete(state.sourceId);
+      legacyOverlap.delete(state.sourceId);
     },
   };
 }
@@ -609,6 +619,7 @@ export async function refreshLocalIndex({
   verify = null,
   walLimits = LOCAL_INDEX_WAL_LIMITS,
   discover = discoverCodexRolloutInfos,
+  sshPoll = null,
   onProgress = null,
   onTiming = null, monotonicClock = undefined, onReuseDiagnostic = null,
   now = () => Date.now(),
@@ -650,7 +661,7 @@ export async function refreshLocalIndex({
   const deviceSalt = await (existingIdentity
     ? readExistingDeviceSalt(saltFile) : readOrCreateDeviceSalt(saltFile));
   const database = openLocalIndexStore(resolvedIndexFile, { create: true });
-  const writer = createLocalIndexWriter(database);
+  const writer = createLocalIndexWriter(database, { deviceSalt });
   for (const [method, stage] of [["deleteSourceFacts", "index_delete"], ["finishSourceCandidate", "index_candidate_compare"],
     ["commitSourceState", "index_cursor"], ["commit", "index_commit"], ["begin", "index_begin"]]) {
     const original = writer[method].bind(writer);
@@ -710,7 +721,7 @@ export async function refreshLocalIndex({
       database, writer, deviceSalt, infos, catalog, workerCount, maximumLineBytes,
       signal, ordinalSeed, verify, now, startedAt, discoveredAt, discoveryReceipt,
       indexFile: resolvedIndexFile, walLimits, onProgress,
-      timing, onReuseDiagnostic,
+      timing, onReuseDiagnostic, sshPoll,
     });
     return result;
   } finally {
@@ -723,7 +734,7 @@ async function runRefresh({
   database, writer, deviceSalt, infos, catalog, workerCount, maximumLineBytes,
   signal, ordinalSeed, verify, now, startedAt, discoveredAt, discoveryReceipt,
   indexFile, walLimits, onProgress,
-  timing, onReuseDiagnostic,
+  timing, onReuseDiagnostic, sshPoll,
 }) {
   let deferred = null;
   let walBytesPeak = 0;
@@ -1410,7 +1421,9 @@ async function runRefresh({
     });
   }
 
-  function cursorState(info, state, outcome, extra = {}) {
+  const readHeldSshOverlap = database.prepare("SELECT count FROM source_diagnostic WHERE source_id=? AND code='sshLegacyOverlapHeld'");
+  function cursorState(info, state, outcome, { append = false, ...extra } = {}) {
+    const heldOverlap = sink.legacyOverlapFor(state) + (append ? readHeldSshOverlap.get(state.sourceId)?.count ?? 0 : 0);
     return {
       sessionId: state.sessionId,
       surfaceId: state.surfaceId,
@@ -1426,6 +1439,7 @@ async function runRefresh({
       ...extra,
       diagnostics: {
         ...(extra.diagnostics ?? outcome.diagnostics ?? {}),
+        ...(heldOverlap > 0 ? { sshLegacyOverlapHeld: heldOverlap } : {}),
         modelRecognitionVersion: LOCAL_INDEX_MODEL_RECOGNITION_VERSION,
       },
     };
@@ -1500,7 +1514,7 @@ async function runRefresh({
     ...discoveryReceipt.quarantined.map(hexOf),
   ]);
   const absent = [...catalog.entries()]
-    .filter(([hex, row]) => !discovered.has(hex) && row.presence !== "absent");
+    .filter(([hex, row]) => !isSshRolloutSource(row.path) && !discovered.has(hex) && row.presence !== "absent");
   const reappeared = [...catalog.entries()]
     .filter(([hex, row]) => discovered.has(hex) && row.presence === "absent");
   if (absent.length > 0 || reappeared.length > 0) {
@@ -1528,6 +1542,12 @@ async function runRefresh({
     counts.sourcesAbsent = absent.length;
   }
 
+  const localUnchanged = writer.transactions === summaryBefore.transactions && retirementChanges === 0;
+  const beforeSsh = sshPoll ? readCommitSeq(database) : null;
+  const ssh = sshPoll && deferred === null
+    ? await sshPoll({ database, writer, deviceSalt, signal, canWrite: () => !walPressure() })
+    : null;
+  if (ssh) { counts.usageEvents += ssh.inserted; counts.bytesScanned += ssh.bytes; }
   const finished = performance.now();
   finishPost();
   return {
@@ -1535,7 +1555,7 @@ async function runRefresh({
     deferred,
     walBytesPeak,
     walPinned: walBytesPeak >= walLimits.softBytes,
-    unchanged: writer.transactions === summaryBefore.transactions && retirementChanges === 0,
+    unchanged: localUnchanged && (beforeSsh === null || beforeSsh === readCommitSeq(database)),
     mode: useLanes ? "lanes" : "sequential",
     laneCount: lanes,
     sources: infos.length,
@@ -1865,7 +1885,7 @@ async function runRefresh({
               segments: tapSegments ?? undefined,
               replaceSegments: !resuming,
               diagnostics,
-            }));
+            }, { append: resuming }));
             const repaired = startOffset === 0 && outcome.read.nextOffset === Number(info.size)
               ? writer.repairSourceGaps(state.sourceId) : 0;
             const newImpact = impactSummary(state);

@@ -6,7 +6,7 @@ import { appendFileSync, mkdirSync, writeFileSync, openSync, readSync, fstatSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createParser, createToolFreeParser, digest, METHOD, TOOL_FREE_METHOD, MAX_STATE_BYTES, INFERENCE_TIMING_PARSER_VERSION } from '../src/providers/codex/logs.js';
-import { ingestTimingFile, openTimingStore, readTimingRows } from '../src/platform/inference-timing-store.js';
+import { ingestTimingFile, ingestSshTimingSource, openTimingStore, readTimingRows } from '../src/platform/inference-timing-store.js';
 import { createTimingFilesystem } from '../src/platform/inference-timing-filesystem.js';
 
 const BASE = Date.parse('2026-09-01T12:00:00Z');
@@ -54,6 +54,47 @@ const syntheticNative = (() => {
 })();
 const syntheticFilesystem = createTimingFilesystem({ platform: 'win32', loadWindowsBinding: () => syntheticNative });
 const options = { createParser, digest, METHOD, MAX_STATE_BYTES, filesystem: syntheticFilesystem };
+
+test('SSH projected turns enter the performance store incrementally and local ownership prevents duplicates', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'ssh-timing-pages-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = await openTimingStore(join(root,'store'),{ ...options, parserVersion: INFERENCE_TIMING_PARSER_VERSION });
+  try {
+    const threadKey='a'.repeat(64), key='b'.repeat(64);
+    const before={device:'1',inode:'2',ctime:'1',mtime:'1',size:500};
+    const after={...before,mtime:'2',size:900};
+    const events=n => {
+      const rows=namedFixture(String(n),'gpt-6.2-astra');
+      if(n===1) rows.splice(1,0,rec(0,'event_msg',{type:'thread_settings_applied',thread_settings:{service_tier:'default'}}));
+      else rows.shift();
+      for(const row of rows) {
+        if(n===2)row.timestamp=new Date(Date.parse(row.timestamp)+2000).toISOString();
+        if(row.payload.id)Object.assign(row.payload,{id:threadKey,ssh_source_owner:true});
+        if(row.payload.thread_id)row.payload.thread_id=threadKey;
+        if(n===2&&row.payload.item){row.payload.started_at_ms+=2000;row.payload.completed_at_ms+=2000;}
+      }
+      return rows.map((record,index)=>({end:(n===1?0:500)+(index+1)*50,record}));
+    };
+    const requests=[];
+    const reader={readTiming:async request=>{
+      requests.push(request);
+      const n=request.offset===undefined?1:2, stat=n===1?before:after;
+      return {status:'page',stat,offset:stat.size,bytesRead:n===1?500:400,
+        anchor:'c'.repeat(64),deferred:false,threadKey,events:events(n)};
+    }};
+    const ingest=stat=>ingestSshTimingSource(store,{reader,namespace:'synthetic-host',source:{key,stat}});
+    assert.equal((await ingest(before)).bytes,500);
+    const first=readTimingRows(store)[0];
+    assert.equal(first.model,'gpt-6.2-astra');assert.equal(first.speed_mode,'standard');
+    assert.equal(first.sample_tokens,100);assert.equal(first.ttft,200);
+    assert.deepEqual(await ingest(before),{bytes:0,unchanged:true});
+    assert.equal(requests.length,1);
+    assert.equal((await ingest(after)).bytes,400);
+    assert.equal(requests.at(-1).offset,500);
+    assert.equal(readTimingRows(store).length,2);
+    assert.deepEqual(readTimingRows(store,{localThreadKeys:[threadKey]}),[]);
+  } finally { store.close(); }
+});
 
 test('terminal API timing sources skip unread bodies and long appends without advancing cursors or revisions', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-api-marginal-')));

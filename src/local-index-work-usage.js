@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createLocalRefreshTimer } from "./local-refresh-timing.js";
-import { APP_PRICE_REGISTRY_MANIFEST } from "@app-usagemonitor/accounting";
+import { APP_INTRADAY_PRICE_CHANGE_TIMES_MS, APP_PRICE_REGISTRY_MANIFEST } from "@app-usagemonitor/accounting";
 import {
   createWorkUsageProjectResolver,
   createCodexWorkUsageProjectResolver,
@@ -20,6 +20,7 @@ import { readCommitSeq } from "./local-index-store.js";
 import { readWorkProjectionStatuses } from "./local-index-work-projection-backfill.js";
 import { defaultLocalUnifiedIndexSecretPath, localDigest, readExistingDeviceSalt } from "./local-device-salt.js";
 import { createAccountingPricer } from "./accounting-pricing.js";
+import { SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
 
 // The work breakdown over the local index store.
 //
@@ -271,8 +272,12 @@ export async function readLocalIndexWorkUsage({
   const tiers = new Map(database.prepare("SELECT id, codex_speed_mode, api_service_tier FROM tier_semantics").all().map(row => [Number(row.id), { codexSpeedMode: row.codex_speed_mode, apiServiceTier: row.api_service_tier }]));
   const models = new Map(database.prepare("SELECT id, model_id FROM model").all()
     .map((row) => [Number(row.id), row.model_id]));
-  const priceOf = (record) => {
-    const priced = usageProjection(record, declaredSpeedModeAt(declaredSpeedBaselines, Date.parse(record.observedAt)) ?? "unknown", pricer)?.speedPriced;
+  const sshSessions = new Set(database.prepare("SELECT DISTINCT session_id FROM source WHERE path GLOB ? AND session_id IS NOT NULL")
+    .all(SSH_ROLLOUT_SOURCE_PREFIX + "*").map(row => Number(row.session_id)));
+  const priceOf = (record, sessionId) => {
+    const declaredSpeed = sshSessions.has(sessionId) ? "unknown"
+      : declaredSpeedModeAt(declaredSpeedBaselines, Date.parse(record.observedAt)) ?? "unknown";
+    const priced = usageProjection(record, declaredSpeed, pricer)?.speedPriced;
     return { amount: ["fully_priced", "partially_priced"].includes(priced?.coverageStatus) ? priced.totalUsd : null, status: priced?.coverageStatus ?? "unpriced" };
   };
   const allNull = (components) => Object.values(components).every((value) => value === null);
@@ -288,6 +293,9 @@ export async function readLocalIndexWorkUsage({
   const key = rollupKeyExpressions("u");
   const cuts = new Set([lowest, highest]);
   for (const period of periods) { cuts.add(period.fromMs); cuts.add(period.toMs); }
+  for (const at of APP_INTRADAY_PRICE_CHANGE_TIMES_MS) {
+    if (at > lowest && at < highest) cuts.add(at);
+  }
   for (const baseline of declaredSpeedBaselines) {
     for (const value of [baseline.firstSeenAt, baseline.lastSeenAt]) {
       const at = Date.parse(value);
@@ -337,7 +345,7 @@ export async function readLocalIndexWorkUsage({
         observedAt: new Date(firstAt).toISOString(), model: modelId,
         totalInputContextTokens: classIndex < 0 ? null : classIndex === 0 ? 0 : starts[classIndex - 1],
         components, tierSemantics: tiers.get(Number(row.tier_id)) ?? {}, surfaceClassification: {}, accountScope: {},
-      }),
+      }, Number(row.session_id)),
       weight: Number(row.events),
     });
   }

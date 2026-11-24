@@ -9,7 +9,7 @@ import { refreshCodexHome, withReadOnlyStore } from './helpers/local-index-rollo
 import { readLocalIndexUsage } from '../src/local-index-report.js';
 import { createLocalIndexBackend } from '../src/local-index-backend.js';
 
-for (const reviewedModel of ['gpt-5.1-codex-max', 'gpt-6.1-terra']) {
+for (const reviewedModel of ['gpt-5.1-codex-max', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.2-astra']) {
 test(`${reviewedModel} recovery is bounded, restartable, idempotent and preserves unknown speed and tokens`, async () => {
   const root = await mkdtemp(join(tmpdir(), 'model-recognition-'));
   const indexFile = join(root, 'index.sqlite');
@@ -48,7 +48,7 @@ test(`${reviewedModel} recovery is bounded, restartable, idempotent and preserve
       db.exec(`BEGIN;
         UPDATE usage_event SET model_id=(SELECT id FROM model WHERE model_id='unknown')
           WHERE model_id=(SELECT id FROM model WHERE model_id='${reviewedModel}');
-        UPDATE source_diagnostic SET count=1 WHERE code='modelRecognitionVersion';
+        UPDATE source_diagnostic SET count=2 WHERE code='modelRecognitionVersion';
         COMMIT;`);
     } finally { db.close(); }
     const before = inspect();

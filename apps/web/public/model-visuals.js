@@ -1,11 +1,13 @@
 // Shared decorative model identity for dashboard charts and local usage tables.
-// GPT-6/6.1 models reuse their GPT-5.6 family icons. The canonical catalog
+// GPT-6 models reuse their model family icons. The canonical catalog
 // and accounting package own recognition and pricing separately.
 const MODEL_PRESENTATION_ORDER = Object.freeze([
+  "gpt-6.2-astra", "gpt-6.2-sol",
   "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.6-terra",
   "gpt-6-luna", "gpt-5.6-luna", "gpt-5.5",
 ]);
 const MODEL_PRESENTATION_THEMES = Object.freeze([
+  "astra", "sol",
   "astra", "sol", "terra", "sol", "sol", "terra", "luna", "luna", "classic",
 ]);
 

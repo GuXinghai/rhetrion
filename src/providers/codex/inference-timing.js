@@ -5,11 +5,11 @@ import { isCodexApiSession } from './tier-normalization.js';
 
 export const METHOD = 2;
 // Parsing semantics can advance without changing stable timing HMAC identities.
-export const INFERENCE_TIMING_PARSER_VERSION = 20;
+export const INFERENCE_TIMING_PARSER_VERSION = 22;
 export const MAX_STATE_BYTES = 128 * 1024;
 const MAX_TIER_EVENTS = 512;
 const MAX_CONTEXT_HISTORY = 512;
-const MODELS = new Set(['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra',
+const MODELS = new Set(['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra',
   'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex',
   'gpt-5.3-codex-spark', 'gpt-5.2-codex', 'gpt-5.2', 'auto-review']);
 const EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
@@ -199,7 +199,7 @@ function modeForTurn(turn) {
   return { speed_mode: turn.mode, speed_mode_source: turn.modeSource };
 }
 
-export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
+export function createParser(key, saved, onTurn, { toolFree = false, boundSshSource = false } = {}) {
   const s = saved ?? { own: null, blocked: false, model: null, effort: null, turns: {},
     legacyTotal: null,
     diagnostics: { malformed: 0, oversized: 0, orphan: 0, capacity: 0, completed: 0 } };
@@ -379,6 +379,7 @@ export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
       }
       turn.model = s.model;
       turn.effort = s.effort;
+      if (s.ownedFork) turn.forkContextObserved ||= model !== null;
       applyContextMode(turn, at, modeEvidence);
       return;
     }
@@ -507,7 +508,17 @@ export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
     if (!p || typeof p !== 'object') { rejectToolFree(); return; }
     const at = stamp(r.timestamp);
     if (r.type === 'session_meta') {
-      if (s.own || !id(p.id) || p.forked_from_id || isCodexApiSession(p)) { s.blocked = true; s.turns = {}; return; }
+      if (boundSshSource && s.ownedFork && s.own && p.ssh_source_owner === false) {
+        // A copied header cannot replace the file owner or seed its settings.
+        // A turn crossing a copied-header boundary lacks continuous evidence.
+        Object.assign(s, { turns: {}, contextHistory: {}, contextHistoryInvalid: false,
+          model: null, effort: null, modelAt: null, tier: defaultTierState(), legacyTotal: null });
+        return;
+      }
+      const ownsHeader = boundSshSource && p.ssh_source_owner === true;
+      if (s.own || !id(p.id) || boundSshSource && !ownsHeader
+          || p.forked_from_id && !ownsHeader || isCodexApiSession(p)) { s.blocked = true; s.turns = {}; return; }
+      s.ownedFork = Boolean(ownsHeader && p.forked_from_id);
       s.own = hash('session', p.id); return;
     }
     if (!s.own) return;
@@ -551,6 +562,7 @@ export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
     }
     if (r.type === 'event_msg' && p.type === 'thread_settings_applied') {
       if (toolFree) { rejectToolFree(); return; }
+      if (s.ownedFork && (!id(p.thread_id) || hash('session', p.thread_id) !== s.own)) return;
       setTierEvent(p, at);
       return;
     }
@@ -618,12 +630,13 @@ export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
         modelObserved: modelKnownAtStart, stableModel: modelKnownAtStart ? startModel : null, modelStable: true,
         mode: mode.mode, modeSource: mode.source, modeMixed: false, modeInvalid: mode.invalid,
         boundaryInvalid: false, turnDurationProof: true,
+        forkContextObserved: s.ownedFork && modelKnownAtStart,
         attributionInvalid: !modelKnownAtStart && (s.contextHistoryInvalid || context?.invalid === true),
         ...(toolFree ? {
           toolFree: { bad: concurrent, outputSeen: false, lastAt: at, counts: 0, tokens: 0, reasoning: 0 },
         } : {}),
         bad: false, fatal: false, windowBad: false, first: null, lastItem: null, previous: at, tokens: 0, reasoning: 0,
-        finalTokens: null, finalReasoning: null, duration: 0, responses: 0,
+        finalTokens: null, finalReasoning: null, duration: 0, responses: 0, firstReceiptAt: null,
         covered: 0, coveredTokens: 0, coveredReasoning: 0, seen: {}, modernSeen: false,
         legacy: { first: null, lastItem: null, end: null, windowBad: concurrent, toolSeen: false,
           previous: at, tokens: 0, reasoning: 0, duration: 0, covered: 0, observed: 0 } };
@@ -676,6 +689,7 @@ export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
       if (!integer(n) || !integer(reasoning) || reasoning > n || !integer(at) || at < t.previous) {
         bad(t, 'usage_interval'); return;
       }
+      t.firstReceiptAt ??= at;
       t.tokens += n; t.reasoning += reasoning;
       t.finalTokens = p.turn_token_usage?.output_tokens ?? null;
       t.finalReasoning = p.turn_token_usage?.reasoning_output_tokens ?? null;
@@ -688,7 +702,7 @@ export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
     }
     if (r.type === 'event_msg' && p.type === 'task_complete') {
       const elapsed = p.duration_ms;
-      const boundary = integer(at) && integer(elapsed) && elapsed > 0
+      const boundary = !t.boundaryInvalid && integer(at) && integer(elapsed) && elapsed > 0
         && Math.abs(at - t.start - elapsed) <= 2000 && t.previous <= at + 1000;
       // The historical timing window tolerates small endpoint skew in either
       // direction. A full-turn duration must still never claim completion
@@ -698,15 +712,26 @@ export function createParser(key, saved, onTurn, { toolFree = false } = {}) {
         && !t.attributionInvalid && t.turnDurationProof ? elapsed : null;
       const reconciled = integer(t.finalTokens) && t.tokens === t.finalTokens
         && t.reasoning === t.finalReasoning && Number.isSafeInteger(t.tokens);
+      const forkOwned = !s.ownedFork || t.forkContextObserved && reconciled && t.covered > 0 && !t.fatal;
+      if (!forkOwned) {
+        delete s.turns[tid]; delete s.contextHistory[tid]; return;
+      }
       const attributionInvalid = t.mixed || t.attributionInvalid;
-      const valid = boundary && reconciled && !t.bad && !attributionInvalid && !p.error
+      // A delayed completion record cannot set the duration of the whole
+      // turn. An ordered and reconciled response interval has its own bounds.
+      const independentlyTimed = !t.boundaryInvalid && integer(at) && integer(elapsed) && elapsed > 0
+        && integer(t.firstReceiptAt) && t.start <= t.firstReceiptAt && t.previous <= at
+        && elapsed <= at - t.start && reconciled && t.covered > 0 && !t.fatal;
+      const receiptBoundary = boundary || independentlyTimed;
+      const valid = receiptBoundary && reconciled && !t.bad && !attributionInvalid && !p.error
         && t.responses > 0 && t.covered === t.responses && t.duration > 0
         && t.first === null && t.duration <= elapsed + 2000;
-      const ttft = boundary && !p.error && !attributionInvalid && integer(p.time_to_first_token_ms)
-        && p.time_to_first_token_ms <= elapsed ? p.time_to_first_token_ms : null;
-      const sampled = boundary && reconciled && !t.fatal && !attributionInvalid && !p.error
+      const firstToken = p.time_to_first_token_ms;
+      const ttft = !p.error && !attributionInvalid && !t.fatal && integer(firstToken) && firstToken <= elapsed
+        && (boundary || independentlyTimed && firstToken <= t.firstReceiptAt - t.start) ? firstToken : null;
+      const sampled = receiptBoundary && reconciled && !t.fatal && !attributionInvalid && !p.error
         && t.covered > 0 && t.duration > 0 && t.duration <= elapsed + 2000;
-      const legacy = boundary && !t.modernSeen && !t.fatal && !attributionInvalid && !p.error
+      const legacy = boundary && !s.ownedFork && !t.modernSeen && !t.fatal && !attributionInvalid && !p.error
         && t.legacy.covered > 0 && t.legacy.duration > 0 && t.legacy.duration <= elapsed + 2000
         && Number.isSafeInteger(t.legacy.tokens) && Number.isSafeInteger(t.legacy.reasoning);
       const mode = modeForTurn(t);

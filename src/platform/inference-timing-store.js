@@ -376,6 +376,45 @@ export async function ingestTimingFile(store, path, { maxBytes = CHUNK, signal, 
   }
 }
 
+export async function ingestSshTimingSource(store, { reader, namespace, source, signal }) {
+  const sourceKey = Buffer.from(store.digest(store.key, 'ssh-timing-source', `${namespace}\0${source.key}`), 'hex');
+  const old = store.db.prepare('SELECT * FROM source WHERE digest=?').get(sourceKey);
+  const snapshot = old ? JSON.parse(old.snapshot) : null;
+  const upgradingParser = Boolean(old && old.parser_version !== store.parserVersion);
+  if (old && !upgradingParser && old.rebuild_kind === 'none' && snapshot.sshStat
+      && (old.cursor === snapshot.sshStat.size || snapshot.sshDeferred)
+      && ['device','inode','ctime','mtime','size'].every(field => snapshot.sshStat[field] === source.stat?.[field])) {
+    return { bytes: 0, unchanged: true };
+  }
+  let resetStaging = upgradingParser && old.replay_parser_version !== store.parserVersion;
+  let rebuildKind = old?.rebuild_kind ?? 'none';
+  const read = (state) => reader.readTiming({ key: source.key, ...state, signal });
+  let page = await read(old && !resetStaging ? { offset: old.cursor, previous: snapshot.sshStat,
+    anchor: old.fingerprint, deferred: snapshot.sshDeferred } : {});
+  if (page.status === 'replaced' && old) {
+    rebuildKind = 'source'; resetStaging = true; page = await read({});
+  }
+  if (page.status === 'unchanged') return { bytes: 0, unchanged: true };
+  if (page.status !== 'page') throw Object.assign(new Error('ssh_timing_unavailable'), {
+    code: page.status === 'line_limit' ? 'export_resource_ssh_timing_line' : 'EACCES',
+  });
+  signal?.throwIfAborted();
+  const before = { ...page.stat, sshStat: page.stat, sshThreadKey: page.threadKey, sshDeferred: page.deferred };
+  const result = await commitTimingBatch(store, { old, sourceKey, before, upgradingParser, rebuildKind,
+    resetStaging, start: resetStaging ? 0 : old?.cursor ?? 0, end: page.offset, signal, boundSshSource: true,
+    exhausted: page.offset === page.stat.size || page.deferred,
+    readLines: ({ onLine }) => {
+      for (const event of page.events) {
+        signal?.throwIfAborted();
+        onLine(Buffer.from(JSON.stringify(event.record)), event.end, false);
+      }
+      return { nextOffset: page.offset, partialDeferred: page.deferred };
+    },
+    verifyAfter: () => ({ ...before }), fingerprintAt: () => page.anchor,
+  });
+  return { ...result, bytes: page.bytesRead };
+}
+
 async function ingestCompressedTimingFile(store, path, { sourceKey, old, maxBytes, signal, onReadLine }) {
   let handle, attemptedBytes = 0, primaryError = null;
   try {
@@ -444,7 +483,7 @@ async function ingestCompressedTimingFile(store, path, { sourceKey, old, maxByte
   }
 }
 
-export function readTimingRows(store, { supplement = null, withRevision = false, day } = {}) {
+export function readTimingRows(store, { supplement = null, withRevision = false, day, localThreadKeys = [] } = {}) {
   // Bound daily sharing reads before materializing rows. The all-history
   // dashboard/export limit must not make a small day unavailable merely
   // because retained history outside that day exceeds the export ceiling.
@@ -468,11 +507,14 @@ export function readTimingRows(store, { supplement = null, withRevision = false,
     safe(candidates.length <= 100000, 'export_limit');
     extras = new Map(candidates.map(row => [Buffer.from(row.key).toString('hex'), row]));
   }
+  const remoteFilter = localThreadKeys.length > 0
+    ? `source NOT IN (SELECT id FROM source WHERE json_extract(snapshot,'$.sshThreadKey') IN (SELECT value FROM json_each(?)))` : null;
+  const predicates = [window === null ? null : 'at>=? AND at<?', remoteFilter].filter(Boolean);
   const rows = store.db.prepare(`SELECT key,at,model,effort,tokens,reasoning,duration,ttft,
     responses,covered,quality,sample_tokens,sample_reasoning,sample_duration,
     sample_responses,sample_total_responses,sample_method,turn_duration,speed_mode,
-    speed_mode_source,api_service_tier FROM turn${window ? ' WHERE at>=? AND at<?' : ''}
-    ORDER BY at LIMIT 100001`).all(...(window ?? []));
+    speed_mode_source,api_service_tier FROM turn${predicates.length ? ` WHERE ${predicates.join(' AND ')}` : ''}
+    ORDER BY at LIMIT 100001`).all(...(window ?? []), ...(remoteFilter ? [JSON.stringify(localThreadKeys)] : []));
   safe(rows.length <= 100000, 'export_limit');
   const result = rows.map(({ key, turn_duration, speed_mode, speed_mode_source, api_service_tier, ...row }) => {
     // Legacy v1 rows predate the performance supplement. Keep their exact
@@ -518,7 +560,7 @@ async function verifyTimingSource(store, path, handle, before) {
 }
 
 async function commitTimingBatch(store, { old, sourceKey, before, upgradingParser, rebuildKind,
-  resetStaging, start, end, signal, onReadLine, exhausted, readLines, verifyAfter, fingerprintAt }) {
+  resetStaging, start, end, signal, onReadLine, exhausted, readLines, verifyAfter, fingerprintAt, boundSshSource = false }) {
   const { db, key, createParser } = store;
   const stagedReplay = upgradingParser || rebuildKind !== 'none';
     db.exec('BEGIN IMMEDIATE');
@@ -545,7 +587,7 @@ async function commitTimingBatch(store, { old, sourceKey, before, upgradingParse
         if (prior) {
           if (PRIMARY_TURN_COLUMNS.some((column, index) => prior[column] !== values[index])) conflict.run(turnKey);
         } else insert.run(turnKey, source, t.offset, ...values);
-      });
+      }, { boundSshSource });
       const receipt = await readLines({ start, end, signal,
         onLine: (line, offset, partial) => {
           if (discardLine) discardLine = false;

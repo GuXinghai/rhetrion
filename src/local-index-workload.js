@@ -12,6 +12,7 @@ import { declaredSpeedModeAt } from "./codex-speed-baseline.js";
 import { readRuntimeModelEvidenceStatus } from './local-index-runtime-model-evidence.js';
 import { localCollectorQuotaRecordScopeToken } from './local-collector-projection.js';
 import { createLocalRefreshTimer } from "./local-refresh-timing.js";
+import { declaredSharedSshQuota, SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
 
 // Identity is private transport metadata, never part of the evidence DTO.
 const quotaContexts=new WeakMap();
@@ -230,7 +231,8 @@ function completeWorkAncestry(database, rows, ancestors, beforeMs) {
 export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], capacity = null,
   previous = null, storedState = null, liveSinceMs = nowMs, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone,
   sourceFresh = false, declaredSpeedBaselines = [], quotaEvidence = null, signal = null,
-  accountScopeToken = undefined, previousAccountScopeToken = null } = {}) {
+  accountScopeToken = undefined, previousAccountScopeToken = null,
+  sharedSshQuota = declaredSharedSshQuota() } = {}) {
   let database,stage="index";
   const scoped=accountScopeToken!==undefined;
   const knownScope=typeof accountScopeToken==='string'&&/^[a-f0-9]{64}$/u.test(accountScopeToken);
@@ -305,9 +307,17 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
           kind:e.kind,atMs:e.observed_at_ms,durationMs:e.duration_ms,ancestors:ancestors.get(String(e.session_id))??[]}));
 
       const pricer=createAccountingPricer();
+      const sshSessions = new Set(database.prepare("SELECT DISTINCT session_id FROM source WHERE path GLOB ? AND session_id IS NOT NULL")
+        .all(SSH_ROLLOUT_SOURCE_PREFIX + "*").map(row => String(row.session_id)));
+      const linkedSshScopes = new Set(database.prepare(
+        "SELECT id FROM account_scope WHERE status='available' AND reason='ssh_weekly_match' AND scope_local IS NOT NULL")
+        .all().map(row => Number(row.id)));
       const usage=[],pricingRecords=[];let pricingIssueCount=0,usageRows=0;
-      const pushPriced=(record,atMs,session,weight=1)=>{
-        const p=usageProjection(record,declaredSpeedModeAt(declaredSpeedBaselines,atMs)??"unknown",pricer);
+      const pushPriced=(record,atMs,session,accountScope,weight=1)=>{
+        const ssh = sshSessions.has(session);
+        const quotaUnattributed = ssh && !sharedSshQuota && !linkedSshScopes.has(accountScope);
+        const declaredSpeed = ssh ? "unknown" : declaredSpeedModeAt(declaredSpeedBaselines,atMs) ?? "unknown";
+        const p=usageProjection(record,declaredSpeed,pricer);
         if(!p || p.isSpark)return;
         const speed=["standard","fast","ultrafast"].includes(p.speed)?p.speed
           :["standard","fast","ultrafast"].includes(p.declaredSpeed)?p.declaredSpeed:"standard";
@@ -315,7 +325,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
           model:p.model,mode:speed,eventTime:record.observedAt,standardPriceCardIds:p.priceCardIds,
           totalInputContextTokens:record.totalInputContextTokens});
         const priced=p.pricingCoverageStatus==="fully_priced"&&Number.isFinite(weighted.usd);
-        usage.push({atMs,session,usd:weighted.usd,priced});
+        usage.push({atMs,session,usd:weighted.usd,priced,quotaUnattributed});
         if(!priced&&atMs>=from){pricingIssueCount+=weight;if(pricingRecords.length<2000){
           const c=record.components;
           pricingRecords.push({at:record.observedAt,
@@ -335,7 +345,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
             input_cache_read_tokens:r.tokens_in_cache_read,input_cache_write_tokens:r.tokens_in_cache_write,
             output_text_tokens:r.tokens_out_text,output_reasoning_tokens:r.tokens_out_reasoning,output_combined_tokens:r.tokens_out_combined},
           tierSemantics:{codexSpeedMode:r.codex_speed_mode,apiServiceTier:r.api_service_tier}},
-        r.observed_at_ms,String(r.session_id),1);
+        r.observed_at_ms,String(r.session_id),Number(r.account_scope_id),1);
       };
       const bucketProjectionReady=readWorkProjectionStatuses(database).workload_bucket?.status==="ready"
         &&rollupBasisCurrent(database);
@@ -372,7 +382,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
         }
         for(const event of quotaEvidence?.historyResetEvents??[])addBoundary(Date.parse(event.observedAt));
         for(const event of quotaEvidence?.resetEvents??[])addBoundary(Date.parse(event.observedAt));
-        const bucketRows=database.prepare(`SELECT b.bucket_start_ms,b.session_id,b.model_id,b.tier_id,
+        const bucketRows=database.prepare(`SELECT b.bucket_start_ms,b.session_id,b.model_id,b.tier_id,b.account_scope_id,
           b.shape,b.ctx_class,b.events,b.last_at_ms,b.in_uncached,b.in_cache_read,b.in_cache_write,
           b.out_text,b.out_reasoning,b.out_combined,m.model_id AS model_name,t.codex_speed_mode,t.api_service_tier
           FROM workload_bucket b JOIN model m ON m.id=b.model_id JOIN tier_semantics t ON t.id=b.tier_id
@@ -388,7 +398,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
           pushPriced({observedAt:new Date(atMs).toISOString(),model:b.model_name,
             totalInputContextTokens:classIndex<0?null:classIndex===0?0:starts[classIndex-1],
             components:componentsOf(b),tierSemantics:{codexSpeedMode:b.codex_speed_mode,apiServiceTier:b.api_service_tier}},
-          atMs,String(b.session_id),Number(b.events));
+          atMs,String(b.session_id),Number(b.account_scope_id),Number(b.events));
         }
         for(const start of rawBuckets){
           // Half-open: an event on the next bucket's start belongs to exactly
@@ -469,6 +479,14 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
         comparisonContinuityThroughMs:scoped?null:quotaEvidence?.continuityThroughMs??null,
         comparisonEvidenceError:quotaEvidence?.errorCode??null});
       if(usageGaps.length||retainedUsageGap){state.errors.push({code:'integrity_gap',stage:'index'});state.status='partial';}
+      const heldSshOverlap = database.prepare(
+        "SELECT 1 FROM source_diagnostic WHERE code='sshLegacyOverlapHeld' AND count>0 LIMIT 1").get();
+      if (heldSshOverlap) {
+        if (!state.errors.some(error => error.code === "workload_history_incomplete")) {
+          state.errors.push({ code: "workload_history_incomplete", stage: "index" });
+        }
+        state.status = "partial";
+      }
       let capture;
       try{capture=readRuntimeModelEvidenceStatus(database);}catch{capture={status:'failed',errorCode:'runtime_evidence_checkpoint_invalid'};}
       if(capture.errorCode){state.errors.push({code:capture.errorCode,stage:'index'});state.status='partial';}

@@ -146,7 +146,7 @@ export function rollupGroupSql({ alias = "u", where = committedPredicate("u"), s
     GROUP BY ${KEY_COLUMNS.join(", ")}`;
 }
 
-function triggerSql() {
+function triggerSql({ tierUpdateOnly = false } = {}) {
   const added = rollupKeyExpressions("NEW");
   const removed = rollupKeyExpressions("OLD");
   const addSums = sumExpressions("NEW");
@@ -158,6 +158,22 @@ function triggerSql() {
         ${SUM_COLUMNS.map(([target]) => `${target} = ${target} + excluded.${target}`).join(",\n        ")};`;
   const cursorRange = (from, to) => `u.source_id = NEW.id AND u.source_offset > ${from}`
     + ` AND u.source_offset <= ${to}`;
+  const dimensionUpdate = (dimension) => `
+    CREATE TRIGGER IF NOT EXISTS usage_rollup_${dimension}_update
+    AFTER UPDATE OF ${dimension}_id ON usage_event
+    WHEN OLD.${dimension}_id <> NEW.${dimension}_id
+      ${dimension === "tier" ? "AND OLD.model_id = NEW.model_id" : ""}
+      AND NEW.source_offset <= (SELECT scanned_bytes FROM source WHERE id=NEW.source_id)
+    BEGIN
+      UPDATE usage_rollup SET events=events-1,
+        ${removeSums.map(([target,expression])=>`${target}=${target}-${expression}`).join(', ')}
+      WHERE ${KEY_COLUMNS.map(name=>`${name}=${removed[name]}`).join(' AND ')};
+      ${dimension === "tier" ? `DELETE FROM usage_rollup WHERE events=0 AND ${KEY_COLUMNS.map(name=>`${name}=${removed[name]}`).join(' AND ')};` : ""}
+      INSERT INTO usage_rollup(${keyList},events,${sumList})
+      VALUES (${KEY_COLUMNS.map(name=>added[name]).join(', ')},1,${addSums.map(([,expression])=>expression).join(', ')})
+      ${accumulate}
+    END;`;
+  if (tierUpdateOnly) return dimensionUpdate("tier");
   return `
     CREATE TRIGGER IF NOT EXISTS usage_rollup_insert AFTER INSERT ON usage_event
     WHEN NEW.source_offset <= (SELECT scanned_bytes FROM source WHERE id = NEW.source_id)
@@ -177,17 +193,7 @@ function triggerSql() {
       WHERE ${KEY_COLUMNS.map((name) => `${name} = ${removed[name]}`).join("\n        AND ")};
     END;
 
-    CREATE TRIGGER IF NOT EXISTS usage_rollup_model_update
-    AFTER UPDATE OF model_id ON usage_event
-    WHEN OLD.model_id <> NEW.model_id AND NEW.source_offset <= (SELECT scanned_bytes FROM source WHERE id=NEW.source_id)
-    BEGIN
-      UPDATE usage_rollup SET events=events-1,
-        ${removeSums.map(([target,expression])=>`${target}=${target}-${expression}`).join(', ')}
-      WHERE ${KEY_COLUMNS.map(name=>`${name}=${removed[name]}`).join(' AND ')};
-      INSERT INTO usage_rollup(${keyList},events,${sumList})
-      VALUES (${KEY_COLUMNS.map(name=>added[name]).join(', ')},1,${addSums.map(([,expression])=>expression).join(', ')})
-      ${accumulate}
-    END;
+    ${dimensionUpdate("model")}
 
     CREATE TRIGGER IF NOT EXISTS usage_rollup_cursor_advance
     AFTER UPDATE OF scanned_bytes ON source
@@ -210,6 +216,7 @@ function triggerSql() {
 }
 
 export const ROLLUP_TRIGGER_SCHEMA = triggerSql();
+export const ROLLUP_TIER_UPDATE_SCHEMA = triggerSql({ tierUpdateOnly: true });
 
 /**
  * Context thresholds of the price registry, as the first token count of each

@@ -31,6 +31,10 @@ const REPRICED_CACHE_FIELDS = Object.freeze([
 ]);
 const CACHE_IMPACTS = ["cacheSwitchImpact", "cacheContinuityImpact"];
 const CURRENT_BASIS_FAMILY = "codex_primary:speed_priced_api_equivalent:v5:published_speed_card_ratio_2026_09_29:event_time:observed_declared_scenario";
+const LATER_SPEED_FAMILIES = [
+  "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol",
+  "gpt-6.2-astra:ultrafast-list", "gpt-6.2-sol:ultrafast-list",
+];
 
 // The accepted desktop-policy decision versioned these metadata fields and
 // publishes only the selected scenario. Express that contract with literals in
@@ -77,10 +81,12 @@ function standardReportView(report) {
         for (const field of SPEED_REPORT_FIELDS) delete row[field];
         for (const field of ["speedWeighting", "declaredSpeedWeighting"]) {
           for (const cells of Object.values(row[field] ?? {})) {
-            if (!Object.hasOwn(cells, "gpt-6.1-terra")) continue;
-            assert.deepEqual(cells["gpt-6.1-terra"], { events: 0, apiPriceEquivalentUsd: 0 },
-              "this frozen corpus has no Terra evidence; a nonzero new cell cannot be projected away");
-            delete cells["gpt-6.1-terra"];
+            for (const family of LATER_SPEED_FAMILIES) {
+              if (!Object.hasOwn(cells, family)) continue;
+              assert.deepEqual(cells[family], { events: 0, apiPriceEquivalentUsd: 0 },
+                `this frozen corpus has no ${family} evidence; a nonzero new cell cannot be projected away`);
+              delete cells[family];
+            }
           }
         }
       }
@@ -156,7 +162,9 @@ test("current cache-impact amounts, coverage and full breakdowns equal exact per
       for (const group of [period, period.spark]) {
         for (const field of ["speedWeighting", "declaredSpeedWeighting"]) {
           for (const mode of ["standard", "fast", "ultrafast", "unknown"]) {
-            assert.deepEqual(group[field][mode]["gpt-6.1-terra"], { events: 0, apiPriceEquivalentUsd: 0 });
+            for (const family of LATER_SPEED_FAMILIES) {
+              assert.deepEqual(group[field][mode][family], { events: 0, apiPriceEquivalentUsd: 0 });
+            }
           }
         }
       }

@@ -3,7 +3,7 @@ import { access, stat, lstat, readdir, realpath } from "node:fs/promises";
 import { execFile, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { deriveOpenAIAccountScope, sanitizeAccountScope } from "./account-scope.js";
@@ -13,6 +13,7 @@ import {
   sanitizeProviderQuotaLimitId,
 } from "./quota-metadata.js";
 import { normalizeProviderQuotaWindow } from "./quota-normalization.js";
+import { isCodexUsageThreadId, projectCodexThreadUsage } from "./thread-usage.js";
 import { RELEASE_VERSION } from "../../../config/release-manifest.js";
 
 const DEFAULT_TIMEOUT_MS = 20_000;
@@ -22,6 +23,18 @@ const BINARY_VERSION_MAXIMUM_BYTES = 4_096;
 const CODEX_BINARY_DIAGNOSTIC_SCHEMA_VERSION = "codex-binary-diagnostic-v0.2";
 const execFileAsync = promisify(execFile);
 const windowsBinaryCache = { key: null, selected: null };
+const WINDOWS_CODEX_PACKAGE = /^OpenAI\.Codex_[0-9]+(?:\.[0-9]+){3}_x64__2p2nqsd0c76g0$/iu;
+const WINDOWS_CODEX_PACKAGE_RESOURCES = /(?:^|[\\/])OpenAI\.Codex_[0-9]+(?:\.[0-9]+){3}_x64__2p2nqsd0c76g0[\\/]app[\\/]resources[\\/]?$/iu;
+const WINDOWS_CODEX_PACKAGE_QUERY = String.raw`
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+Import-Module (Join-Path $PSHOME 'Modules\Appx\Appx.psd1')
+$package = Appx\Get-AppxPackage -Name 'OpenAI.Codex' -PackageTypeFilter Main |
+  Where-Object { $_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' -and
+    $_.SignatureKind -eq 'Store' -and $_.Architecture -eq 'X64' -and $_.Status -eq 'Ok' } |
+  Sort-Object Version -Descending | Select-Object -First 1
+if ($package) { [Console]::WriteLine($package.InstallLocation) }
+`;
 const ACCOUNT_HMAC_ENV = "APP_USAGEMONITOR_ACCOUNT_HMAC_KEY";
 const VOLATILE_RESET_CREDIT_INVENTORY = Symbol(
   "usagemonitor.volatileResetCreditInventory",
@@ -55,6 +68,19 @@ async function isExecutable(path, accessFile = access, statFile = stat) {
   }
 }
 
+async function readRegisteredWindowsCodexLocation({ environment, systemRoot, timeoutMs }) {
+  if (typeof systemRoot !== "string" || !isAbsolute(systemRoot) || /[\0\r\n"]/.test(systemRoot)) return null;
+  const { stdout } = await execFileAsync(join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_CODEX_PACKAGE_QUERY], {
+      encoding: "utf8",
+      env: codexAppServerChildEnv(environment),
+      maxBuffer: BINARY_VERSION_MAXIMUM_BYTES,
+      timeout: timeoutMs,
+      windowsHide: true,
+    });
+  return stdout.trim();
+}
+
 async function resolveCodexBinary({
   environment = process.env,
   accessFile = access,
@@ -64,6 +90,7 @@ async function resolveCodexBinary({
   readDirectory = readdir,
   resolvePath = realpath,
   readVersion = readCodexBinaryVersion,
+  readRegisteredWindowsLocation = readRegisteredWindowsCodexLocation,
   now = () => performance.now(),
   forceRefresh = false,
   binaryCache = environment === process.env && statFile === stat && readVersion === readCodexBinaryVersion
@@ -120,6 +147,8 @@ async function resolveCodexBinary({
       for (const directory of path.split(";")) {
         const clean = directory.trim().replace(/^"|"$/gu, "");
         if (!isAbsolute(clean)) continue;
+        // A packaged path in the inherited PATH may name a retired version.
+        if (WINDOWS_CODEX_PACKAGE_RESOURCES.test(clean)) continue;
         const binary = join(clean, "codex.exe");
         if (await isExecutable(binary, accessFile, statFile)) {
           const version = await validate(binary);
@@ -127,7 +156,8 @@ async function resolveCodexBinary({
         }
         if (now() >= deadline) break;
       }
-      if (typeof localAppData === "string" && isAbsolute(localAppData) && now() < deadline) {
+      const discoverUnpacked = async () => {
+        if (typeof localAppData !== "string" || !isAbsolute(localAppData) || now() >= deadline) return null;
         const root = join(localAppData, "OpenAI", "Codex", "bin");
         try {
           const rootMetadata = await lstatFile(root);
@@ -159,7 +189,28 @@ async function resolveCodexBinary({
               }
             } catch { /* A rotated or invalid candidate cannot widen discovery. */ }
           }
-        } catch { /* A missing desktop installation preserves the PATH fallback. */ }
+        } catch { /* The unpacked desktop installation may be absent or rotating. */ }
+        return null;
+      };
+      const unpacked = await discoverUnpacked();
+      if (unpacked !== null) return unpacked;
+
+      const remaining = Math.floor(deadline - now());
+      if (remaining > 0) {
+        try {
+          const root = await readRegisteredWindowsLocation({ environment, systemRoot: envValue("SYSTEMROOT"), timeoutMs: remaining });
+          if (typeof root !== "string" || /[\0\r\n]/.test(root)
+              || !isAbsolute(root) || !WINDOWS_CODEX_PACKAGE.test(basename(root))) return null;
+          const binary = join(root, "app", "resources", "codex.exe");
+          if ((await lstatFile(root)).isSymbolicLink()
+              || (await lstatFile(binary)).isSymbolicLink()
+              || relative(binary, await resolvePath(binary)) !== ""
+              || !(await isExecutable(binary, accessFile, statFile))) return null;
+          const version = await validate(binary);
+          // Read the registration on each discovery because Windows can replace
+          // the package while this process keeps the same environment.
+          if (version) return { binary, source: "codex_bundled", location: "user_windows_cli", version };
+        } catch { /* A failed package lookup preserves the existing fallback. */ }
       }
       return null;
     };
@@ -464,6 +515,19 @@ export class CodexAppServerClient extends EventEmitter {
 
   readAccountUsage() {
     return this.request("account/usage/read", {});
+  }
+
+  async readThreadUsage(threadId) {
+    if (!isCodexUsageThreadId(threadId)) {
+      return { status: "unavailable", reason: "invalid_thread_id" };
+    }
+    try {
+      const response = await this.request("account/usage/read", { threadId });
+      return projectCodexThreadUsage(response, threadId);
+    } catch (error) {
+      const unsupported = error?.code === "request_failed" && [-32601, -32602].includes(error.rpcCode);
+      return { status: "unavailable", reason: unsupported ? "unsupported" : "request_unavailable" };
+    }
   }
 
   close() {

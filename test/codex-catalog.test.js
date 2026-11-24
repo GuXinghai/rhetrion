@@ -20,7 +20,7 @@ test("Codex plan identities retain separate research plans and unknown sentinel"
 test("local browser catalog has exactly the reviewed vocabulary and no upload contract", async () => {
   await checkCodexBrowserMirror();
   const { assertReviewedModelCatalogCompleteness, ...vocabulary } = catalog;
-  assert.equal(assertReviewedModelCatalogCompleteness().identityCount, 45);
+  assert.equal(assertReviewedModelCatalogCompleteness().identityCount, 47);
   assert.deepEqual(Object.keys(browser), Object.keys(vocabulary).sort());
   for (const [key, value] of Object.entries(vocabulary)) {
     if (typeof value !== "function") assert.deepEqual(browser[key], value, key);

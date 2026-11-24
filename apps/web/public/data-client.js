@@ -1838,10 +1838,20 @@ const FAST_MODE_MULTIPLIERS = Object.freeze({
   "gpt-6-sol": 2,
   "gpt-6-luna": 2,
   "gpt-6.1-sol": 2,
-  "gpt-6.1-terra": 2
+  "gpt-6.1-terra": 2,
+  "gpt-6.2-astra": 2,
+  "gpt-6.2-sol": 2,
 });
-const FAST_MODE_FAMILY_KEYS = Object.freeze([
-  ...Object.keys(FAST_MODE_MULTIPLIERS), "unsupported"
+const ULTRAFAST_MODE_MULTIPLIERS = Object.freeze({
+  "gpt-6-astra": 6,
+  "gpt-6.2-astra": 3,
+  "gpt-6.2-astra:ultrafast-list": 6,
+  "gpt-6.2-sol": 3,
+  "gpt-6.2-sol:ultrafast-list": 6,
+});
+const SPEED_MODE_FAMILY_KEYS = Object.freeze([
+  ...new Set([...Object.keys(FAST_MODE_MULTIPLIERS), ...Object.keys(ULTRAFAST_MODE_MULTIPLIERS)]),
+  "unsupported",
 ]);
 const FAST_MODE_ASSUMED_MULTIPLIER = 2;
 const FAST_MODE_METRIC_LABEL = "Speed-priced API-price equivalent";
@@ -2094,7 +2104,7 @@ function normalizeCompactTimelineAllowanceWeighting(
 function normalizeSpeedWeighting(value) {
   return Object.fromEntries(OBSERVED_SPEED_KEYS.map((speed) => [
     speed,
-    Object.fromEntries(FAST_MODE_FAMILY_KEYS.map((family) => {
+    Object.fromEntries(SPEED_MODE_FAMILY_KEYS.map((family) => {
       const cell = value?.[speed]?.[family] ?? {};
       return [family, {
         events: count(cell.events, 0),
@@ -2118,7 +2128,7 @@ function normalizeFastMode(value) {
     metricExplainer: FAST_MODE_METRIC_EXPLAINER,
     standardMetricLabel: FAST_MODE_STANDARD_METRIC_LABEL,
     multipliers: { ...FAST_MODE_MULTIPLIERS },
-    ultrafastMultipliers: { "gpt-6-astra": 6 },
+    ultrafastMultipliers: { ...ULTRAFAST_MODE_MULTIPLIERS },
     quotaWeightedApiPriceEquivalentUsd: nonNegative(
       value?.quotaWeightedApiPriceEquivalentUsd,
       null
@@ -2139,8 +2149,9 @@ function normalizeFastMode(value) {
       0
     ),
     appliedMultipliers: {
-      ...(finite(value?.appliedMultipliers?.["ultrafast:gpt-6-astra"], null) !== null
-        ? { "ultrafast:gpt-6-astra": 6 } : {}),
+      ...Object.fromEntries(Object.entries(ULTRAFAST_MODE_MULTIPLIERS)
+        .map(([family, multiplier]) => [`ultrafast:${family}`, multiplier])
+        .filter(([family]) => finite(value?.appliedMultipliers?.[family], null) !== null)),
       ...Object.fromEntries(
         Object.keys(FAST_MODE_MULTIPLIERS)
           .filter((family) => finite(value?.appliedMultipliers?.[family], null) !== null)

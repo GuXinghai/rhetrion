@@ -49,6 +49,12 @@ function createAccountingPricer({ apiServiceTier = "standard" } = {}) {
   const plans = new Map();
   const contextFloors = new Map();
   const priceObservedComponents = (event, components) => {
+    // Published Ultrafast pricing can change within a UTC day.
+    if (apiServiceTier === "ultrafast") {
+      return priceCodexUsageEvent({ ...event, components }, {
+        apiServiceTier, priceEpochBasis: "event_time",
+      });
+    }
     // Incomplete observations need the full ledger's coverage and context
     // checks. Zero-filled display totals cannot establish an exact unit plan.
     if (COMPONENT_KEYS.some((name) => (

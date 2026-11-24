@@ -1,4 +1,5 @@
 import { aggregateCostLedgers, calculateCost, compilePriceCatalog } from "runcost/browser";
+import { gpt62UltrafastPriceDate } from "./price-registry.js";
 
 // Runtime-neutral accounting kernel. Platform adapters belong in consuming apps.
 
@@ -437,6 +438,7 @@ export function priceUsageEvent(event, { priceCards = [], pricingContext = {} } 
     : inputContextUnavailable ? null : candidates
       .filter((component) => component.unit === "token" && component.name.startsWith("input_"))
       .reduce((sum, component) => addDecimals(sum, component.quantity), "0");
+  const ledgerPricedAt = gpt62UltrafastPriceDate(model, serviceTier, pricedAt, priceCards) ?? pricedAt;
   const usageLedger = {
     schema_version: "0.1",
     provider,
@@ -445,7 +447,7 @@ export function priceUsageEvent(event, { priceCards = [], pricingContext = {} } 
     context: {
       service_tier: serviceTier,
       ...(totalInputTokens === null ? {} : { total_input_tokens: totalInputTokens }),
-      ...(pricedAt ? { priced_at: pricedAt } : {}),
+      ...(ledgerPricedAt ? { priced_at: ledgerPricedAt } : {}),
       ...(region ? { region: String(region) } : {}),
     },
     components: candidates.map((component, index) => ({

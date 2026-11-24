@@ -46,6 +46,7 @@ import {
   WINDOWS_BROWSER_PROFILE_CONTRACT,
   WINDOWS_REPORT_PUBLICATION_CONTRACT,
   WINDOWS_LOCAL_VOLUME_QUERY_CONTRACT,
+  WINDOWS_TIMING_RECOVERY_CONTRACT,
 } from "../src/platform/windows-filesystem.js";
 
 const SCRIPT_FILE = fileURLToPath(import.meta.url);
@@ -633,6 +634,7 @@ function validateNativeManifestShape(value) {
     ["browserProfile", WINDOWS_BROWSER_PROFILE_CONTRACT, true],
     ["reportPublication", WINDOWS_REPORT_PUBLICATION_CONTRACT, true],
     ["localVolumeQuery", WINDOWS_LOCAL_VOLUME_QUERY_CONTRACT, true],
+    ["timingRecovery", WINDOWS_TIMING_RECOVERY_CONTRACT, true],
   ];
   const manifestKeys = [...WINDOWS_NATIVE_MANIFEST_KEYS,
     ...extensions.filter(([name]) => Object.hasOwn(value, name)).map(([name]) => name)];

@@ -84,6 +84,21 @@ test('intervals use exact speed-specific API prices, not a subscription quota mu
  const result=await build([[0,0],[10,1]],[unpriced,usage(6)]);
  assert.equal(result.rows[0].excludedReviewUsd,null);assert.ok(validWeeklyApiIntervals(result));validateWeeklyApiIntervals(result);
 });
+test('SSH spend without quota-account proof prevents an equivalent estimate for that interval only',async()=>{
+ const remote=usage(5,'9');
+ Object.defineProperty(remote,'weeklyApiOrigin',{value:{
+  sshQuotaUnattributed:true,apiUsd:'9',apiCoverage:'fully_priced',originKnown:true,
+ }});
+ const result=await build([[0,0],[10,1],[20,2]],[usage(4,'2'),remote,usage(15,'3')]);
+ assert.equal(result.rows[0].quotaPp,1);
+ assert.equal(result.rows[0].apiUsd,'2');
+ assert.equal(result.rows[0].usageEvents,1);
+ assert.equal(result.rows[0].reason,'usage_attribution_unresolved');
+ assert.equal(result.rows[0].weeklyUsd,null);
+ assert.equal(result.rows[1].weeklyUsd,300);
+ assert.notEqual(result.rows[0].segment,result.rows[1].segment);
+ validateWeeklyApiIntervals(result);
+});
 test('mixed context tariffs remain calculable; a revision of one tariff is an explicit price boundary',async()=>{
  const priced=(min,card)=>{const e=usage(min);Object.defineProperty(e,'weeklyApiOrigin',{
   value:{apiUsd:'1',apiCoverage:'fully_priced',priceCardIds:[card],originKnown:true}});return e;};

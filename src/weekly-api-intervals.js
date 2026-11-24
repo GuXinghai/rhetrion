@@ -89,6 +89,12 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
     for (const [plan,list] of byPlan) {
       const row=atInterval(list,at); if(!row)continue;
       const info=event.weeklyApiOrigin;
+      // SSH facts have a price and timestamp, but their quota-account identity
+      // has not been proved. They cannot qualify a denominator from local quota.
+      if (info?.sshQuotaUnattributed === true) {
+        row.reason ??= "usage_attribution_unresolved";
+        continue;
+      }
       const usd=info?.apiUsd??event[11],coverage=info?.apiCoverage??event[12];
       const review=at>=FREE_APPROVAL_REVIEW_FROM_MS
         && (info?.autoReview === true || event[1] === "codex-auto-review");
