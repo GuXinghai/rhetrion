@@ -3,6 +3,7 @@ import { createTimingFilesystem } from './inference-timing-filesystem.js';
 import { configureGuardedSqliteConnection } from './windows-protected-sqlite.js';
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { forEachRolloutLine } from './rollout-line-reader.js';
 import { createCompressedTimingReader, timingLogicalSourcePath } from './compressed-timing-reader.js';
 
@@ -21,14 +22,23 @@ const REQUIRED_TURN_COLUMNS = Object.freeze([
 const REQUIRED_SOURCE_COLUMNS = Object.freeze([
   'id', 'digest', 'fingerprint', 'cursor', 'snapshot', 'state', 'revision', 'telemetry_revision', 'parser_version', 'replay_parser_version', 'rebuild_kind',
 ]);
-const TURN_SCHEMA = `(key BLOB PRIMARY KEY, source INTEGER NOT NULL, offset INTEGER NOT NULL,
+const TIMING_IDENTITY_EVIDENCE = ['at', 'model', 'effort', 'tokens', 'reasoning', 'speed_mode', 'api_service_tier'];
+const turnSchema = staging => `(key BLOB NOT NULL, source INTEGER NOT NULL, offset INTEGER NOT NULL,
   at INTEGER NOT NULL, model TEXT, effort TEXT, tokens INTEGER, reasoning INTEGER,
   duration INTEGER, ttft INTEGER, responses INTEGER NOT NULL, covered INTEGER NOT NULL,
   quality TEXT NOT NULL, sample_tokens INTEGER, sample_reasoning INTEGER,
   sample_duration INTEGER, sample_responses INTEGER NOT NULL,
   sample_total_responses INTEGER NOT NULL, sample_method TEXT,
   turn_duration INTEGER, speed_mode TEXT, speed_mode_source TEXT,
-  api_service_tier TEXT) WITHOUT ROWID`;
+  api_service_tier TEXT${staging ? ', legacy_key BLOB' : ''},
+  PRIMARY KEY(source, key)) WITHOUT ROWID`;
+const TURN_COLUMNS = REQUIRED_TURN_COLUMNS.join(',');
+const INVALID_TIMING = Object.freeze({
+  model: null, effort: null, tokens: null, reasoning: null, duration: null, ttft: null,
+  responses: 0, covered: 0, sample_tokens: null, sample_reasoning: null,
+  sample_duration: null, sample_responses: 0, sample_total_responses: 0,
+  sample_method: null,
+});
 const safe = (ok, code) => { if (!ok) throw new Error(code); };
 function timingSourceError(message, recoveryReason) {
   const error = new Error(message);
@@ -39,12 +49,12 @@ function timingSourceError(message, recoveryReason) {
 // Measurement methods and persisted identity namespaces are independent.
 // Older stores must be converted outside the application before a writer in
 // this namespace can accept them; a schema number alone cannot prove keying.
-const STORE_SCHEMA_METHODS = Object.freeze({ 2: 12, 3: 13 });
+export const TIMING_STORE_SCHEMA_VERSIONS = Object.freeze({ 2: 14, 3: 15 });
 const IDENTITY_VERSION = 'usage-monitor-timing-identity-v1';
 
 function schemaMethodFor(method) {
-  safe(Object.hasOwn(STORE_SCHEMA_METHODS, method), 'invalid_method');
-  return STORE_SCHEMA_METHODS[method];
+  safe(Object.hasOwn(TIMING_STORE_SCHEMA_VERSIONS, method), 'invalid_method');
+  return TIMING_STORE_SCHEMA_VERSIONS[method];
 }
 
 function tableColumns(db, table) {
@@ -52,13 +62,19 @@ function tableColumns(db, table) {
 }
 
 function validateTimingSchema(db) {
-  const turnColumns = tableColumns(db, 'turn');
-  const sourceColumns = tableColumns(db, 'source');
-  safe(REQUIRED_TURN_COLUMNS.every(column => turnColumns.has(column))
-    && REQUIRED_SOURCE_COLUMNS.every(column => sourceColumns.has(column)),
-  'incompatible_database');
-  const replayColumns = tableColumns(db, 'parser_replay_turn');
-  safe(REQUIRED_TURN_COLUMNS.every(column => replayColumns.has(column)), 'incompatible_database');
+  const contracts = [
+    ['source', REQUIRED_SOURCE_COLUMNS, ['id']],
+    ['turn', REQUIRED_TURN_COLUMNS, ['source', 'key']],
+    ['parser_replay_turn', [...REQUIRED_TURN_COLUMNS, 'legacy_key'], ['source', 'key']],
+    ['turn_projection', ['key', 'source', 'at', 'observation_key', 'conflicting'], ['key']],
+    ['timing_turn_alias', ['legacy_key', 'key'], ['legacy_key']],
+  ];
+  for (const [table, expected, primary] of contracts) {
+    const columns = db.prepare(`PRAGMA table_info(${table})`).all();
+    const keys = columns.filter(column => column.pk).sort((a, b) => a.pk - b.pk).map(column => column.name);
+    safe(columns.length === expected.length && columns.every(column => expected.includes(column.name))
+      && keys.length === primary.length && keys.every((name, index) => name === primary[index]), 'incompatible_database');
+  }
 }
 
 function validateTimingIdentity(db, { schemaMethod, correlationKey, parserVersion }) {
@@ -134,12 +150,14 @@ function setAttemptedBytes(error, attemptedBytes) {
 
 export async function openTimingStore(directory, { createParser, digest, METHOD, MAX_STATE_BYTES, correlationKey, parserVersion = 0,
   compressedReader = null,
+  requireNew = false,
   filesystem = createTimingFilesystem(),
   databaseFactory = (file, options) => new DatabaseSync(file, options) }) {
   const schemaMethod = schemaMethodFor(METHOD);
   safe(Number.isSafeInteger(parserVersion) && parserVersion >= 0, 'invalid_parser_version');
   safe(correlationKey === undefined || Buffer.isBuffer(correlationKey) && correlationKey.length === 32, 'invalid_metadata');
-  const lease = await filesystem.prepare(directory);
+  safe(typeof requireNew === 'boolean', 'invalid_timing_destination');
+  const lease = await filesystem.prepare(directory, { requireNew });
   const { file, created } = lease;
   let db;
   let dbClosed = false;
@@ -181,6 +199,7 @@ export async function openTimingStore(directory, { createParser, digest, METHOD,
   }
 
   try {
+    safe(!requireNew || created, 'timing_destination_exists');
     // Inspect existing stores through a read-only connection before any
     // journal/write pragma. The native lease remains held across reopening.
     db = databaseFactory(file, { timeout: 100, readOnly: !created });
@@ -225,14 +244,23 @@ export async function openTimingStore(directory, { createParser, digest, METHOD,
           parser_version INTEGER NOT NULL DEFAULT 0,
           replay_parser_version INTEGER NOT NULL DEFAULT 0,
           rebuild_kind TEXT NOT NULL DEFAULT 'none' CHECK(rebuild_kind IN ('none','source','late')));
-        CREATE TABLE turn ${TURN_SCHEMA};
-        CREATE TABLE parser_replay_turn ${TURN_SCHEMA};
-        CREATE INDEX turn_time ON turn(at);
+        CREATE TABLE turn ${turnSchema(false)};
+        CREATE TABLE parser_replay_turn ${turnSchema(true)};
+        CREATE INDEX turn_key ON turn(key);
+        CREATE TABLE turn_projection (
+          key BLOB PRIMARY KEY, source INTEGER NOT NULL, at INTEGER NOT NULL, observation_key BLOB,
+          conflicting INTEGER NOT NULL DEFAULT 0 CHECK(conflicting IN (0,1)),
+          FOREIGN KEY(source, observation_key) REFERENCES turn(source, key) DEFERRABLE INITIALLY DEFERRED
+        ) WITHOUT ROWID;
+        CREATE INDEX turn_projection_time ON turn_projection(at);
+        CREATE TABLE timing_turn_alias (legacy_key BLOB PRIMARY KEY, key BLOB NOT NULL CHECK(key<>legacy_key)) WITHOUT ROWID;
+        CREATE INDEX timing_turn_alias_key ON timing_turn_alias(key);
         PRAGMA application_id=${APPLICATION}; PRAGMA user_version=${schemaMethod};`);
       db.prepare('INSERT INTO metadata VALUES (?,?)').run(correlationKey ?? randomBytes(32), IDENTITY_VERSION);
       db.exec('COMMIT');
     }
     if (created) key = validateTimingIdentity(db, { schemaMethod, correlationKey, parserVersion });
+    db.exec('CREATE TEMP TABLE timing_changed_keys (key BLOB PRIMARY KEY) WITHOUT ROWID');
     compressedReader?.register(file);
     return { db, key, file, createParser, digest, filesystem, method: METHOD, parserVersion,
       readCompressed: () => {
@@ -483,7 +511,41 @@ async function ingestCompressedTimingFile(store, path, { sourceKey, old, maxByte
   }
 }
 
-export function readTimingRows(store, { supplement = null, withRevision = false, day, localThreadKeys = [] } = {}) {
+function timingSupplementLookup(primary, supplement, samples) {
+  const hex = key => Buffer.from(key).toString('hex');
+  const active = [primary.db, supplement.db].filter(db => db.prepare('SELECT 1 FROM timing_turn_alias LIMIT 1').get());
+  if (active.length === 0 || samples.size === 0) return key => samples.get(hex(key));
+  const readers = active.map(db => ({
+    current: db.prepare('SELECT key FROM timing_turn_alias WHERE legacy_key=?'),
+    prior: db.prepare('SELECT legacy_key FROM timing_turn_alias WHERE key=?'),
+  }));
+  const targets = legacy => readers.map(({ current }) => current.get(legacy)?.key).filter(Boolean);
+  return key => {
+    const direct = samples.get(hex(key));
+    if (direct) return direct;
+    const current = targets(key);
+    if (current.length > 0) {
+      const canonical = hex(current[0]);
+      if (current.some(target => hex(target) !== canonical) || targets(current[0]).length > 0) return undefined;
+      return samples.get(canonical);
+    }
+    // The other store may still use a verified historical key for a source
+    // it cannot replay. Only a unique, agreed alias can join that row.
+    const canonical = hex(key);
+    let match;
+    for (const { prior } of readers) {
+      for (const { legacy_key } of prior.iterate(key)) {
+        const candidate = samples.get(hex(legacy_key));
+        if (!candidate || targets(legacy_key).some(target => hex(target) !== canonical)) continue;
+        if (match && match !== candidate) return undefined;
+        match = candidate;
+      }
+    }
+    return match;
+  };
+}
+
+export function readTimingRows(store, { supplement = null, withRevision = false, day } = {}) {
   // Bound daily sharing reads before materializing rows. The all-history
   // dashboard/export limit must not make a small day unavailable merely
   // because retained history outside that day exceeds the export ceiling.
@@ -493,30 +555,28 @@ export function readTimingRows(store, { supplement = null, withRevision = false,
     const start = Date.parse(`${day}T00:00:00.000Z`);
     safe(Number.isSafeInteger(start) && start >= 0
       && new Date(start).toISOString().slice(0, 10) === day, 'invalid_day');
-    window = [start, start + 86_400_000];
+    window = [start, start + 86_400_000 - 1];
   }
   // Correlation handles remain local. Only joined numeric observations leave
   // this owner; a supplemental scan cannot add turns or replace old metrics.
-  let extras = null;
+  let byTimingKey = null;
   if (supplement) {
     safe(store.key.equals(supplement.key), 'correlation_mismatch');
-    const candidates = supplement.db.prepare(`SELECT key,at,model,effort,tokens,reasoning,duration,ttft,
-      responses,covered,quality,sample_tokens,sample_duration FROM turn
-      WHERE sample_method='tool_free'${window ? ' AND at>=? AND at<?' : ''}
+    const candidates = supplement.db.prepare(`SELECT p.key,t.at,t.model,t.effort,t.tokens,t.reasoning,t.duration,t.ttft,
+      t.responses,t.covered,t.quality,t.sample_tokens,t.sample_duration FROM turn_projection p
+      JOIN turn t ON t.source=p.source AND t.key=COALESCE(p.observation_key,p.key)
+      WHERE p.conflicting=0 AND t.sample_method='tool_free'${window ? ' AND p.at BETWEEN ? AND ?' : ''}
       LIMIT 100001`).all(...(window ?? []));
     safe(candidates.length <= 100000, 'export_limit');
-    extras = new Map(candidates.map(row => [Buffer.from(row.key).toString('hex'), row]));
+    const samples = new Map(candidates.map(row => [Buffer.from(row.key).toString('hex'), row]));
+    byTimingKey = timingSupplementLookup(store, supplement, samples);
   }
-  const remoteFilter = localThreadKeys.length > 0
-    ? `source NOT IN (SELECT id FROM source WHERE json_extract(snapshot,'$.sshThreadKey') IN (SELECT value FROM json_each(?)))` : null;
-  const predicates = [window === null ? null : 'at>=? AND at<?', remoteFilter].filter(Boolean);
-  const rows = store.db.prepare(`SELECT key,at,model,effort,tokens,reasoning,duration,ttft,
-    responses,covered,quality,sample_tokens,sample_reasoning,sample_duration,
-    sample_responses,sample_total_responses,sample_method,turn_duration,speed_mode,
-    speed_mode_source,api_service_tier FROM turn${predicates.length ? ` WHERE ${predicates.join(' AND ')}` : ''}
-    ORDER BY at LIMIT 100001`).all(...(window ?? []), ...(remoteFilter ? [JSON.stringify(localThreadKeys)] : []));
+  const rows = store.db.prepare(`SELECT p.key,p.conflicting,${PRIMARY_TURN_COLUMNS.map(column => `t.${column}`).join(',')}
+    FROM turn_projection p JOIN turn t ON t.source=p.source AND t.key=COALESCE(p.observation_key,p.key)
+    ${window ? ' WHERE p.at BETWEEN ? AND ?' : ''} ORDER BY p.at,p.key LIMIT 100001`).all(...(window ?? []));
   safe(rows.length <= 100000, 'export_limit');
-  const result = rows.map(({ key, turn_duration, speed_mode, speed_mode_source, api_service_tier, ...row }) => {
+  const result = rows.map(({ key, conflicting, turn_duration, speed_mode, speed_mode_source, api_service_tier, ...row }) => {
+    if (conflicting) return { ...row, ...INVALID_TIMING, quality: 'conflicting_duplicate' };
     // Legacy v1 rows predate the performance supplement. Keep their exact
     // reporting shape; newly parsed rows carry at least the explicit unknown
     // mode/service values and therefore expose the additive nullable fields.
@@ -526,7 +586,7 @@ export function readTimingRows(store, { supplement = null, withRevision = false,
       row.speed_mode_source = speed_mode_source;
       row.api_service_tier = api_service_tier;
     }
-    const extra = extras?.get(Buffer.from(key).toString('hex'));
+    const extra = byTimingKey?.(key);
     if (extra && row.model !== null && ['at', 'model', 'effort', 'tokens', 'reasoning',
       'duration', 'ttft', 'responses', 'covered', 'quality'].every(field => row[field] === extra[field])) {
       row.tool_free_tokens = extra.sample_tokens;
@@ -559,6 +619,75 @@ async function verifyTimingSource(store, path, handle, before) {
   return after;
 }
 
+function sameTimingEvidence(left, right) {
+  return PRIMARY_TURN_COLUMNS.every(column => left[column] === right[column]);
+}
+
+function selectTimingObservation(rows) {
+  let first = null, complete = null, partial = null, blocked = null;
+  let conflict = false, partialDisagreement = false;
+  const observed = new Map();
+  for (const row of rows) {
+    if (row.quality === 'blocked_source') { blocked ??= row; continue; }
+    first ??= row;
+    if (row.quality === 'conflicting_duplicate') conflict = true;
+    if (row.quality === 'complete') {
+      if (complete !== null && !sameTimingEvidence(complete, row)) conflict = true;
+      complete ??= row;
+    } else {
+      if (partial !== null && !sameTimingEvidence(partial, row)) partialDisagreement = true;
+      partial ??= row;
+    }
+    for (const column of TIMING_IDENTITY_EVIDENCE) {
+      const value = row[column];
+      if (value == null || value === 'unknown') continue;
+      if (observed.has(column) && observed.get(column) !== value) conflict = true;
+      observed.set(column, value);
+    }
+  }
+  conflict ||= complete === null && partialDisagreement;
+  return { row: conflict ? first : complete ?? first ?? blocked, conflict };
+}
+
+async function refreshTimingProjection(db, signal) {
+  // A confirmed legacy key is no longer its own logical turn. Remove any
+  // earlier projection under that key as part of publishing the association.
+  const aliasesRemoved = db.prepare('DELETE FROM turn_projection WHERE key IN ('
+    + 'SELECT a.legacy_key FROM timing_turn_alias a JOIN timing_changed_keys c ON c.key=a.legacy_key)').run().changes;
+  let changed = aliasesRemoved > 0;
+  const keys = db.prepare('SELECT DISTINCT COALESCE(a.key,c.key) AS key FROM timing_changed_keys c'
+    + ' LEFT JOIN timing_turn_alias a ON a.legacy_key=c.key');
+  const candidates = db.prepare('SELECT * FROM turn WHERE key=?'
+    + ' UNION ALL SELECT t.* FROM timing_turn_alias a JOIN turn t ON t.key=a.legacy_key WHERE a.key=?'
+    + ' ORDER BY at,key,source');
+  const prior = db.prepare('SELECT source,at,observation_key,conflicting FROM turn_projection WHERE key=?');
+  const remove = db.prepare('DELETE FROM turn_projection WHERE key=?');
+  const update = db.prepare('INSERT INTO turn_projection(key,source,at,observation_key,conflicting) VALUES (?,?,?,?,?)'
+    + ' ON CONFLICT(key) DO UPDATE SET source=excluded.source,at=excluded.at,'
+    + ' observation_key=excluded.observation_key,conflicting=excluded.conflicting');
+  let processed = 0;
+  for (const { key } of keys.iterate()) {
+    if (signal && ++processed % 1024 === 0) {
+      await yieldTurn();
+      if (signal.aborted) throw new Error('cancelled');
+    }
+    const existing = prior.get(key);
+    const { row, conflict } = selectTimingObservation(candidates.iterate(key, key));
+    if (!row) {
+      changed = remove.run(key).changes > 0 || changed;
+      continue;
+    }
+    const observationKey = Buffer.from(key).equals(row.key) ? null : row.key;
+    if (existing && existing.source === row.source && existing.at === row.at
+        && existing.conflicting === Number(conflict)
+        && (observationKey === null ? existing.observation_key === null
+          : existing.observation_key !== null && Buffer.from(observationKey).equals(existing.observation_key))) continue;
+    update.run(key, row.source, row.at, observationKey, Number(conflict));
+    changed ||= existing !== undefined;
+  }
+  return changed;
+}
+
 async function commitTimingBatch(store, { old, sourceKey, before, upgradingParser, rebuildKind,
   resetStaging, start, end, signal, onReadLine, exhausted, readLines, verifyAfter, fingerprintAt, boundSshSource = false }) {
   const { db, key, createParser } = store;
@@ -568,26 +697,53 @@ async function commitTimingBatch(store, { old, sourceKey, before, upgradingParse
       if (!old) db.prepare('INSERT INTO source(digest,fingerprint,cursor,snapshot,state) VALUES (?,?,?,?,?)')
         .run(sourceKey, '', 0, JSON.stringify(before), '{}');
       const source = old?.id ?? Number(db.prepare('SELECT last_insert_rowid() AS id').get().id);
+      db.exec('DELETE FROM timing_changed_keys');
+      const remember = db.prepare('INSERT OR IGNORE INTO timing_changed_keys VALUES (?)');
+      const rememberSource = db.prepare('INSERT OR IGNORE INTO timing_changed_keys SELECT key FROM turn WHERE source=?');
+      const aliasExists = db.prepare('SELECT key FROM timing_turn_alias WHERE legacy_key=?');
+      const aliasTarget = db.prepare('SELECT 1 FROM timing_turn_alias WHERE key=? LIMIT 1');
+      const proveLegacy = db.prepare('SELECT 1 FROM turn t JOIN source s ON s.id=t.source'
+        + ' WHERE t.key=? AND s.parser_version<=22 LIMIT 1');
+      const addAlias = db.prepare('INSERT INTO timing_turn_alias VALUES (?,?)');
+      function associateLegacy(turnKey, legacyKey) {
+        if (legacyKey === null) return;
+        const known = aliasExists.get(legacyKey);
+        if (known) {
+          safe(Buffer.from(known.key).equals(turnKey), 'conflicting_timing_identity');
+          return;
+        }
+        if (!proveLegacy.get(legacyKey)) return;
+        safe(!aliasExists.get(turnKey) && !aliasTarget.get(legacyKey), 'conflicting_timing_identity');
+        addAlias.run(legacyKey, turnKey);
+        remember.run(legacyKey);
+        remember.run(turnKey);
+      }
       // Parser repairs and source rebuilds may span many bounded reads. Keep
       // prior live rows until the complete replacement commits atomically.
       const table = stagedReplay ? 'parser_replay_turn' : 'turn';
       if (resetStaging) db.prepare('DELETE FROM parser_replay_turn WHERE source=?').run(source);
-      const insert = db.prepare(`INSERT OR IGNORE INTO ${table}
-        (key,source,offset,${PRIMARY_TURN_COLUMNS.join(',')})
-        VALUES (${new Array(3 + PRIMARY_TURN_COLUMNS.length).fill('?').join(',')})`);
-      const existing = db.prepare(`SELECT ${PRIMARY_TURN_COLUMNS.join(',')} FROM ${table} WHERE key=?`);
-      const conflictFields = "model=NULL,effort=NULL,duration=NULL,ttft=NULL,sample_tokens=NULL,sample_reasoning=NULL,sample_duration=NULL,sample_responses=0,sample_method=NULL,turn_duration=NULL,speed_mode=NULL,speed_mode_source=NULL,api_service_tier=NULL,quality='conflicting_duplicate'";
-      const conflict = db.prepare(`UPDATE ${table} SET ${conflictFields} WHERE key=?`);
+      const columns = stagedReplay ? `${TURN_COLUMNS},legacy_key` : TURN_COLUMNS;
+      const insert = db.prepare(`INSERT INTO ${table} (${columns})
+        VALUES (${columns.split(',').map(() => '?').join(',')})`);
+      const existing = db.prepare(`SELECT ${PRIMARY_TURN_COLUMNS.join(',')} FROM ${table} WHERE source=? AND key=?`);
+      const conflict = db.prepare(`UPDATE ${table} SET quality='conflicting_duplicate' WHERE source=? AND key=?`);
       const saved = resetStaging ? null : old ? JSON.parse(old.state) : null;
       let discardLine = saved?.discardLine === true;
-      const parser = createParser(key, saved, t => {
-        const turnKey = Buffer.from(t.key, 'hex');
-        const prior = existing.get(turnKey);
-        const values = PRIMARY_TURN_COLUMNS.map(column => t[column] ?? null);
-        if (prior) {
-          if (PRIMARY_TURN_COLUMNS.some((column, index) => prior[column] !== values[index])) conflict.run(turnKey);
-        } else insert.run(turnKey, source, t.offset, ...values);
-      }, { boundSshSource });
+      const parser = createParser(key, saved, turn => {
+        const turnKey = Buffer.from(turn.key, 'hex');
+        const legacyKey = turn.legacyKey === undefined ? null : Buffer.from(turn.legacyKey, 'hex');
+        safe(turnKey.length === 32 && (legacyKey === null || legacyKey.length === 32 && !legacyKey.equals(turnKey)),
+          'invalid_timing_identity');
+        const prior = existing.get(source, turnKey);
+        const values = PRIMARY_TURN_COLUMNS.map(column => turn[column] ?? null);
+        if (!prior) insert.run(turnKey, source, turn.offset, ...values, ...(stagedReplay ? [legacyKey] : []));
+        else if (prior.quality !== 'conflicting_duplicate'
+            && PRIMARY_TURN_COLUMNS.some((column, index) => prior[column] !== values[index])) conflict.run(source, turnKey);
+        if (!stagedReplay) {
+          associateLegacy(turnKey, legacyKey);
+          remember.run(turnKey);
+        }
+      }, { boundSshSource, legacyLocalKeys: true });
       const receipt = await readLines({ start, end, signal,
         onLine: (line, offset, partial) => {
           if (discardLine) discardLine = false;
@@ -609,31 +765,45 @@ async function commitTimingBatch(store, { old, sourceKey, before, upgradingParse
       // exhausted for this file version so it is not retried forever; a later
       // append triggers the bounded late-source rebuild and parses that line.
       after.exhausted = exhausted;
-      if (state.blocked) db.prepare(`UPDATE ${table} SET model=NULL,effort=NULL,duration=NULL,ttft=NULL,sample_tokens=NULL,sample_reasoning=NULL,sample_duration=NULL,sample_responses=0,sample_method=NULL,turn_duration=NULL,speed_mode=NULL,speed_mode_source=NULL,api_service_tier=NULL,quality='blocked_source' WHERE source=?`).run(source);
+      let invalidatedByBlock = false;
+      if (state.blocked) {
+        const blocked = db.prepare(`UPDATE ${table} SET model=NULL,effort=NULL,duration=NULL,ttft=NULL,sample_tokens=NULL,sample_reasoning=NULL,sample_duration=NULL,sample_responses=0,sample_method=NULL,turn_duration=NULL,speed_mode=NULL,speed_mode_source=NULL,api_service_tier=NULL,quality='blocked_source' WHERE source=? AND quality<>'blocked_source'`).run(source);
+        if (!stagedReplay && blocked.changes > 0) {
+          rememberSource.run(source);
+          invalidatedByBlock = true;
+        }
+      }
       const replacementComplete = stagedReplay && after.exhausted;
       if (replacementComplete) {
-        db.prepare('DELETE FROM turn WHERE source=?').run(source);
-        // Preserve the original cross-source duplicate/conflict policy when
-        // the staged replacement joins the live measurement set.
-        db.prepare(`UPDATE turn SET ${conflictFields} WHERE key IN (
-          SELECT staged.key FROM parser_replay_turn staged JOIN turn live ON live.key=staged.key
-          WHERE staged.source=? AND (${PRIMARY_TURN_COLUMNS.map(column => `live.${column} IS NOT staged.${column}`).join(' OR ')})
-        )`).run(source);
-        const columns = ['key', 'source', 'offset', ...PRIMARY_TURN_COLUMNS].join(',');
-        db.prepare(`INSERT OR IGNORE INTO turn (${columns}) SELECT ${columns} FROM parser_replay_turn WHERE source=?`).run(source);
-        db.prepare('DELETE FROM parser_replay_turn WHERE source=?').run(source);
+        const aliases = db.prepare('SELECT key,legacy_key FROM parser_replay_turn WHERE source=? AND legacy_key IS NOT NULL');
+      let processed = 0;
+      for (const { key, legacy_key } of aliases.iterate(source)) {
+        if (signal && ++processed % 1024 === 0) {
+          await yieldTurn();
+          if (signal.aborted) throw new Error('cancelled');
+        }
+        associateLegacy(key, legacy_key);
       }
+        rememberSource.run(source);
+        db.prepare('DELETE FROM turn WHERE source=?').run(source);
+        db.prepare(`INSERT INTO turn (${TURN_COLUMNS}) SELECT ${TURN_COLUMNS} FROM parser_replay_turn WHERE source=?`).run(source);
+        db.prepare('DELETE FROM parser_replay_turn WHERE source=?').run(source);
+        rememberSource.run(source);
+      }
+    const changedSelection = await refreshTimingProjection(db, signal);
       const previousRevision = old === undefined ? 0 : old.revision;
       const previousTelemetryRevision = old === undefined ? 0 : old.telemetry_revision;
       safe(Number.isSafeInteger(previousRevision) && previousRevision >= 0, 'invalid_revision');
       safe(Number.isSafeInteger(previousTelemetryRevision) && previousTelemetryRevision >= 0, 'invalid_telemetry_revision');
-      const invalidated = replacementComplete && (upgradingParser || rebuildKind !== 'none');
+      const invalidated = changedSelection || replacementComplete || invalidatedByBlock;
       const revision = previousRevision + (invalidated ? 1 : 0);
       const telemetryRevision = previousTelemetryRevision + 1;
       safe(Number.isSafeInteger(revision) && revision >= 0, 'invalid_revision');
       safe(Number.isSafeInteger(telemetryRevision) && telemetryRevision >= 1, 'invalid_telemetry_revision');
-      db.prepare('UPDATE source SET fingerprint=?,cursor=?,snapshot=?,state=?,revision=?,telemetry_revision=?,parser_version=?,replay_parser_version=?,rebuild_kind=? WHERE id=?')
-        .run(await fingerprintAt(nextOffset), nextOffset,
+    const fingerprint = await fingerprintAt(nextOffset);
+    if (signal?.aborted) throw new Error('cancelled');
+    db.prepare('UPDATE source SET fingerprint=?,cursor=?,snapshot=?,state=?,revision=?,telemetry_revision=?,parser_version=?,replay_parser_version=?,rebuild_kind=? WHERE id=?')
+      .run(fingerprint, nextOffset,
           JSON.stringify(after), JSON.stringify(state), revision, telemetryRevision,
           upgradingParser && !replacementComplete ? old.parser_version : store.parserVersion,
           upgradingParser && !replacementComplete ? store.parserVersion : 0,

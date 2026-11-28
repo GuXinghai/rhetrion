@@ -47,6 +47,7 @@ an informal archive.
 | Schemas | [Schema and contract lifecycle](./reference/schema-contracts.md) | Canonical owners, mirrors, generators, versioning, and retirement |
 | Local index | [Local index store schema](./reference/local-index-schema.md) | v2 store identifiers, tables, source cursors, incremental refresh, rollup and audit contracts, and fail-closed open rules |
 | Local recovery | [Local index recovery](./runbooks/local-index-recovery.md) | Preservation-first diagnosis, copy-first rehearsal, the audit, and what cannot be rebuilt from rollouts; never relabel or destroy the only store |
+| Timing store transition | [Per-source timing observations](./decisions/2026-11-29-timing-source-observations.md) | Current timing schemas and the authorized scope of the protected copy conversion |
 | Legacy Windows ACL recovery | [Windows legacy ACL continuity copy](./runbooks/2026-10-13-windows-legacy-acl-copy.md) | Explicit frozen-source, copy-only bounded continuity bundle; original profile remains authoritative and profile activation stays blocked |
 | Platform support | [Platform support and qualification](./reference/platform-support.md) | Windows is the only supported platform; released artifact assurances and qualification gates are Windows-only |
 | Release verification | [Verify a local artifact](./verify-release.md) | User-facing checksum, native trust, manifest, and evidence verification |

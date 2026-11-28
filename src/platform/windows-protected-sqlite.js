@@ -8,7 +8,7 @@ import {
 const CONTRACT_VERSION = "windows-credential-audit-file-guard-v1";
 const trustedErrors = new WeakSet();
 const ERROR_CODES = new Set([
-  "invalid_configuration", "unavailable", "security_policy", "release_failed", "foreign",
+  "invalid_configuration", "unavailable", "security_policy", "release_failed", "foreign", "already_exists",
 ]);
 
 export class WindowsProtectedSqliteError extends Error {
@@ -148,12 +148,12 @@ function validIdentity(value) {
 
 // The callers retain ownership of allowed database names and schema policy.
 // This adapter only creates owner-protected files and pins their identities.
-export function acquireProtectedSqliteFiles({ native, path, pathApi = win32 }) {
+export function acquireProtectedSqliteFiles({ native, path, pathApi = win32, requireNew = false }) {
   validateProtectedSqliteBinding(native);
   let valid = false;
   try {
     valid = typeof path === "string" && path.length > 0 && path.length <= 4_096
-      && !path.includes("\0") && pathApi.isAbsolute(path);
+      && !path.includes("\0") && pathApi.isAbsolute(path) && typeof requireNew === "boolean";
   } catch { /* Invalid path adapters cannot expose private details. */ }
   if (!valid) fail("invalid_configuration");
   const guards = [];
@@ -172,6 +172,7 @@ export function acquireProtectedSqliteFiles({ native, path, pathApi = win32 }) {
           exists = error?.code === "EEXIST" || error?.code === "WINDOWS_FILESYSTEM_ALREADY_EXISTS";
         } catch { /* Preserve the fixed acquisition failure. */ }
         if (!exists) throw error;
+        if (requireNew) fail("already_exists");
       }
     }
     for (const file of [path, `${path}-journal`]) {

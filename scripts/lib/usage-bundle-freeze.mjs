@@ -4,7 +4,7 @@ import { win32, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { loadWindowsLegacyStateReadBinding } from "../../src/platform/index.js";
+import { loadWindowsLegacyStateReadBinding, TIMING_STORE_SCHEMA_VERSIONS } from "../../src/platform/index.js";
 import { stableJson } from "../../src/export/canonical-json.js";
 import { openOperation } from "./release-operation.mjs";
 import { selectUsageStateBundle } from "./usage-state-bundle.mjs";
@@ -29,6 +29,8 @@ const CORE_DATABASES = Object.freeze({
 });
 const TIMING_SOURCE_COLUMNS = ["id", "digest", "fingerprint", "cursor", "snapshot", "state", "revision", "telemetry_revision", "parser_version", "replay_parser_version", "rebuild_kind"];
 const TIMING_TURN_COLUMNS = ["key", "source", "offset", "at", "model", "effort", "tokens", "reasoning", "duration", "ttft", "responses", "covered", "quality", "sample_tokens", "sample_reasoning", "sample_duration", "sample_responses", "sample_total_responses", "sample_method", "turn_duration", "speed_mode", "speed_mode_source", "api_service_tier"];
+const TIMING_PROJECTION_COLUMNS = ["key", "source", "at", "observation_key", "conflicting"];
+const TIMING_ALIAS_COLUMNS = ["legacy_key", "key"];
 const SOURCE_FILES = ["native/windows-filesystem/binding.gyp", "native/windows-filesystem/windows-filesystem.cc", "native/windows-filesystem/usage-freeze.inc"];
 const METHODS = ["openUsageFreezeDirectory", "reopenUsageFreezeDirectory", "openUsageFreezeChildDirectory",
   "openUsageFreezeParentDirectory", "reopenUsageFreezeParentDirectory", "sealUsageFreezeParentDirectory",
@@ -417,10 +419,16 @@ export async function openUsageBundleFreezeQualification(options) {
           db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;");
           db.enableDefensive?.(true);
           const application = db.prepare("PRAGMA application_id").get().application_id, version = db.prepare("PRAGMA user_version").get().user_version;
-          const expectedVersion = core?.version ?? (request.timingIdentity === "legacy" ? 10 : 12) + (timing[1] === "inference-timing-tool-free-v1" ? 1 : 0);
+          const supplement = timing?.[1] === "inference-timing-tool-free-v1";
+          const timingOffset = supplement ? 1 : 0;
+          const expectedVersion = core?.version ?? (request.timingIdentity === "legacy"
+            ? 10 + timingOffset : TIMING_STORE_SCHEMA_VERSIONS[supplement ? 3 : 2]);
+          const successorTiming = timing && request.timingIdentity === "current" && version === expectedVersion;
+          const predecessorTiming = timing && request.timingIdentity === "current" && version === 12 + timingOffset;
           const historicalTiming = !core && request.includeHistoricalTiming === true
             && version === (timing[1] === "inference-timing-tool-free-v1" ? 5 : 4);
-          if (application !== (core?.application ?? 0x54425450) || version !== expectedVersion && !historicalTiming) fail("DATABASE_UNSUPPORTED");
+          if (application !== (core?.application ?? 0x54425450)
+              || version !== expectedVersion && !historicalTiming && !predecessorTiming) fail("DATABASE_UNSUPPORTED");
           if (historicalTiming) {
             // Known 4/5 physical contract: no parser/rebuild/replay metadata.
             // Inspect it as recorded; never fabricate a historical parser version.
@@ -434,7 +442,21 @@ export async function openUsageBundleFreezeQualification(options) {
           if (core && db.prepare(core.marker).get()?.marker !== core.value) fail("DATABASE_UNSUPPORTED");
           if (db.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok" || db.prepare("PRAGMA foreign_key_check").get() !== undefined) fail("DATABASE_INTEGRITY");
           const tables = {};
-          const timingTables = historicalTiming ? ["source", "turn"] : ["source", "turn", "parser_replay_turn"];
+          const timingColumns = {
+            source: historicalTiming ? TIMING_SOURCE_COLUMNS.slice(0, 8) : TIMING_SOURCE_COLUMNS,
+            turn: TIMING_TURN_COLUMNS,
+            ...(!historicalTiming && { parser_replay_turn: successorTiming ? [...TIMING_TURN_COLUMNS, "legacy_key"] : TIMING_TURN_COLUMNS }),
+            ...(successorTiming && { turn_projection: TIMING_PROJECTION_COLUMNS, timing_turn_alias: TIMING_ALIAS_COLUMNS }),
+          };
+          const timingTables = Object.keys(timingColumns);
+          if (successorTiming) {
+            const names = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name);
+            if (stableJson(names) !== stableJson(["metadata", ...timingTables].sort())) fail("DATABASE_UNSUPPORTED");
+            for (const [table, expected] of Object.entries(timingColumns)) {
+              const columns = db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name).sort();
+              if (stableJson(columns) !== stableJson([...expected].sort())) fail("DATABASE_UNSUPPORTED");
+            }
+          }
           for (const table of core?.tables ?? timingTables) {
             const count = db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count;
             if (!Number.isSafeInteger(count) || count < 0 || !core && count > 100000) fail("COUNTS_INVALID");
@@ -449,18 +471,18 @@ export async function openUsageBundleFreezeQualification(options) {
                 || request.timingIdentity === "current" && metadata[0].identity_version !== "usage-monitor-timing-identity-v1") fail("TIMING_IDENTITY_INVALID");
             const key = Buffer.from(metadata[0].key).toString("hex"), scope = file.relativePath.split("/").slice(1, -1).join("/");
             if (timingKeys.has(scope) && timingKeys.get(scope) !== key) fail("TIMING_CORRELATION_MISMATCH"); timingKeys.set(scope, key);
-            const sourceColumns = historicalTiming ? TIMING_SOURCE_COLUMNS.slice(0, 8) : TIMING_SOURCE_COLUMNS;
             for (const table of timingTables) {
-              const columns = table === "source" ? sourceColumns : TIMING_TURN_COLUMNS;
+              const columns = timingColumns[table];
               const bytes = db.prepare(`SELECT COALESCE(SUM(${columns.map(name => `COALESCE(length(${name}),0)`).join("+")}),0) AS bytes FROM ${table}`).get().bytes;
               if (!Number.isSafeInteger(bytes) || bytes < 0) fail("TIMING_STATE_TOO_LARGE");
               timingBytes += bytes; timingRows += tables[table];
               if (timingBytes > 32 * 1024 ** 2 || timingRows > 100000) fail("TIMING_STATE_TOO_LARGE");
             }
-            const rows = table => db.prepare(`SELECT ${(table === "source" ? sourceColumns : TIMING_TURN_COLUMNS).join(",")} FROM ${table}`).all().map(row => Object.fromEntries(Object.entries(row)
+            const rows = table => db.prepare(`SELECT ${timingColumns[table].join(",")} FROM ${table}`).all().map(row => Object.fromEntries(Object.entries(row)
               .map(([name, value]) => [name, value instanceof Uint8Array ? Buffer.from(value).toString("hex") : value])));
-            record.timing = { role: timing[1] === "inference-timing-v2" ? "primary" : "supplement", key,
+            record.timing = { role: supplement ? "supplement" : "primary", key,
               sources: rows("source"), turns: rows("turn"), replayTurns: historicalTiming ? [] : rows("parser_replay_turn"),
+              ...(successorTiming ? { turnProjection: rows("turn_projection"), turnAliases: rows("timing_turn_alias") } : {}),
               ...(historicalTiming ? { sourceSchema: version, historicalParserVersion: "not_recorded", replayTable: "absent_in_verified_v4_v5_contract" } : {}) };
           }
           databases.push(record); db.close(); connections.pop();

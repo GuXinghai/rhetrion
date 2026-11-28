@@ -19,9 +19,9 @@ export function createTimingFilesystem({ platform = process.platform,
   return {
     openSource: path => sources.open(path),
     namedStat: sources.namedStat,
-    async prepare(directory) {
+    async prepare(directory, { requireNew = false } = {}) {
       const dir = resolve(directory), file = join(dir, 'timing-experiment.sqlite');
-      const lease = acquireProtectedSqliteFiles({ native, path: file, pathApi });
+      const lease = acquireProtectedSqliteFiles({ native, path: file, pathApi, requireNew });
       const { created } = lease;
       try {
         for (const suffix of ['-wal', '-shm']) {

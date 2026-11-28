@@ -190,6 +190,7 @@ export { createWorkUsageProjectResolver, createCodexWorkUsageProjectResolver, no
 export { readCodexLocalProjectMemberships } from "./local-codex-projects.js";
 
 export { openTimingStore, ingestTimingFile, ingestSshTimingSource, timingReport, readTimingRows } from './inference-timing-store.js';
+export { TIMING_STORE_SCHEMA_VERSIONS } from './inference-timing-store.js';
 export { forEachRolloutLine, ROLLOUT_LINE_BYTES } from './rollout-line-reader.js';
 export { readCodexRuntimeLogBatch } from './codex-runtime-log-reader.js';
 export { createOwnerOnlyAtomicFilePublisher } from "./owner-only-atomic-file-storage.js";

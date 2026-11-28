@@ -1,11 +1,10 @@
 // Diagnostic timing only. Qualified rows may feed the separately reviewed
 // daily performance projection, never accounting or transport authority.
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { isCodexApiSession } from './tier-normalization.js';
 
 export const METHOD = 2;
-// Parsing semantics can advance without changing stable timing HMAC identities.
-export const INFERENCE_TIMING_PARSER_VERSION = 22;
+export const INFERENCE_TIMING_PARSER_VERSION = 24;
 export const MAX_STATE_BYTES = 128 * 1024;
 const MAX_TIER_EVENTS = 512;
 const MAX_CONTEXT_HISTORY = 512;
@@ -28,6 +27,15 @@ export const digest = (key, domain, value) => createHmac('sha256', key)
 const integer = x => Number.isSafeInteger(x) && x >= 0;
 const stamp = x => typeof x === 'string' ? Date.parse(x) : NaN;
 const id = x => typeof x === 'string' && x.length > 0 && x.length <= 256;
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
+const PROJECTABLE_ID = /^[!-~]{1,256}$/u;
+// Match the remote content-free projection before applying the local keyed
+// digest. Unsupported local IDs retain their existing local-only identity.
+function projectedIdentity(kind, value) {
+  if (!PROJECTABLE_ID.test(value)) return value;
+  const normalized = kind === 'thread' && UUID.test(value) ? value.toLowerCase() : value;
+  return createHash('sha256').update(`codex-ssh-${kind}/v1\0`).update(normalized).digest('hex');
+}
 const TIER_RAW = /^[A-Za-z0-9._:-]{1,64}$/u;
 
 function modeFromRawTier(rawTier, source = 'rollout_thread_settings') {
@@ -199,7 +207,9 @@ function modeForTurn(turn) {
   return { speed_mode: turn.mode, speed_mode_source: turn.modeSource };
 }
 
-export function createParser(key, saved, onTurn, { toolFree = false, boundSshSource = false } = {}) {
+export function createParser(key, saved, onTurn, {
+  toolFree = false, boundSshSource = false, legacyLocalKeys = false,
+} = {}) {
   const s = saved ?? { own: null, blocked: false, model: null, effort: null, turns: {},
     legacyTotal: null,
     diagnostics: { malformed: 0, oversized: 0, orphan: 0, capacity: 0, completed: 0 } };
@@ -261,6 +271,8 @@ export function createParser(key, saved, onTurn, { toolFree = false, boundSshSou
     }
   }
   const hash = (domain, value) => digest(key, domain, value);
+  const sessionKey = value => hash('session', boundSshSource ? value : projectedIdentity('thread', value));
+  const turnKeyFor = value => hash('turn', `${s.own}/${boundSshSource ? value : projectedIdentity('turn', value)}`);
   const bad = (t, reason) => {
     t.bad = true; t.problem ??= reason; t.windowBad = true;
     if (!['unreadable_evidence', 'item_interval', 'window_endpoint'].includes(reason)) t.fatal = true;
@@ -519,11 +531,13 @@ export function createParser(key, saved, onTurn, { toolFree = false, boundSshSou
       if (s.own || !id(p.id) || boundSshSource && !ownsHeader
           || p.forked_from_id && !ownsHeader || isCodexApiSession(p)) { s.blocked = true; s.turns = {}; return; }
       s.ownedFork = Boolean(ownsHeader && p.forked_from_id);
-      s.own = hash('session', p.id); return;
+      s.own = sessionKey(p.id);
+      if (legacyLocalKeys && !boundSshSource) s.legacyOwn = hash('session', p.id);
+      return;
     }
     if (!s.own) return;
     if (r.type === 'compacted') { invalidate(); return; }
-    const tid = id(p.turn_id) ? hash('turn', `${s.own}/${p.turn_id}`) : null;
+    const tid = id(p.turn_id) ? turnKeyFor(p.turn_id) : null;
     if (toolFree) {
       // Tool-free admission remains an intentionally narrower sidecar. New
       // timing declarations are not proof of a tool-free turn and therefore
@@ -551,7 +565,7 @@ export function createParser(key, saved, onTurn, { toolFree = false, boundSshSou
           if (f.counts > 0 || turn.responses > 0) f.bad = true;
           const sourceTurn = p.internal_chat_message_metadata_passthrough?.turn_id;
           if (sourceTurn !== undefined && (!id(sourceTurn)
-            || hash('turn', `${s.own}/${sourceTurn}`) !== turnKey)) f.bad = true;
+            || turnKeyFor(sourceTurn) !== turnKey)) f.bad = true;
           f.outputSeen = true;
         }
         if ((event && p.type === 'item_completed' || r.type === 'token_usage_record')
@@ -562,7 +576,7 @@ export function createParser(key, saved, onTurn, { toolFree = false, boundSshSou
     }
     if (r.type === 'event_msg' && p.type === 'thread_settings_applied') {
       if (toolFree) { rejectToolFree(); return; }
-      if (s.ownedFork && (!id(p.thread_id) || hash('session', p.thread_id) !== s.own)) return;
+      if (s.ownedFork && (!id(p.thread_id) || sessionKey(p.thread_id) !== s.own)) return;
       setTierEvent(p, at);
       return;
     }
@@ -583,7 +597,7 @@ export function createParser(key, saved, onTurn, { toolFree = false, boundSshSou
         return;
       }
       const meta = p.internal_chat_message_metadata_passthrough;
-      const target = id(meta?.turn_id) ? hash('turn', `${s.own}/${meta.turn_id}`) : null;
+      const target = id(meta?.turn_id) ? turnKeyFor(meta.turn_id) : null;
       const t = s.turns[target];
       if (!t) { for (const a of Object.values(s.turns)) a.legacy.windowBad = true; return; }
       const l = t.legacy;
@@ -661,7 +675,7 @@ export function createParser(key, saved, onTurn, { toolFree = false, boundSshSou
       return;
     }
     if (r.type === 'event_msg' && p.type === 'item_completed') {
-      if (!id(p.thread_id) || hash('session', p.thread_id) !== s.own) { bad(t, 'identity'); return; }
+      if (!id(p.thread_id) || sessionKey(p.thread_id) !== s.own) { bad(t, 'identity'); return; }
       if (!['Reasoning', 'AgentMessage'].includes(p.item?.type)) return;
       const a = p.started_at_ms, b = p.completed_at_ms;
       const l = t.legacy;
@@ -679,7 +693,7 @@ export function createParser(key, saved, onTurn, { toolFree = false, boundSshSou
     }
     if (r.type === 'token_usage_record') {
       t.modernSeen = true;
-      if (!id(p.thread_id) || hash('session', p.thread_id) !== s.own || !id(p.response_id)) { bad(t, 'identity'); return; }
+      if (!id(p.thread_id) || sessionKey(p.thread_id) !== s.own || !id(p.response_id)) { bad(t, 'identity'); return; }
       const response = hash('response', p.response_id);
       if (t.seen[response]) { bad(t, 'duplicate_response'); t.first = null; t.lastItem = null; return; }
       if (t.responses >= 512) { bad(t, 'response_limit'); s.diagnostics.capacity++; return; }
@@ -740,8 +754,13 @@ export function createParser(key, saved, onTurn, { toolFree = false, boundSshSou
         : f?.counts === 1 && f.tokens > 0 && integer(f.tokens) && integer(f.reasoning);
       const throughput = toolFree && f && !f.bad && f.outputSeen && single
         && turnBoundary && !t.fatal && !attributionInvalid && !p.error && t.model !== null;
+      // Only a local record supplies the unprojected IDs needed for the
+      // previous key. Persist a keyed alias, never the IDs or a guessed join.
+      const legacyKey = legacyLocalKeys && !boundSshSource && /^[0-9a-f]{64}$/u.test(s.legacyOwn)
+        ? hash('turn', `${s.legacyOwn}/${p.turn_id}`) : null;
       // A fresh allowlist; never spread provider records into retained data.
-      if (integer(at)) onTurn({ key: tid, offset, at, model: attributionInvalid ? null : t.model,
+      if (integer(at)) onTurn({ key: tid, ...(legacyKey !== null && legacyKey !== tid ? { legacyKey } : {}),
+        offset, at, model: attributionInvalid ? null : t.model,
         effort: attributionInvalid ? null : t.effort, tokens: reconciled ? t.tokens : null,
         reasoning: reconciled ? t.reasoning : null, duration: valid ? t.duration : null,
         turn_duration: turnDuration, ...mode, api_service_tier: 'unknown',
@@ -781,5 +800,5 @@ export function createParser(key, saved, onTurn, { toolFree = false, boundSshSou
 // compatible with the existing timing database while the additive sidecar has
 // its own method and correlation key.
 export const TOOL_FREE_METHOD = 3;
-export const createToolFreeParser = (key, saved, onTurn) =>
-  createParser(key, saved, onTurn, { toolFree: true });
+export const createToolFreeParser = (key, saved, onTurn, { legacyLocalKeys = false } = {}) =>
+  createParser(key, saved, onTurn, { toolFree: true, legacyLocalKeys });

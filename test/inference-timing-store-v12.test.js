@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { chmod, mkdir, mkdtemp, realpath, rm, readFile, writeFile, appendFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, realpath, rename, rm, readFile, writeFile, appendFile } from 'node:fs/promises';
 import { appendFileSync, mkdirSync, writeFileSync, openSync, readSync, fstatSync, closeSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createParser, createToolFreeParser, digest, METHOD, TOOL_FREE_METHOD, MAX_STATE_BYTES, INFERENCE_TIMING_PARSER_VERSION } from '../src/providers/codex/logs.js';
-import { ingestTimingFile, ingestSshTimingSource, openTimingStore, readTimingRows } from '../src/platform/inference-timing-store.js';
+import { ingestTimingFile, ingestSshTimingSource, openTimingStore, readTimingRows,
+  TIMING_STORE_SCHEMA_VERSIONS } from '../src/platform/inference-timing-store.js';
 import { createTimingFilesystem } from '../src/platform/inference-timing-filesystem.js';
 
 const BASE = Date.parse('2026-09-01T12:00:00Z');
@@ -54,13 +56,194 @@ const syntheticNative = (() => {
 })();
 const syntheticFilesystem = createTimingFilesystem({ platform: 'win32', loadWindowsBinding: () => syntheticNative });
 const options = { createParser, digest, METHOD, MAX_STATE_BYTES, filesystem: syntheticFilesystem };
+const previousLocalParser = parse => (key, saved, onTurn) => parse(key, saved, ({ legacyKey, ...row }) => {
+  onTurn({ ...row, key: legacyKey });
+}, { legacyLocalKeys: true });
 
-test('SSH projected turns enter the performance store incrementally and local ownership prevents duplicates', async t => {
+test('local replay can associate an exact historical timing key across a saved parser checkpoint', () => {
+  const key = Buffer.alloc(32, 7);
+  const rows = fixture();
+  const received = [];
+  const parse = (parser, records) => {
+    for (const [index, record] of records.entries()) parser.line(Buffer.from(JSON.stringify(record)), index + 1, false);
+  };
+  const current = createParser(key, null, row => received.push(row), { legacyLocalKeys: true });
+  parse(current, rows.slice(0, 3));
+  const saved = JSON.parse(JSON.stringify(current.state()));
+  const resumed = createParser(key, saved, row => received.push(row), { legacyLocalKeys: true });
+  parse(resumed, rows.slice(3));
+  const previousOwner = digest(key, 'session', 'synthetic-session');
+  const previousTurn = digest(key, 'turn', `${previousOwner}/synthetic-turn`);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].legacyKey, previousTurn);
+  assert.notEqual(received[0].key, previousTurn);
+  assert.ok(!JSON.stringify(saved).includes('synthetic-session'));
+  assert.ok(!JSON.stringify(saved).includes('synthetic-turn'));
+});
+
+test('continued exact duplicate evidence survives replacement of either source and restart', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-duplicate-replacement-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [first, duplicate] = ['first.jsonl', 'duplicate.jsonl'].map(name => join(root, name));
+  const directory = join(root, 'store');
+  const config = { ...options, parserVersion: INFERENCE_TIMING_PARSER_VERSION };
+  await writeFile(first, lines(fixture()));
+  await writeFile(duplicate, lines(fixture()));
+  const store = await openTimingStore(directory, config);
+  try {
+    await ingestTimingFile(store, first);
+    await ingestTimingFile(store, duplicate);
+    assert.equal(readTimingRows(store).length, 1);
+  } finally { await store.close(); }
+  await writeFile(first, lines(fixture().slice(0, 1)));
+  const resumed = await openTimingStore(directory, config);
+  try {
+    assert.equal((await ingestTimingFile(resumed, first)).replayed, true);
+    assert.equal((await ingestTimingFile(resumed, duplicate)).unchanged, true);
+    assert.equal(readTimingRows(resumed).length, 1, 'the other source still has the complete turn');
+    await writeFile(duplicate, lines(fixture().slice(0, 1)));
+    assert.equal((await ingestTimingFile(resumed, duplicate)).replayed, true);
+    assert.deepEqual(readTimingRows(resumed), [], 'verified replacements both removed the turn');
+  } finally { await resumed.close(); }
+});
+
+test('a renamed local rollout joins its retained pre-v23 timing identity during an upgrade', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-legacy-rename-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [before, after] = ['before.jsonl', 'after.jsonl'].map(name => join(root, name));
+  const directory = join(root, 'store');
+  await writeFile(before, lines(fixture()));
+  const previous = await openTimingStore(directory, { ...options, createParser: previousLocalParser(createParser), parserVersion: 22 });
+  let original;
+  try {
+    await ingestTimingFile(previous, before);
+    original = readTimingRows(previous);
+    assert.equal(original.length, 1);
+  } finally { await previous.close(); }
+  await rename(before, after);
+  const current = await openTimingStore(directory, { ...options, parserVersion: INFERENCE_TIMING_PARSER_VERSION });
+  try {
+    await ingestTimingFile(current, after);
+    assert.deepEqual(readTimingRows(current), original, 'the unavailable old source is evidence for the same turn');
+    assert.equal(current.db.prepare('SELECT COUNT(*) AS count FROM turn').get().count, 2);
+    assert.equal(current.db.prepare('SELECT COUNT(*) AS count FROM timing_turn_alias').get().count, 1);
+    await writeFile(before, lines(fixture().slice(0, 1)));
+    await ingestTimingFile(current, before);
+    assert.deepEqual(readTimingRows(current), original, 'removing the historical source preserves the renamed source');
+    await writeFile(after, lines(fixture().slice(0, 1)));
+    await ingestTimingFile(current, after);
+    assert.deepEqual(readTimingRows(current), []);
+  } finally { await current.close(); }
+});
+
+test('a proved alias from either paired timing store can join a still-historical measurement', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-complementary-alias-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const migrated of ['primary', 'supplement']) {
+    const [oldPath, newPath] = [`${migrated}-old.jsonl`, `${migrated}-new.jsonl`].map(name => join(root, name));
+    const source = fixture();
+    source.splice(3, 0, rec(500, 'response_item', { type: 'message', role: 'assistant' }));
+    await writeFile(oldPath, lines(source));
+    const stores = [['primary', createParser, METHOD], ['supplement', createToolFreeParser, TOOL_FREE_METHOD]];
+    const correlationKey = Buffer.alloc(32, 7);
+    for (const [role, parse, method] of stores) {
+      const dir = join(root, `${migrated}-${role}`);
+      const previous = await openTimingStore(dir, { ...options, correlationKey, METHOD: method,
+        createParser: previousLocalParser(parse), parserVersion: 22 });
+      try { await ingestTimingFile(previous, oldPath); }
+      finally { await previous.close(); }
+    }
+    await rename(oldPath, newPath);
+    const now = await Promise.all(stores.map(([role, parse, method]) => openTimingStore(join(root, `${migrated}-${role}`), {
+      ...options, correlationKey, METHOD: method, createParser: parse, parserVersion: INFERENCE_TIMING_PARSER_VERSION,
+    })));
+    const [primary, supplement] = now;
+    try {
+      const current = migrated === 'primary' ? primary : supplement;
+      const historical = migrated === 'primary' ? supplement : primary;
+      await ingestTimingFile(current, newPath);
+      const rows = readTimingRows(primary, { supplement });
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].tool_free_tokens, 100);
+      assert.equal(rows[0].tool_free_duration, 1000);
+      const { legacy_key } = current.db.prepare('SELECT legacy_key FROM timing_turn_alias').get();
+      historical.db.prepare('INSERT INTO timing_turn_alias VALUES (?,?)').run(legacy_key, Buffer.alloc(32, 123));
+      assert.equal(readTimingRows(primary, { supplement })[0].tool_free_tokens, undefined,
+        'two incompatible aliases do not transfer a measurement');
+    } finally { for (const store of now) await store.close(); }
+  }
+});
+
+test('cross-source conflicts remain explicit until a replacement removes the conflicting observation', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-source-conflict-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [first, other] = ['first.jsonl', 'other.jsonl'].map(name => join(root, name));
+  const config = { ...options, parserVersion: INFERENCE_TIMING_PARSER_VERSION };
+  await writeFile(first, lines(fixture()));
+  const conflicting = fixture();
+  conflicting.at(-1).payload.time_to_first_token_ms = 500;
+  await writeFile(other, lines(conflicting));
+  const store = await openTimingStore(join(root, 'store'), config);
+  try {
+    await ingestTimingFile(store, first);
+    await ingestTimingFile(store, other);
+    const rows = readTimingRows(store);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].quality, 'conflicting_duplicate');
+    assert.equal(rows[0].ttft, null);
+    assert.equal(rows[0].model, null);
+    await writeFile(first, lines(fixture().slice(0, 1)));
+    await ingestTimingFile(store, first);
+    assert.equal((await ingestTimingFile(store, other)).unchanged, true);
+    assert.deepEqual(readTimingRows(store).map(({ model, ttft }) => ({ model, ttft })),
+      [{ model: 'gpt-5.6-sol', ttft: 500 }]);
+  } finally { await store.close(); }
+});
+
+test('two staged replacements for the same logical turn resume independently', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-staging-same-turn-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [first, other] = ['first.jsonl', 'other.jsonl'].map(name => join(root, name));
+  const config = { ...options, parserVersion: INFERENCE_TIMING_PARSER_VERSION };
+  await writeFile(first, lines(fixture()));
+  await writeFile(other, lines(fixture()));
+  const directory = join(root, 'store');
+  const initial = await openTimingStore(directory, config);
+  try {
+    await ingestTimingFile(initial, first);
+    await ingestTimingFile(initial, other);
+    const updated = fixture();
+    updated.at(-1).payload.time_to_first_token_ms = 600;
+    const completedPrefix = lines(updated);
+    const padding = lines(Array.from({ length: 80 }, () => rec(1000, 'synthetic_ignored', {})));
+    for (const path of [first, other]) {
+      await writeFile(path, completedPrefix + padding);
+      const staged = await ingestTimingFile(initial, path, { maxBytes: Buffer.byteLength(completedPrefix) });
+      assert.equal(staged.replayed, true);
+      assert.ok(staged.remaining > 0);
+    }
+    assert.equal(initial.db.prepare('SELECT COUNT(*) AS count FROM parser_replay_turn').get().count, 2);
+    assert.equal(readTimingRows(initial)[0].ttft, 200);
+  } finally { await initial.close(); }
+  const resumed = await openTimingStore(directory, config);
+  try {
+    await ingestTimingFile(resumed, first);
+    assert.equal(readTimingRows(resumed)[0].quality, 'conflicting_duplicate');
+    await ingestTimingFile(resumed, other);
+    const rows = readTimingRows(resumed);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].ttft, 600);
+    assert.equal(resumed.db.prepare('SELECT COUNT(*) AS count FROM parser_replay_turn').get().count, 0);
+  } finally { await resumed.close(); }
+});
+
+test('SSH projected turns survive empty and partial local copies and an exact turn counts once', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'ssh-timing-pages-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const store = await openTimingStore(join(root,'store'),{ ...options, parserVersion: INFERENCE_TIMING_PARSER_VERSION });
   try {
-    const threadKey='a'.repeat(64), key='b'.repeat(64);
+    const projectId = (type, id) => createHash('sha256').update(`codex-ssh-${type}/v1\0${id}`).digest('hex');
+    const threadKey=projectId('thread', 'synthetic-session-1'), key='b'.repeat(64);
     const before={device:'1',inode:'2',ctime:'1',mtime:'1',size:500};
     const after={...before,mtime:'2',size:900};
     const events=n => {
@@ -71,6 +254,7 @@ test('SSH projected turns enter the performance store incrementally and local ow
         if(n===2)row.timestamp=new Date(Date.parse(row.timestamp)+2000).toISOString();
         if(row.payload.id)Object.assign(row.payload,{id:threadKey,ssh_source_owner:true});
         if(row.payload.thread_id)row.payload.thread_id=threadKey;
+        if(row.payload.turn_id)row.payload.turn_id=projectId('turn', row.payload.turn_id);
         if(n===2&&row.payload.item){row.payload.started_at_ms+=2000;row.payload.completed_at_ms+=2000;}
       }
       return rows.map((record,index)=>({end:(n===1?0:500)+(index+1)*50,record}));
@@ -92,7 +276,16 @@ test('SSH projected turns enter the performance store incrementally and local ow
     assert.equal((await ingest(after)).bytes,400);
     assert.equal(requests.at(-1).offset,500);
     assert.equal(readTimingRows(store).length,2);
-    assert.deepEqual(readTimingRows(store,{localThreadKeys:[threadKey]}),[]);
+    const local = join(root, 'copy.jsonl');
+    await writeFile(local, '');
+    await ingestTimingFile(store, local);
+    assert.equal(readTimingRows(store).length,2);
+    const localRows=namedFixture('1','gpt-6.2-astra');
+    localRows.splice(1,0,rec(0,'event_msg',{type:'thread_settings_applied',thread_settings:{service_tier:'default'}}));
+    await writeFile(local, lines(localRows));
+    await ingestTimingFile(store, local);
+    assert.equal(readTimingRows(store).length,2);
+    assert.ok(readTimingRows(store).every(row=>row.model==='gpt-6.2-astra'));
   } finally { store.close(); }
 });
 
@@ -202,7 +395,7 @@ test('rejects unconverted and foreign timing stores without writing their origin
   `);
   db.close();
   await chmod(file, 0o600);
-  for (const version of [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) {
+  for (const version of [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) {
     const setup = new DatabaseSync(file);
     setup.exec(`PRAGMA user_version=${version}`);
     setup.close();
@@ -220,7 +413,7 @@ test('rejects unconverted and foreign timing stores without writing their origin
           get isOpen() { return connection.isOpen; },
         };
       },
-    }), version === 12 ? /incompatible_timing_identity/u : /incompatible_database/u);
+    }), version === TIMING_STORE_SCHEMA_VERSIONS[METHOD] ? /incompatible_timing_identity/u : /incompatible_database/u);
     assert.deepEqual(calls, [], 'refusal runs no DDL or write pragmas');
     assert.deepEqual(await readFile(file), before, 'unconverted evidence is preserved byte for byte');
   }
@@ -264,8 +457,8 @@ test('parser upgrades replay unchanged verified sources once without changing st
   Object.assign(rows.find(row => row.type === 'turn_context').payload, { model: 'gpt-6.1-sol', service_tier: 'ultrafast' });
   await writeFile(file, lines(rows), { mode: 0o600 });
   for (const [name, parser, method, newSchema] of [
-    ['primary', createParser, METHOD, 12],
-    ['supplement', createToolFreeParser, TOOL_FREE_METHOD, 13],
+    ['primary', createParser, METHOD, TIMING_STORE_SCHEMA_VERSIONS[METHOD]],
+    ['supplement', createToolFreeParser, TOOL_FREE_METHOD, TIMING_STORE_SCHEMA_VERSIONS[TOOL_FREE_METHOD]],
   ]) {
     const directory = join(root, name);
     const config = { ...options, createParser: parser, METHOD: method };
@@ -568,6 +761,7 @@ test('daily reads bound primary and supplemental history before the retained exp
       SELECT ${edgeSelection} FROM turn t WHERE t.key=?`);
     edge.run(Buffer.alloc(32, 0xf1), dayStart, originalKey);
     edge.run(Buffer.alloc(32, 0xf2), dayStart + 86_400_000, originalKey);
+    store.db.exec('INSERT OR IGNORE INTO turn_projection(key,source,at) SELECT key,source,at FROM turn');
     assert.throws(() => readTimingRows(store), /export_limit/u);
     assert.throws(() => readTimingRows(store, { supplement: store }), /export_limit/u);
     const daily = readTimingRows(store, { day: '2026-09-01', supplement: store, withRevision: true });

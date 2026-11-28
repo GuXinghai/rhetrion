@@ -243,7 +243,18 @@ for (const mismatch of [false, true]) test(`timing correlation is checked per se
   try {
     await session.freeze();
     if (mismatch) await assert.rejects(session.inspectColdSqlite({ timingIdentity: "current" }), category("TIMING_CORRELATION_MISMATCH"));
-    else assert.equal((await session.inspectColdSqlite({ timingIdentity: "current" })).summary.databases, 6);
+    else {
+      const result = await session.inspectColdSqlite({ timingIdentity: "current" });
+      assert.equal(result.summary.databases, 6);
+      const timing = result.privateReport.databases.filter(record => record.timing);
+      assert.deepEqual(timing.map(record => record.version).sort(), [14, 14, 15, 15]);
+      for (const record of timing) {
+        assert.equal(record.tables.turn_projection, 0);
+        assert.equal(record.tables.timing_turn_alias, 0);
+        assert.deepEqual(record.timing.turnProjection, []);
+        assert.deepEqual(record.timing.turnAliases, []);
+      }
+    }
     await assert.rejects(session.inspectColdSqlite({ timingIdentity: "legacy" }), category("DATABASE_UNSUPPORTED"));
   } finally { await session.restorePermissions(); session.abandon(); }
 });

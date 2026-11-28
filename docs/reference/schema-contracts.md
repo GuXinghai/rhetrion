@@ -216,11 +216,34 @@ capability and authorization routes, encrypted report delivery, typed cohort and
 bucket storage, idempotent per-device report revisions, and owner-erasure/restore
 coverage. Usage consent cannot authorize performance. Local timing source and
 scheduler integration are qualified separately from hosted chart publication.
-Timing SQLite schemas are primary 12 and supplement 13 while measurement methods remain 2/3. The single correlation-key record is bound to `usage-monitor-timing-identity-v1`. Existing stores are inspected read-only before any writable connection or journal pragma on the original. Only SQLite error 776 can invoke the optional native timing-recovery capability: hold exclusive original main/journal byte locks, recover a bounded protected copy, validate the current schema/namespace/key/parser and integrity, then restore through the same held handles. Original main bytes are flushed and verified before invalidating the original journal; normal read-only admission repeats afterward. Unknown identity markers, duplicate metadata, older schemas 2–11 and newer schemas are refused without changing either original file. There is no migration or persistent recovery cache; process death can leave an owner-only disposable copy. A separate transition package must reconcile all source/turn digests, fingerprints and parser state; changing a schema number cannot convert an HMAC namespace. Missing preimages or ambiguous mappings block cutover and preserve the old store. The physical schema boundary also prevents older writers from reopening new stores. Source parser version 18 recognizes GPT-6.1 Sol and Ultrafast and is unchanged by compressed-source recovery. Plain and Zstd representations retain one logical source identity, with plaintext preferred when both exist. Both timing stores share a bounded in-memory decoder; durable staging and logical cursors resume after restart, and completed unchanged compressed sources skip decoding. No decoded transcript is persisted. Still-present, verified sources replay through bounded staging; completed old rows remain readable through cancellation and restart until the final verified chunk atomically replaces them. Missing sources and failed or unfinished replacements retain their last good rows and prior parser provenance. Older writers refuse the upgraded stores.
-Old rows retain existing TPS/TTFT
-with unavailable new fields. Receipt timing
-wins when qualified; tool-free timing is a single-sample fallback, never a
-second speed sample for the same turn. The retired upload field dictionary is not a local runtime dependency.
+Timing SQLite schemas are primary 14 and supplement 15. Measurement methods
+remain 2 and 3. The correlation-key record retains
+`usage-monitor-timing-identity-v1`. Each source keeps its own turn observation
+and independently staged replacement. The projection selects one observation
+per logical turn or withholds conflicting measurements. Only a verified local
+rollout can associate a retained pre-v23 turn key with its current key.
+
+Ordinary opens inspect the store read-only before SQLite write configuration.
+Unknown schemas, parser revisions, or identity markers are refused. The explicit
+[protected timing copy transition](../decisions/2026-11-29-timing-source-observations.md)
+admits schemas 12 and 13, preserves the predecessor, and verifies the copied
+observations, cursor state and projection. Ordinary startup performs no schema
+transition. Older writers refuse the successor schema.
+
+SQLite error 776 can invoke the separate native hot-journal recovery capability.
+It holds exclusive original main and journal byte locks, recovers a bounded
+protected copy and verifies schema, key, parser and integrity before restoring
+through the held handles. The original main bytes are flushed and verified
+before invalidating the journal. Normal read-only admission repeats afterward.
+
+Plain and Zstd representations share a logical source. Plaintext wins when both
+are present. The stores share a bounded in-memory decoder and retain cursors
+and staging through restart. An unchanged compressed source skips decoding.
+Verified sources can replay their rows in bounded chunks. Missing sources and
+failed or incomplete replacements retain their last published observations and
+parser provenance. Previously unavailable measurements remain unavailable.
+Receipt timing wins when qualified, with tool-free timing as a single-sample
+fallback. The retired upload field dictionary is outside the local runtime.
 The [performance specification](../design/2026-09-20-performance-telemetry-contract.md)
 records the measurement, overlap, policy, delivery, erasure, restore and UI requirements.
 Those gates must not delay continuity collection or alter cache calculations.
