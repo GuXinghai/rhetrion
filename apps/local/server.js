@@ -1156,6 +1156,7 @@ function createPreparedLocalCompanionServer({
       })
     ),
     refreshAccounting: localIndexBackend.refreshAccounting,
+    projectWeeklyIntervals: localIndexBackend.projectWeeklyIntervals,
     // Advance the index by its cursors on every foreground refresh: an
     // ordinary pass reads only the bytes the rollout corpus grew.
     refreshUnifiedIndex: async options=>{

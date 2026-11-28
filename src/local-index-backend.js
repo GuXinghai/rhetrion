@@ -5,7 +5,7 @@ import { createSshCodexRolloutReader } from "./platform/index.js";
 import { createLocalIndexSshPoller } from "./local-index-ssh-rollouts.js";
 import { declaredSharedSshQuota } from "./local-index-ssh-identity.js";
 
-import { refreshLocalIndexAccountingCache } from "./local-index-accounting-cache.js";
+import { projectLocalIndexWeeklyApiIntervals, refreshLocalIndexAccountingCache } from "./local-index-accounting-cache.js";
 import { buildLocalIndexCacheDropThreadLinks } from "./local-index-cache-drop-links.js";
 import {
   readLocalIndexCompanionProjection,
@@ -375,6 +375,7 @@ export function createLocalIndexBackend({
     audit,
     refreshUnifiedIndex,
     refreshAccounting,
+    projectWeeklyIntervals: projectLocalIndexWeeklyApiIntervals,
     refreshTimeoutMs,
     projectionReader,
     readWorkUsage,

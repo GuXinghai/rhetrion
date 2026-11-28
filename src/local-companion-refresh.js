@@ -12,7 +12,7 @@ import {
 import { selectProductionAccountObservationSecret } from "./account-observation-production.js";
 import { runCollectorOnce } from "./passive-collector.js";
 import { createLocalIndexAccountingReuse } from "./local-index-accounting-reuse.js";
-import { createLocalIndexAccountingScan, projectLocalIndexAccountingTime } from "./local-index-accounting-cache.js";
+import { createLocalIndexAccountingScan, projectLocalIndexAccountingTime, projectLocalIndexWeeklyApiIntervals } from "./local-index-accounting-cache.js";
 import { refreshAccountingWindowShadow } from "./local-accounting-window-refresh.js";
 import {
   LOCAL_ACCOUNTING_FRESHNESS_VERSION,
@@ -907,6 +907,7 @@ export function createLocalCollectorRefreshRunner({
   runCollector = runCollectorOnce,
   readAccountingCache = readReplaySafeAccountingCache,
   projectAccountingTime = projectLocalIndexAccountingTime,
+  projectWeeklyIntervals = projectLocalIndexWeeklyApiIntervals,
   refreshAccounting = null,
   // Shipping fast path: compose periods/history from the incremental window
   // cache and re-read only the dirty timeline tail, instead of replaying the
@@ -986,6 +987,7 @@ export function createLocalCollectorRefreshRunner({
   }
   for (const [name, value] of Object.entries({
     composeAccountingFastPath,
+    projectWeeklyIntervals,
     writeAccountingCache,
     createCalculationReuse,
   })) {
@@ -1536,6 +1538,8 @@ export function createLocalCollectorRefreshRunner({
                   windowDays: ACCOUNTING_SCAN_WINDOW_DAYS,
                   staleFromMs: shadow.dirtyFromMs ?? null,
                   retainQuota,
+                  projectWeeklyIntervals: options => timing.measure("accounting_weekly_refresh",
+                    () => projectWeeklyIntervals({ indexFile: unifiedIndexFile, stateFile, codexHome, ...options })),
                   declaredSpeedBaselines,
                   provenance,
                   signal,

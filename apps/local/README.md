@@ -300,6 +300,10 @@ or older interleaved readings never lower a cycle's confirmed deduction baseline
 classified resets establish a new baseline. Free automatic approval reviews
 are excluded only from this numerator after the recorded announcement boundary.
 Unknown review origin, pricing, plan attribution and reset gaps stay explicit.
+The accounting fast path updates this chart when committed weekly observations
+change or late usage can resolve a recent deduction. It uses the same bounded
+interval calculation as the full accounting pass. Scheduled historical fitting
+keeps its own cadence.
 
 Gaussian smoothing is a display-only, time-integrated kernel (off or sigma
 15/30/60/120/240 minutes). It never bridges reset, plan, account, pricing or

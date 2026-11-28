@@ -1142,6 +1142,11 @@ observed-time bounds use the same queries as the full report. A stale rollup
 basis still refuses the read. Current and historical plan fits share one ordered calibration
 traversal while retaining separate results and failures; weekly intervals and
 transition ranges keep their own required passes and bounds.
+On the accounting fast path, new committed weekly observations can refresh the
+interval chart independently of historical fitting. Unchanged weekly plateaus
+reuse the existing chart. A newer usage revision can re-evaluate unresolved
+deductions. The chart projection reuses the bounded interval corpus and checks
+the generation and calculation revision before publication.
 
 The reuse proof reads its minimum and maximum usage timestamps with separate
 index-boundary subqueries in one statement and snapshot. A failed live

@@ -196,6 +196,11 @@ period that exceeds the bound fails construction with
 `accounting_price_card_provenance_limit`; a larger stored period is invalid
 rather than truncated.
 
+The accounting fast path can publish a fresh `weeklyApiIntervals` component
+while the fitted calibration remains retained. If the chart projection is
+unavailable, the previous curve keeps its own calculation time and evidence
+cutoff in the freshness envelope.
+
 Generic reset evidence assigns distinct cycle identities when a provider
 reuses a scheduled deadline. Exact duplicate observations retain coverage
 from each contributing dataset. A rolling forecast uses only distinct cycles

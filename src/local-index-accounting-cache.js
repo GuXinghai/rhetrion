@@ -2,7 +2,9 @@ import {
   accountingError as fixedError,
   throwIfAccountingAborted as throwIfAborted,
 } from "./accounting-values.js";
-import { describeLocalIndexGeneration } from "./local-index-companion-source.js";
+import { transitionResourceLimits } from "./accounting-calibration.js";
+import { SEVEN_DAY_WINDOW_MINUTES, QUOTA_RESET_CLASSIFICATION_POLICY } from "@app-usagemonitor/quota-analysis";
+import { describeLocalIndexGeneration, readLocalIndexGenerationIdentity } from "./local-index-companion-source.js";
 import { openLocalIndexCalibrationCorpus } from "./local-index-calibration.js";
 import { iterateLocalIndexUsageGroups, readLocalIndexReportMetadata } from "./local-index-report.js";
 import { SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
@@ -13,13 +15,17 @@ import {
   LOCAL_INDEX_STORE_USER_VERSION,
   openLocalIndexStore,
   readCalculationRevision,
+  withReadSnapshot,
 } from "./local-index-store.js";
 import { projectRecordedTokenComponents } from "./reporting/index.js";
 import {
   buildReplaySafeAccountingCache,
+  REPLAY_SAFE_ACCOUNTING_MEMORY_POLICY,
   refreshReplaySafeAccountingCache,
   projectReplaySafeAccountingTime,
 } from "./replay-safe-accounting-cache.js";
+
+import { buildWeeklyApiIntervals } from "./weekly-api-intervals.js";
 
 // The replay-safe accounting cache, built from the v2 local index store.
 //
@@ -32,6 +38,7 @@ import {
 export const LOCAL_INDEX_ACCOUNTING_SOURCE_VERSION = "local-index-accounting-source-v1";
 const CONTRACT_VERSION = "local-index-v2";
 const CALLBACK_YIELD_ROWS = 2_048;
+const MAX_WEEKLY_PROBE_ROWS = 4_096;
 const QUOTA_SLOTS = new Set(["primary", "secondary"]);
 const MAXIMUM_INSTANT_MS = 8_640_000_000_000_000;
 
@@ -489,6 +496,116 @@ export function localIndexCalibrationSource({ indexFile }) {
       return corpus;
     },
   };
+}
+
+function weeklyChartHasNewEvidence(database, previous, endMs, staleFromMs, revisionChanged, signal) {
+  const ends = new Map();
+  const lastClosed = new Map();
+  for (const row of previous.rows) {
+    ends.set(row.planType, row.endMs);
+    if (row.quotaPp > 0) lastClosed.set(row.planType, row);
+  }
+  // A later index publication can supply spend for an already observed
+  // deduction. Retry affected unresolved tails even without a new receipt.
+  if (revisionChanged && [...lastClosed.values()].some(row => row.reason !== null
+      && (staleFromMs === null || staleFromMs <= row.endMs))) return true;
+
+  const calculatedAt = Date.parse(previous.generatedAt);
+  const since = [...ends.values()].reduce((from, at) => Math.min(from, at), calculatedAt);
+  const cutoffs = JSON.stringify(Object.fromEntries(ends));
+  const eligibility = `q.provider='openai_codex' AND q.limit_id='codex'
+    AND q.duration_mins=${SEVEN_DAY_WINDOW_MINUTES} AND q.admission='admitted'
+    AND q.plan_type IS NOT NULL AND q.plan_type<>'unknown'
+    AND q.resets_at_ms>0 AND q.used_percent BETWEEN 0 AND 100
+    AND q.source_offset<=s.scanned_bytes`;
+  const baseline = database.prepare(`
+    SELECT q.used_percent, q.resets_at_ms FROM quota_occurrence q JOIN source s ON s.id=q.source_id
+    WHERE ${eligibility} AND q.plan_type=? AND q.observed_at_ms<=?
+    ORDER BY q.observed_at_ms DESC, q.source_id DESC, q.source_offset DESC, q.slot_order DESC LIMIT 1`);
+  const candidates = database.prepare(`
+    SELECT q.plan_type, q.observed_at_ms, q.used_percent, q.resets_at_ms
+    FROM quota_occurrence q JOIN source s ON s.id=q.source_id
+    WHERE ${eligibility} AND q.observed_at_ms>? AND q.observed_at_ms<=?
+      AND q.observed_at_ms>COALESCE((SELECT value FROM json_each(?) WHERE key=q.plan_type), ?)
+    ORDER BY q.observed_at_ms LIMIT ${MAX_WEEKLY_PROBE_ROWS + 1}`);
+  const baselines = new Map();
+  let checked = 0;
+  for (const row of candidates.iterate(since, endMs, cutoffs, calculatedAt)) {
+    throwIfAborted(signal);
+    // Overflow delegates to the bounded exact reader. It cannot discard
+    // readings or imply that the trimmed range was unchanged.
+    if (++checked > MAX_WEEKLY_PROBE_ROWS) return true;
+    const cutoff = ends.get(row.plan_type) ?? calculatedAt;
+    if (!baselines.has(row.plan_type)) baselines.set(row.plan_type, baseline.get(row.plan_type, cutoff));
+    const prior = baselines.get(row.plan_type);
+    if (prior === undefined || prior.used_percent !== row.used_percent
+        || Math.abs(prior.resets_at_ms - row.resets_at_ms) > QUOTA_RESET_CLASSIFICATION_POLICY.resetScheduleJitterMs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Refresh the interval chart on a verified index publication. This reads the
+ * same bounded corpus as a scheduled rebuild and runs only interval pricing.
+ */
+export async function projectLocalIndexWeeklyApiIntervals({
+  indexFile, codexHome, previous, expectedGeneration,
+  endMs, calculationRevision, previousCalculationRevision, staleFromMs = null,
+  declaredSpeedBaselines = [], signal = null, onTiming = null, monotonicClock,
+}) {
+  const assertGeneration = () => {
+    const live = readLocalIndexGenerationIdentity({ indexFile });
+    if (String(live?.id) !== String(expectedGeneration.id)
+        || live.fingerprint !== expectedGeneration.fingerprint
+        || live.calculationRevision !== calculationRevision) {
+      throw fixedError("accounting_unified_generation_mismatch");
+    }
+  };
+  throwIfAborted(signal);
+  const database = openLocalIndexStore(indexFile, { readOnly: true });
+  let needed;
+  try {
+    needed = withReadSnapshot(database, ({ commitSeq }) => {
+      if (String(commitSeq) !== String(expectedGeneration.id)
+          || readCalculationRevision(database) !== calculationRevision) {
+        throw fixedError("accounting_unified_generation_mismatch");
+      }
+      return weeklyChartHasNewEvidence(database, previous, endMs, staleFromMs,
+        calculationRevision !== previousCalculationRevision, signal);
+    });
+  } finally {
+    database.close();
+  }
+  if (!needed) return null;
+  assertGeneration();
+  const { archiveMaximumRssBytes, archiveRssDeltaBudgetBytes } = REPLAY_SAFE_ACCOUNTING_MEMORY_POLICY;
+  const ceiling = Math.min(archiveMaximumRssBytes, process.memoryUsage.rss() + archiveRssDeltaBudgetBytes);
+  const checkRuntimeMemory = (additionalBytes = 0) => {
+    if (process.memoryUsage.rss() + additionalBytes > ceiling) {
+      throw fixedError("weekly_api_resource_limit");
+    }
+  };
+  checkRuntimeMemory();
+  const corpus = await localIndexCalibrationSource({ indexFile }).open({
+    expectedGeneration: expectedGeneration.id, endMs, limits: transitionResourceLimits(null), declaredSpeedBaselines,
+    signal, checkRuntimeMemory, onTiming, monotonicClock,
+  });
+  if (corpus === null) return null;
+  try {
+    await corpus.loadWeeklyApiOrigins(codexHome);
+    const intervals = await buildWeeklyApiIntervals({
+      corpus, endMs, generation: expectedGeneration.id,
+      fingerprint: expectedGeneration.fingerprint, signal,
+    });
+    throwIfAborted(signal);
+    checkRuntimeMemory();
+    assertGeneration();
+    return intervals;
+  } finally {
+    corpus.dispose();
+  }
 }
 
 /**

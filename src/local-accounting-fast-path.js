@@ -15,6 +15,7 @@ import {
   LOCAL_ACCOUNTING_FRESHNESS_VERSION,
   validAccountingFreshness,
 } from "./local-accounting-freshness.js";
+import { validWeeklyApiIntervals } from "./weekly-api-intervals.js";
 
 export { LOCAL_ACCOUNTING_FRESHNESS_VERSION } from "./local-accounting-freshness.js";
 
@@ -112,9 +113,8 @@ function relabelPlanComparisons(rows, generation, generationFingerprint) {
  *  - the window basis did not move, and
  *  - the thread-origin and policy digests did not move.
  *
- * Only the moving timeline/quota slices are re-read. Everything else is
- * retained and labelled with an explicit `asOf`, never silently presented as
- * fresh.
+ * Re-read the moving timeline and quota, with an independent weekly interval
+ * refresh when new evidence qualifies. Retained components keep their `asOf`.
  */
 export async function composeLocalAccountingFastPath({
   previousCache,
@@ -130,6 +130,7 @@ export async function composeLocalAccountingFastPath({
   windowDays = DEFAULT_WINDOW_DAYS,
   staleFromMs = null,
   retainQuota = false,
+  projectWeeklyIntervals = null,
   declaredSpeedBaselines = [],
   provenance = null,
   signal = null,
@@ -252,6 +253,37 @@ export async function composeLocalAccountingFastPath({
   };
   const generatedAt = new Date(endMs).toISOString();
   const retainedAsOf = previousCache.coveredAt.endAt;
+  const priorWeeklyIntervals = previousCache.weeklyApiIntervals;
+  let weeklyApiIntervals = {
+    ...priorWeeklyIntervals, sourceGeneration: generation, sourceFingerprint: generationFingerprint,
+  };
+  let weeklyApiFreshness = {
+    status: "retained",
+    asOf: priorWeeklyIntervals.generatedAt,
+    coveredTo: priorWeeklyIntervals.generatedAt,
+  };
+  if (projectWeeklyIntervals !== null) {
+    try {
+      const intervals = await projectWeeklyIntervals({
+        previous: priorWeeklyIntervals, expectedGeneration, endMs,
+        calculationRevision: windowCache.calculationRevision,
+        previousCalculationRevision: freshness.windows.calculationRevision,
+        staleFromMs, declaredSpeedBaselines, signal, onTiming, monotonicClock,
+      });
+      if (intervals?.status === "available" && validWeeklyApiIntervals(intervals)
+          && intervals.sourceGeneration === generation
+          && intervals.sourceFingerprint === generationFingerprint
+          && intervals.generatedAt === generatedAt) {
+        weeklyApiIntervals = intervals;
+        weeklyApiFreshness = { status: "exact", asOf: generatedAt };
+      }
+    } catch (error) {
+      throwIfAborted(signal);
+      if (error?.name === "AbortError" || error?.code === "accounting_unified_generation_mismatch") throw error;
+      // The interval projection is optional for this publication. Its last
+      // good value stays labelled retained while windows can still advance.
+    }
+  }
   const cache = {
     schemaVersion: REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION,
     unknownSpeedPolicy: previousCache.unknownSpeedPolicy,
@@ -279,11 +311,7 @@ export async function composeLocalAccountingFastPath({
       generation,
       generationFingerprint,
     ),
-    weeklyApiIntervals: {
-      ...previousCache.weeklyApiIntervals,
-      sourceGeneration: generation,
-      sourceFingerprint: generationFingerprint,
-    },
+    weeklyApiIntervals,
     sparkUsageTimeline: dynamic.sparkUsageTimeline,
     quotaTimeline: dynamic.quotaRetained
       ? previousCache.quotaTimeline
@@ -326,11 +354,7 @@ export async function composeLocalAccountingFastPath({
         asOf: previousCache.weeklyCalibration?.generatedAt ?? retainedAsOf,
         coveredTo: retainedAsOf,
       },
-      weeklyApiIntervals: {
-        status: "retained",
-        asOf: previousCache.weeklyApiIntervals.generatedAt ?? retainedAsOf,
-        coveredTo: retainedAsOf,
-      },
+      weeklyApiIntervals: weeklyApiFreshness,
       planScope: { status: "retained", asOf: retainedAsOf },
       // The composed cache consumed the current proof, including any appended
       // session tail. Keeping the previous envelope would make the next pass
