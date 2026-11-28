@@ -98,8 +98,12 @@ test("exact selected totals survive serial, worker, incremental and replayed ref
       components: { input_uncached_tokens: 20, input_cache_read_tokens: 60, input_cache_write_tokens: 20,
         output_text_tokens: 6, output_reasoning_tokens: 4, output_combined_tokens: 10 } };
     assert.deepEqual(usageProjection(projected), usageProjection({ ...projected,
-      components: { ...projected.components, output_combined_tokens: 0 } }),
-    "complete splits and their combined alias produce the same token and price totals");
+      components: { ...projected.components, output_combined_tokens: null } }),
+    "a matching combined alias leaves a complete split unchanged");
+    const contradiction = usageProjection({ ...projected,
+      components: { ...projected.components, output_combined_tokens: 0 } });
+    assert.equal(contradiction.pricingCoverageStatus, "partially_priced");
+    assert.equal(contradiction.totalTokens, 110);
 
     for (const workerCount of [1, 2]) {
       const indexFile = join(value.root, `full-${workerCount}.sqlite`);

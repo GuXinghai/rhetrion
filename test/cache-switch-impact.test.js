@@ -695,14 +695,14 @@ test("older parser coverage withholds both continuity and switch premiums", () =
   assert.equal(switched.coveredSubtotal, null);
 });
 
-test("retained parser suffixes retain cache continuity coverage after the v23 API exclusion upgrade", () => {
+test("reviewed parser suffixes retain cache continuity across upgrades", () => {
   const retainedV15 = [
     "unified-rollout-typed-v15",
     "unified-rollout-typed-v15-partial",
     "unified-rollout-typed-v15-parent-model",
     "unified-rollout-typed-v15-parent-model-partial",
   ];
-  const currentV18 = [
+  const current = [
     LOCAL_UNIFIED_INDEX_PARSER_VERSION,
     LOCAL_UNIFIED_INDEX_PARTIAL_PARSER_VERSION,
     LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARSER_VERSION,
@@ -716,9 +716,11 @@ test("retained parser suffixes retain cache continuity coverage after the v23 AP
   const retainedV19 = retainedV18.map((version) => version.replace("v18", "v19"));
   const retainedV20 = retainedV19.map((version) => version.replace("v19", "v20"));
   const retainedV21 = retainedV20.map((version) => version.replace("v20", "v21"));
+  const retainedV22 = retainedV21.map((version) => version.replace("v21", "v22"));
+  const retainedV23 = retainedV22.map((version) => version.replace("v22", "v23"));
   for (const parserVersion of [...retainedV15, ...retainedV16, ...retainedV17,
-    ...retainedV18, ...retainedV19, ...retainedV20, ...retainedV21,
-    ...currentV18.flatMap((version) => [version, `${version}-cache-write-zero`])]) {
+    ...retainedV18, ...retainedV19, ...retainedV20, ...retainedV21, ...retainedV22, ...retainedV23,
+    ...current.flatMap((version) => [version, `${version}-cache-write-zero`])]) {
     const continuity = analyzeCacheContinuityRows([continuityRow({
       parser_version: parserVersion,
       previous_parser_version: parserVersion,
@@ -741,7 +743,7 @@ test("retained parser suffixes retain cache continuity coverage after the v23 AP
 
   for (const parserVersion of [
     "unified-rollout-typed-v17-future",
-    "unified-rollout-typed-v24",
+    "unified-rollout-typed-v25",
   ]) {
     const continuity = analyzeCacheContinuityRows([continuityRow({
       parser_version: parserVersion,
