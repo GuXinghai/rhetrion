@@ -282,6 +282,37 @@
     {
       "classification": "build_release_operation",
       "owner": "windows_profile_recovery",
+      "canonicalPath": "scripts/prepare-timing-store-transition.mjs",
+      "stableAlias": null,
+      "stableAliasReason": "Explicit one-time protected copy of a caller-selected cold timing store to a new verified destination.",
+      "additionalAliases": [],
+      "callers": [
+        "test/timing-store-transition.test.js"
+      ],
+      "decision": "retain_for_explicit_timing_format_copy_upgrade",
+      "provenance": "docs/decisions/2026-11-29-timing-source-observations.md",
+      "provenanceReason": null,
+      "legacyPaths": []
+    },
+    {
+      "classification": "build_release_operation",
+      "owner": "windows_profile_recovery",
+      "canonicalPath": "scripts/lib/timing-store-transition.mjs",
+      "stableAlias": null,
+      "stableAliasReason": "Tool-side native guards, successor verification and cold-copy receipt handling for the explicit timing transition command.",
+      "additionalAliases": [],
+      "callers": [
+        "scripts/prepare-timing-store-transition.mjs",
+        "test/timing-store-transition.test.js"
+      ],
+      "decision": "retain_as_protected_timing_copy_implementation",
+      "provenance": "docs/decisions/2026-11-29-timing-source-observations.md",
+      "provenanceReason": null,
+      "legacyPaths": []
+    },
+    {
+      "classification": "build_release_operation",
+      "owner": "windows_profile_recovery",
       "canonicalPath": "scripts/lib/pre-release-index-conversion.mjs",
       "stableAlias": null,
       "stableAliasReason": "Explicit protected cold-index copy conversion only; no discovery, backup selection, startup upgrade or activation command.",

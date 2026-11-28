@@ -294,10 +294,10 @@ test("the checked-in inventory classifies every retained tool entry point and np
     true,
     formatToolInventoryReport(result),
   );
-  // Includes the explicitly admitted read-only live work/projection benchmark.
+  // Includes the explicit timing transition command and native-backed helper.
   // Keep exact counts: future executables still require an ownership decision.
-  assert.equal(result.records, 88);
-  assert.equal(result.candidates.length, 89);
+  assert.equal(result.records, 90);
+  assert.equal(result.candidates.length, 91);
   assert.ok(result.aliases >= 25);
 });
 
