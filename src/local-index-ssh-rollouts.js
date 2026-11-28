@@ -183,7 +183,7 @@ function publish({ writer, deviceSalt, classify, find, count, key, prior, page, 
       const cacheWriteAssumedZero = row.tokens.cache_write_input_tokens === null;
       const c = canonicalComponents({ ...row.tokens, cache_write_input_tokens: row.tokens.cache_write_input_tokens ?? 0 });
       inserted += writer.writeUsageEvent({
-        sourceId: source.id, sourceOffset: row.end, observedAtMs: row.at, responseUsage: true,
+        sourceId: source.id, sourceOffset: row.end, observedAtMs: row.at, responseUsage: true, sshEvidence: true,
         eventKey: localDigest(deviceSalt, "unified-index-response", row.responseKey), sessionId, surfaceId,
         modelId: writer.internModel(model ?? "unknown", model ? "recognized" : "missing"),
         accountScopeId: writer.internAccountScope(linked ? { status: "available", reason: "ssh_weekly_match",

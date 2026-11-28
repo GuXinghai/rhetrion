@@ -64,6 +64,7 @@ import {
 export const LOCAL_INDEX_STORE_FAMILY = "local-index-store";
 export const LOCAL_INDEX_STORE_APPLICATION_ID = 0x554d4932;
 export const LOCAL_INDEX_STORE_USER_VERSION = 11;
+export const LOCAL_INDEX_WORK_CONTEXT_USER_VERSION = 14;
 export { IMPACT_SCHEMA_VERSION };
 // A confirmed native response receipt repaired this derived model. Reparse clears it.
 export const EVENT_FLAG_RUNTIME_MODEL = 32;
@@ -73,7 +74,7 @@ export const LOCAL_INDEX_MODEL_RECOGNITION_VERSION = 3;
 // Names the shared extractor revision it was built with, so a change to the
 // extractor's semantics cannot leave facts that no reparse will replace.
 // test/local-index-refresh.test.js pins the two together.
-export const LOCAL_INDEX_PARSER_VERSION = "local-index-rollout-typed-v3+unified-rollout-typed-v24";
+export const LOCAL_INDEX_PARSER_VERSION = "local-index-rollout-typed-v4+unified-rollout-typed-v24";
 
 // Append-only: ordinals are the on-disk and wire representation.
 export const REASONING_EFFORTS = Object.freeze([
@@ -492,8 +493,12 @@ function assertFamily(database, {
     throw fixedError("local_index_family_mismatch");
   }
   // Fail closed on newer state: an older binary must not write it.
-  if (userVersion > LOCAL_INDEX_STORE_USER_VERSION) {
+  if (userVersion > LOCAL_INDEX_STORE_USER_VERSION && !hasLocalIndexResponseWork(database, userVersion)) {
     throw fixedError("local_index_newer_version");
+  }
+  if (hasLocalIndexResponseWork(database, userVersion)
+      && !database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='response_work_context'").get()) {
+    throw fixedError("local_index_family_mismatch");
   }
   if (userVersion < LOCAL_INDEX_STORE_USER_VERSION
         && !(allowWorkloadPredecessor && [4,5,6,7,8,9,10].includes(userVersion))
@@ -919,6 +924,42 @@ export function readCalculationRevision(database) {
   return Number(database.prepare("SELECT calculation_revision FROM store_state WHERE id=1").get().calculation_revision);
 }
 
+export function hasLocalIndexResponseWork(database, version = database.prepare("PRAGMA user_version").get().user_version) {
+  return version === LOCAL_INDEX_WORK_CONTEXT_USER_VERSION;
+}
+
+function saveResponseWorkContext(database, event, candidate) {
+  const known = hasLocalIndexResponseWork(database);
+  if (known) {
+    const prior = database.prepare(`SELECT event_key, observed_at_ms, session_id, work_directory_id
+      FROM response_work_context WHERE source_id=? AND source_offset=?`).get(event.sourceId, event.sourceOffset);
+    if (prior && Buffer.from(prior.event_key).equals(event.eventKey)
+        && prior.observed_at_ms === event.observedAtMs && prior.session_id === event.sessionId
+        && prior.work_directory_id === (event.workDirectoryId ?? null)) return false;
+    if (prior) throw fixedError("codex_response_usage_identity_conflict");
+  }
+  if (candidate) throw fixedError("local_index_candidate_replay_required");
+  if (!known) {
+    database.exec(`
+      CREATE TABLE response_work_context(
+        source_id INTEGER NOT NULL REFERENCES source(id),
+        source_offset INTEGER NOT NULL CHECK(source_offset >= 0),
+        event_key BLOB NOT NULL CHECK(length(event_key)=32),
+        observed_at_ms INTEGER NOT NULL,
+        session_id INTEGER NOT NULL REFERENCES session(id),
+        work_directory_id INTEGER REFERENCES work_directory(id),
+        PRIMARY KEY(source_id, source_offset)
+      ) STRICT, WITHOUT ROWID;
+      CREATE INDEX response_work_context_observed ON response_work_context(observed_at_ms, event_key);
+      PRAGMA user_version=${LOCAL_INDEX_WORK_CONTEXT_USER_VERSION};`);
+  }
+  database.prepare(`INSERT INTO response_work_context
+    (source_id, source_offset, event_key, observed_at_ms, session_id, work_directory_id)
+    VALUES (?, ?, ?, ?, ?, ?)`).run(event.sourceId, event.sourceOffset, event.eventKey,
+    event.observedAtMs, event.sessionId, event.workDirectoryId ?? null);
+  return true;
+}
+
 export function readCommitSeq(database) {
   return Number(database.prepare(
     "SELECT commit_seq FROM store_state WHERE id = 1",
@@ -934,6 +975,7 @@ export function repairProvisional(database) {
   // Probe read-only first: a clean store takes no write transaction.
   const probes = [
     "usage_event", "usage_event_boundary", "quota_occurrence", "tool_class_fact", "work_lifecycle_fact",
+    ...(hasLocalIndexResponseWork(database) ? ["response_work_context"] : []),
   ].map((table) => database.prepare(
     `SELECT 1 AS present FROM ${table} WHERE source_id = ? AND source_offset > ? LIMIT 1`,
   ));
@@ -959,6 +1001,10 @@ export function repairProvisional(database) {
 }
 
 function deleteSourceRange(database, sourceId, fromOffset) {
+  if (hasLocalIndexResponseWork(database)) {
+    database.prepare("DELETE FROM response_work_context WHERE source_id = ? AND source_offset >= ?")
+      .run(sourceId, fromOffset);
+  }
   const affected = database.prepare(`
     SELECT DISTINCT canonical_observation_id AS id FROM quota_occurrence
     WHERE source_id = ? AND source_offset >= ?`).all(sourceId, fromOffset);
@@ -1202,7 +1248,10 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
   let pendingChanges = [];
   let manifestIncomplete = false;
 
+  let responseWorkChanged = false;
+
   function clearPendingChanges() {
+    responseWorkChanged = false;
     pendingChanges = [];
     manifestIncomplete = false;
   }
@@ -1438,6 +1487,7 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
     commit({ kind = "refresh", sourcesChanged = 1, bumpSeq = true } = {}) {
       assertTransaction();
       if (candidateSource !== null) throw fixedError("local_index_candidate_unfinished");
+      if (responseWorkChanged) bumpSeq = true;
       if (!bumpSeq && pendingChanges.length > 0) {
         throw fixedError("local_index_publication_required");
       }
@@ -1613,6 +1663,10 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
                 || (!isSshRolloutSource(active.path) && (active.model !== event.modelId
                   || active.tier !== event.tierId || active.tier_at !== (event.tierObservedAtMs ?? null)))) {
               throw fixedError('codex_response_usage_identity_conflict');
+            }
+            if (isSshRolloutSource(active.path) && event.sshEvidence !== true && event.sessionId != null) {
+              const saved = saveResponseWorkContext(database, event, candidateSource !== null);
+              responseWorkChanged ||= saved;
             }
             return 0;
           }

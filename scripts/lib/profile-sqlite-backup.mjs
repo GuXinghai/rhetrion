@@ -7,6 +7,7 @@ import { stableJson } from "../../src/export/canonical-json.js";
 import { loadWindowsLegacyStateReadBinding } from "../../src/platform/index.js";
 import {
   LOCAL_INDEX_STORE_APPLICATION_ID, LOCAL_INDEX_STORE_USER_VERSION, LOCAL_INDEX_STORE_FAMILY,
+  LOCAL_INDEX_WORK_CONTEXT_USER_VERSION, hasLocalIndexResponseWork,
 } from "../../src/local-index-store.js";
 import { LOCAL_COLLECTOR_STATE_SCHEMA_VERSION } from "../../src/local-collector-state.js";
 
@@ -137,8 +138,9 @@ export async function verifyColdLocalStateBackup(options) {
     connections.push(database);
     database.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;");
     database.enableDefensive?.(true);
+    const responseWork = family === "index" && hasLocalIndexResponseWork(database);
     if (database.prepare("PRAGMA application_id").get().application_id !== definition.applicationId
-        || database.prepare("PRAGMA user_version").get().user_version !== definition.userVersion) fail("DATABASE_UNSUPPORTED");
+        || database.prepare("PRAGMA user_version").get().user_version !== definition.userVersion && !responseWork) fail("DATABASE_UNSUPPORTED");
     const marker = family === "index"
       ? database.prepare("SELECT value AS marker FROM meta WHERE key='family'").get()?.marker
       : database.prepare("SELECT value_json AS marker FROM meta WHERE key='schema_version'").get()?.marker;
@@ -147,7 +149,7 @@ export async function verifyColdLocalStateBackup(options) {
     cancelled();
     if (database.prepare("PRAGMA foreign_key_check").get() !== undefined) fail("FOREIGN_KEY_FAILED");
     const counts = {};
-    for (const table of definition.tables) {
+    for (const table of [...definition.tables, ...(responseWork ? ["response_work_context"] : [])]) {
       // All SQL identifiers are fixed reviewed definitions, never file input.
       const count = database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count;
       if (!Number.isSafeInteger(count) || count < 0) fail("COUNTS_INVALID");
@@ -180,7 +182,8 @@ export async function verifyColdLocalStateBackup(options) {
         if (header.subarray(0, 16).toString("binary") !== "SQLite format 3\0"
             || ![1, 2].includes(header[18]) || header[18] !== header[19]) fail("HEADER_INVALID");
         if (header.readUInt32BE(68) !== definition.applicationId
-            || header.readUInt32BE(60) !== definition.userVersion) fail("DATABASE_UNSUPPORTED");
+            || header.readUInt32BE(60) !== definition.userVersion
+              && !(family === "index" && header.readUInt32BE(60) === LOCAL_INDEX_WORK_CONTEXT_USER_VERSION)) fail("DATABASE_UNSUPPORTED");
       } finally { header.fill(0); }
     }
     let saltSha256 = null;

@@ -29,8 +29,8 @@ local-only and never leave the owner-only file.
 | File name | `local-index-store-v1.sqlite` | Stable machine path in the state root. The `v1` is a name, not the schema version. |
 | `PRAGMA application_id` | `1431128370` (`0x554D4932`) | Format guard. A mismatch fails with `local_index_family_mismatch`. |
 | `meta.family` | `local-index-store` | Logical family, written once at creation. |
-| `PRAGMA user_version` | `11` | Format version. Ordinary runtime opens only 11. The first writable open of a v9 store runs v9→v10→v11; a v10 store runs v10→v11. Read-only older opens remain refused. The historical v8→v9 copy tool is retired under v11. |
-| Parser stamp | `local-index-rollout-typed-v3+unified-rollout-typed-v24` | Refuses contradictory legacy cumulative deltas and continues to exclude explicit API-key/custom-provider sessions. Present older subscription sources reparse atomically, preserving source records and unavailable historical evidence. |
+| `PRAGMA user_version` | `11`, `14` | New stores start at 11. Exact late local work attribution publishes the v14 work-context table atomically with the first witness. The first writable open of a v9 store runs v9→v10→v11; a v10 store runs v10→v11. Read-only older opens remain refused. The historical v8→v9 copy tool is retired under v11. |
+| Parser stamp | `local-index-rollout-typed-v4+unified-rollout-typed-v24` | Refuses contradictory legacy cumulative deltas and continues to exclude explicit API-key/custom-provider sessions. Present older subscription sources reparse atomically, preserving source records and unavailable historical evidence. |
 | Telemetry publication parser label | `unified-rollout-typed-v24` | The shared extractor revision fits the existing v1.1/v1.2 wire contract. Internal store stamps and the publication fingerprint retain store provenance. |
 | Commit sequence | `store_state.commit_seq` | Monotonic publication counter. Readers key their caches and the companion generation id off it. |
 | Calculation revision | `store_state.calculation_revision` | Monotonic semantic-change counter, committed with facts. Equality can support a calculation reuse proof; it does not replace the publication fence. |
@@ -71,7 +71,7 @@ Fail-closed rules, in the order `openLocalIndexStore` applies them:
 - A wrong `application_id` refuses the file with `local_index_family_mismatch`.
   `meta.family` is written at creation and checked again inside the v8→v9
   conversion transaction.
-- A `user_version` greater than 11 fails with `local_index_newer_version`. The
+- An unrecognized `user_version` greater than 11 fails with `local_index_newer_version`. The
   guard runs before write-mode configuration and schema migration; the file
   must not be relabelled.
 - Version 4 through version 8 are not migrated by ordinary runtime; they fail
@@ -1004,6 +1004,15 @@ an exact `last_at_ms`; partial days, cleared last instants and a pending
 projection stay on committed events. Work usage directory discovery likewise
 falls back to committed `usage_event` rows while the rollup is pending, so a
 partially built projection cannot make a project directory disappear.
+
+Exact SSH/local duplicate responses keep one physical usage row. If the SSH
+row was committed first, the matching local source records a separate cursor-
+scoped witness for the work session and directory. Only committed witnesses
+with the same response key and instant can enrich work attribution. Conflicting
+local work directories remain unknown. Whole UTC days containing these witnesses
+use raw committed facts so both work views count the response once. Source
+rollback removes affected witnesses while retaining the remote usage and its
+pricing and quota provenance.
 
 The workload reader uses `workload_bucket` for buckets that contain no quota
 observation/reset, declared-speed boundary, work/task boundary, local-midnight

@@ -8,7 +8,7 @@ import { loadWindowsLegacyStateReadBinding, TIMING_STORE_SCHEMA_VERSIONS } from 
 import { stableJson } from "../../src/export/canonical-json.js";
 import { openOperation } from "./release-operation.mjs";
 import { selectUsageStateBundle } from "./usage-state-bundle.mjs";
-import { LOCAL_INDEX_STORE_APPLICATION_ID, LOCAL_INDEX_STORE_USER_VERSION, LOCAL_INDEX_STORE_FAMILY } from "../../src/local-index-store.js";
+import { LOCAL_INDEX_STORE_APPLICATION_ID, LOCAL_INDEX_STORE_USER_VERSION, LOCAL_INDEX_STORE_FAMILY, hasLocalIndexResponseWork } from "../../src/local-index-store.js";
 import { LOCAL_COLLECTOR_STATE_SCHEMA_VERSION } from "../../src/local-collector-state.js";
 
 // Explicit qualification adapter only: no production selector, profile
@@ -427,8 +427,9 @@ export async function openUsageBundleFreezeQualification(options) {
           const predecessorTiming = timing && request.timingIdentity === "current" && version === 12 + timingOffset;
           const historicalTiming = !core && request.includeHistoricalTiming === true
             && version === (timing[1] === "inference-timing-tool-free-v1" ? 5 : 4);
+          const responseWork = core?.application === LOCAL_INDEX_STORE_APPLICATION_ID && hasLocalIndexResponseWork(db, version);
           if (application !== (core?.application ?? 0x54425450)
-              || version !== expectedVersion && !historicalTiming && !predecessorTiming) fail("DATABASE_UNSUPPORTED");
+              || version !== expectedVersion && !historicalTiming && !predecessorTiming && !responseWork) fail("DATABASE_UNSUPPORTED");
           if (historicalTiming) {
             // Known 4/5 physical contract: no parser/rebuild/replay metadata.
             // Inspect it as recorded; never fabricate a historical parser version.
@@ -457,7 +458,7 @@ export async function openUsageBundleFreezeQualification(options) {
               if (stableJson(columns) !== stableJson([...expected].sort())) fail("DATABASE_UNSUPPORTED");
             }
           }
-          for (const table of core?.tables ?? timingTables) {
+          for (const table of [...(core?.tables ?? timingTables), ...(responseWork ? ["response_work_context"] : [])]) {
             const count = db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count;
             if (!Number.isSafeInteger(count) || count < 0 || !core && count > 100000) fail("COUNTS_INVALID");
             tables[table] = count; cancelled();

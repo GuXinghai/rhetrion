@@ -16,11 +16,11 @@ import {
   rollupKeyExpressions,
   storedContextStarts,
 } from "./local-index-rollup.js";
-import { readCommitSeq } from "./local-index-store.js";
+import { hasLocalIndexResponseWork, readCommitSeq } from "./local-index-store.js";
+import { SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
 import { readWorkProjectionStatuses } from "./local-index-work-projection-backfill.js";
 import { defaultLocalUnifiedIndexSecretPath, localDigest, readExistingDeviceSalt } from "./local-device-salt.js";
 import { createAccountingPricer } from "./accounting-pricing.js";
-import { SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
 
 // The work breakdown over the local index store.
 //
@@ -103,8 +103,22 @@ export async function readLocalIndexWorkUsage({
   let resolver = resolveProject;
   const memberships = await timing.measure("work_memberships",()=>readCodexLocalProjectMemberships(codexHome, { signal }));
   const windowFrom = Math.min(...periods.map(p => p.fromMs)), windowTo = Math.max(...periods.map(p => p.toMs));
-  const sessionRows = database.prepare(`SELECT id, session_local, session_uuid FROM session WHERE id IN
-    (SELECT DISTINCT u.session_id FROM usage_event u WHERE u.observed_at_ms>=? AND u.observed_at_ms<?
+  const hasResponseWork = hasLocalIndexResponseWork(database);
+  const context = hasResponseWork ? `WITH context AS MATERIALIZED (
+    SELECT w.event_key, w.observed_at_ms, MIN(w.session_id) AS session_id,
+      CASE WHEN COUNT(DISTINCT w.work_directory_id)=1 THEN MIN(w.work_directory_id) END AS directory_id
+    FROM response_work_context w WHERE w.observed_at_ms>=?1 AND w.observed_at_ms<?2
+      AND ${committedPredicate("w")}
+    GROUP BY w.event_key, w.observed_at_ms HAVING COUNT(DISTINCT w.session_id)=1
+  )` : "";
+  const contextJoin = hasResponseWork
+    ? "LEFT JOIN context w ON w.event_key=u.event_key AND w.observed_at_ms=u.observed_at_ms AND w.session_id<>u.session_id" : "";
+  const sessionId = hasResponseWork ? "COALESCE(w.session_id, u.session_id)" : "u.session_id";
+  const directoryId = hasResponseWork
+    ? "CASE WHEN w.session_id IS NULL THEN u.work_directory_id ELSE w.directory_id END"
+    : "u.work_directory_id";
+  const sessionRows = database.prepare(`${context} SELECT id, session_local, session_uuid FROM session WHERE id IN
+    (SELECT DISTINCT ${sessionId} FROM usage_event u ${contextJoin} WHERE u.observed_at_ms>=?1 AND u.observed_at_ms<?2
       AND ${committedPredicate("u")}) LIMIT 25001`).all(windowFrom, windowTo);
   if (sessionRows.length > 25_000) throw workUsageError("work_usage_capacity_exceeded");
   const sessions = new Map(sessionRows.map(row => [Number(row.id), { local: row.session_local,
@@ -178,6 +192,14 @@ export async function readLocalIndexWorkUsage({
     : database.prepare(`SELECT DISTINCT u.work_directory_id AS id FROM usage_event u
         WHERE u.work_directory_id IS NOT NULL AND ${committedPredicate("u")}`)
   ).all().map((row) => Number(row.id)));
+  if (hasResponseWork) {
+    for (const row of database.prepare(`${context} SELECT DISTINCT w.directory_id AS id
+      FROM context w WHERE w.directory_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM usage_event u WHERE u.event_key=w.event_key AND u.observed_at_ms=w.observed_at_ms
+          AND w.session_id<>u.session_id
+          AND ${committedPredicate("u")}
+      )`).iterate(windowFrom, windowTo)) directoriesUsed.add(Number(row.id));
+  }
   // Each distinct directory may cost a Git process, so they run side by side,
   // bounded. Results are applied in id order, so the output does not depend on
   // which finished first.
@@ -310,15 +332,19 @@ export async function readLocalIndexWorkUsage({
   cuts.add(first); cuts.add(last);
   for (let at = (Math.floor(first / dayMs) + 1) * dayMs; at < last; at += dayMs) cuts.add(at);
   const ordered = [...cuts].filter(at => at >= first && at <= last).sort((a, b) => a - b);
-  const grouped = database.prepare(`SELECT u.session_id, COALESCE(u.work_directory_id, 0) AS directory_id,
+  const grouped = database.prepare(`${context} SELECT ${sessionId} AS session_id,
+    u.session_id AS pricing_session_id, COALESCE(${directoryId}, 0) AS directory_id,
     u.model_id, u.account_scope_id, u.tier_id, ${key.shape} AS shape, ${key.ctx_class} AS ctx_class,
     ((u.flags & 1) | ((u.flags & 4) >> 1) | ((u.flags & 8) >> 1)) AS prov,
     COUNT(*) AS events, MIN(u.observed_at_ms) AS first_at, MAX(u.observed_at_ms) AS last_at,
     SUM(u.tokens_in_uncached) AS in_uncached, SUM(u.tokens_in_cache_read) AS in_cache_read,
     SUM(u.tokens_in_cache_write) AS in_cache_write, SUM(u.tokens_out_text) AS out_text,
     SUM(u.tokens_out_reasoning) AS out_reasoning, SUM(u.tokens_out_combined) AS out_combined
-    FROM usage_event u WHERE u.observed_at_ms >= ? AND u.observed_at_ms < ? AND ${committedPredicate("u")}
-    GROUP BY u.session_id, directory_id, u.model_id, u.account_scope_id, u.tier_id, shape, ctx_class, prov`);
+    FROM usage_event u ${contextJoin} WHERE u.observed_at_ms >= ?1 AND u.observed_at_ms < ?2
+      AND ${committedPredicate("u")}
+    GROUP BY 1, 2, 3, u.model_id, u.account_scope_id, u.tier_id, shape, ctx_class, prov`);
+  const hasContextForDay = hasResponseWork ? database.prepare(`SELECT 1 FROM response_work_context w
+    WHERE w.observed_at_ms>=? AND w.observed_at_ms<? AND ${committedPredicate("w")} LIMIT 1`) : null;
   const workDayRows = workProjectionReady
     ? database.prepare(`SELECT day_ms, session_id, work_directory_id AS directory_id,
         model_id, account_scope_id, tier_id, shape, ctx_class, prov, events,
@@ -345,7 +371,7 @@ export async function readLocalIndexWorkUsage({
         observedAt: new Date(firstAt).toISOString(), model: modelId,
         totalInputContextTokens: classIndex < 0 ? null : classIndex === 0 ? 0 : starts[classIndex - 1],
         components, tierSemantics: tiers.get(Number(row.tier_id)) ?? {}, surfaceClassification: {}, accountScope: {},
-      }, Number(row.session_id)),
+      }, Number(row.pricing_session_id ?? row.session_id)),
       weight: Number(row.events),
     });
   }
@@ -357,7 +383,8 @@ export async function readLocalIndexWorkUsage({
     const intervalEnd = ordered[interval + 1];
     let handledByRollup = false;
     if (workDayRows !== null
-        && intervalStart % dayMs === 0 && intervalEnd - intervalStart === dayMs) {
+        && intervalStart % dayMs === 0 && intervalEnd - intervalStart === dayMs
+        && hasContextForDay?.get(intervalStart, intervalEnd) === undefined) {
       const rows = workDayRows.all(intervalStart);
       if (rows.length > 0 && rows.every(row => row.last_at_ms !== null)) {
         for (const row of rows) {
