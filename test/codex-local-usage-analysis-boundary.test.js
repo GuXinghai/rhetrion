@@ -13,6 +13,7 @@ import { test } from "node:test";
 import * as codexLocalUsageAnalysis from "../src/codex-local-usage-analysis.js";
 import { localCodexLogScanner } from "../src/local-codex-runtime.js";
 import { extractEsmImports } from "../scripts/lib/esm-imports.mjs";
+import { mkdir as mkdirProtected, mkdtemp as mkdtempProtected, writeFile as writeProtected } from "./helpers/windows-source-fixture.js";
 
 const START_AT = "2026-07-30T00:00:00.000Z";
 const END_AT = "2026-07-31T00:00:00.000Z";
@@ -270,6 +271,53 @@ test("Codex pricing analysis has one public entry point and stays out of the sca
     [],
     "the Codex scanner owner must remain independent from every pricing/accounting entry point",
   );
+});
+
+test("Codex CLI charges and groups zoned timestamps by the canonical UTC instant", async () => {
+  const codexHome = await mkdtempProtected(join(tmpdir(), "codex-cli-timestamp-"));
+  const threadId = "10000000-0000-4000-8000-000000000023";
+  const usage = { input_tokens: 11, cached_input_tokens: 3, cache_write_input_tokens: 2,
+    output_tokens: 5, reasoning_output_tokens: 2, total_tokens: 16 };
+  const legacy = (timestamp, multiplier) => ({ timestamp, type: "event_msg", payload: {
+    type: "token_count", info: { last_token_usage: usage, total_token_usage:
+      Object.fromEntries(Object.entries(usage).map(([key, quantity]) => [key, multiplier * quantity])) },
+  } });
+  const records = [
+    { timestamp: START_AT, type: "session_meta", payload: { id: threadId, source: "cli" } },
+    { timestamp: "2026-07-30T12:00:01.000000Z", type: "turn_context",
+      payload: { turn_id: "legacy-turn", model: MODEL, service_tier: "default" } },
+    legacy("2026-07-30T12:00:02Z", 1),
+    legacy("2026-07-30T12:00:03.123456789Z", 2),
+    legacy("2026-07-30T12:00:04.000", 200),
+    legacy("2026-07-30T24:00:00Z", 201),
+    { timestamp: "2026-07-31T08:59:58+09:00", type: "response_item",
+      payload: { type: "web_search_call", id: "synthetic-search" } },
+    { timestamp: "2026-07-31T08:59:59+09:00", type: "turn_context",
+      payload: { turn_id: "modern-turn", model: MODEL, service_tier: "default" } },
+    { timestamp: "2026-07-31T08:59:59.999+09:00", type: "token_usage_record", payload: {
+      thread_id: threadId, turn_id: "modern-turn", response_id: "synthetic-response",
+      usage, turn_token_usage: usage,
+    } },
+  ];
+  try {
+    const sessions = join(codexHome, "sessions");
+    await mkdirProtected(sessions);
+    await writeProtected(join(sessions, `rollout-2026-07-30T00-00-00-${threadId}.jsonl`),
+      `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+    const result = await codexLocalUsageAnalysis.scanAndPriceCodexLogs({
+      codexHome, startAt: START_AT, endAt: END_AT, offline: true, priceCards: PRICE_CARDS,
+    });
+    assert.equal(result.eventCount, 3);
+    assert.equal(result.totalTokens, 48);
+    assert.equal(result.diagnostics.malformedTimestamps, 2);
+    assert.equal(result.diagnostics.pricedEvents, 3);
+    assert.equal(result.runcost.tokenCostUsdExact, "6.45");
+    assert.equal(result.runcost.providerToolCostUsdExact, "0.007");
+    assert.deepEqual(result.daily.map(day => [day.date, day.events, day.totalUsdExact]),
+      [["2026-07-30", 3, "6.457"]]);
+  } finally {
+    await rm(codexHome, { recursive: true, force: true });
+  }
 });
 
 test("Codex pricing analysis preserves exact model/day/surface and tool-unit output without content or paths", async () => {

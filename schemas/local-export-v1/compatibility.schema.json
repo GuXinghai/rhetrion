@@ -188,7 +188,7 @@
                       "const": "codex-rollout-jsonl"
                     },
                     "parserVersion": {
-                      "enum": ["codex-log-scan-v13", "codex-log-scan-v14"]
+                      "enum": ["codex-log-scan-v13", "codex-log-scan-v14", "codex-log-scan-v15"]
                     },
                     "adapterVersion": {
                       "const": "codex-metadata-export-v6"

@@ -353,13 +353,16 @@ future-dated setting leaves speed unknown instead of borrowing an older value.
 Compactor speed recovery requires independent prior-settings evidence agreeing
 with the replacement context; the replacement alone proves no earlier speed.
 
-The provider scanner is `codex-log-scan-v14` and the checkpoint scanner is
+The provider scanner is `codex-log-scan-v15` and the checkpoint scanner is
 `codex-export-checkpoint-scan-v0.10`. Both use the same cumulative-delta check
 and reuse the provider's closed task
 lifecycle normalizer and treat completion and cancellation as terminal within
 the source's own task scope. Malformed terminals remain diagnostic, not closures;
 future terminals cannot close an earlier window. Changed scanner compatibility
 prevents old open-task checkpoints from resuming under the new semantics.
+The provider scanner validates zoned ISO event timestamps and emits UTC
+milliseconds for usage, provider tool units, and quota observations. CLI
+pricing and daily grouping use that same instant.
 The checkpoint workspace retains a private,
 domain-separated proof alongside each opaque response identity; identical copies
 deduplicate and conflicting evidence poisons that workspace. Old proofless

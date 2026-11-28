@@ -26,7 +26,7 @@
     {
       "schemaName": "compatibility.schema.json",
       "schemaId": "https://app-usagemonitor.local/schemas/local-export-v1/compatibility.schema.json",
-      "schemaSha256": "7c06844d5be6e1a84185d239dc7acb544827e5133f0f02ccab7bded24dab6c9c",
+      "schemaSha256": "d767ee294fc29a7328187fa4f50a126aa0af1230b24163400fc69f6706a68696",
       "propertyCount": 44
     },
     {

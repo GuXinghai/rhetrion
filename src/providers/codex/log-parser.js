@@ -11,6 +11,7 @@ import {
   deltaComponentPresence,
   extractToolObservations,
   normalizeTokenUsage,
+  rolloutTimestampMs,
   sameUsage,
   throwIfAborted,
   tokenComponentPresence,
@@ -90,9 +91,9 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         // Excluded rollouts support in-memory lineage only; their parse errors are not emitted.
         continue;
       }
+      if (!Number.isFinite(rolloutTimestampMs(record?.timestamp))) continue;
       if (record.type === "response_item") {
-        if (typeof record.timestamp === "string" && Number.isFinite(Date.parse(record.timestamp))
-            && extractToolObservations(record.payload).length > 0) {
+        if (extractToolObservations(record.payload).length > 0) {
           target.add(toolSnapshotKey(line));
         }
         continue;
@@ -136,13 +137,21 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         }
         continue;
       }
-      responseReconciliation?.observe(record, ordinal);
+      const timestampMs = rolloutTimestampMs(record?.timestamp);
+      const timestamp = Number.isFinite(timestampMs) ? new Date(timestampMs).toISOString() : null;
+      if (record?.type === "session_meta") {
+        responseReconciliation?.observe(record, ordinal);
+      } else if (timestamp !== null || record?.type === "token_usage_record") {
+        // Reconciliation and emission must agree about admissible instants.
+        // Modern responses keep their existing invalid-timestamp diagnostic.
+        record.timestamp = timestamp;
+        responseReconciliation?.observe(record, ordinal);
+      } else {
+        responseReconciliation?.observe(null, ordinal);
+      }
       const observation = codexTierObservation(record);
       if (observation === null || observation.status === "omitted") continue;
-      const timestampMs = typeof record?.timestamp === "string"
-        ? Date.parse(record.timestamp)
-        : Number.NaN;
-      if (!Number.isFinite(timestampMs)) continue;
+      if (timestamp === null) continue;
       if (observation.status === "malformed") {
         diagnostics.malformedTierSettingEvents += 1;
         diagnostics.malformedAccountingRecords += 1;
@@ -152,11 +161,11 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
       const normalized = normalizeProviderTier(rawTier, {
         billingSurface: "chatgpt_subscription",
         tierSource: observation.tierSource,
-        tierObservedAt: record.timestamp,
+        tierObservedAt: timestamp,
       });
       diagnostics.tierSettingEvents += 1;
       diagnostics.tierSettingCounts[normalized.codexSpeedMode] = (diagnostics.tierSettingCounts[normalized.codexSpeedMode] ?? 0) + 1;
-      timeline.push({ ordinal, rawTier, tierSource: observation.tierSource, timestamp: record.timestamp, timestampMs });
+      timeline.push({ ordinal, rawTier, tierSource: observation.tierSource, timestamp, timestampMs });
     }
     // Build chronological state only from the physical prefix already read.
     // Equal timestamps retain source order; a later line cannot backfill an
@@ -219,16 +228,14 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         // The source's ordinary complete scan owns diagnostics and rejection.
         continue;
       }
-      const timestampMs = typeof record?.timestamp === "string"
-        ? Date.parse(record.timestamp)
-        : Number.NaN;
+      const timestampMs = rolloutTimestampMs(record?.timestamp);
       if (!Number.isFinite(timestampMs)) continue;
       if (record.type === "turn_context") {
         if (typeof record.payload?.model === "string") model = record.payload.model;
         const observation = codexTierObservation(record);
         if (observation?.status === "observed" && (ownTier === null || timestampMs >= ownTier.timestampMs)) {
           ownTier = { rawTier: observation.rawTier, tierSource: observation.tierSource,
-            timestamp: record.timestamp, timestampMs, inherited: true };
+            timestamp: new Date(timestampMs).toISOString(), timestampMs, inherited: true };
         }
         continue;
       }
@@ -249,7 +256,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         if (ownTier === null || timestampMs >= ownTier.timestampMs) {
           ownTier = {
             rawTier,
-            timestamp: record.timestamp,
+            timestamp: new Date(timestampMs).toISOString(),
             timestampMs,
             inherited: true,
           };
@@ -417,9 +424,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         sessionMetaSeen = true;
         continue;
       }
-      const timestampMs = typeof record?.timestamp === "string"
-        ? Date.parse(record.timestamp)
-        : Number.NaN;
+      const timestampMs = rolloutTimestampMs(record?.timestamp);
       if (!Number.isFinite(timestampMs)) {
         diagnostics.malformedTimestamps += 1;
         if (record?.type === "turn_context"
@@ -430,6 +435,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         }
         continue;
       }
+      const timestamp = new Date(timestampMs).toISOString();
 
       if (record.type === "turn_context") {
         if (typeof record.payload?.model === "string") currentModel = record.payload.model;
@@ -475,7 +481,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
           for (const observation of observations) {
             addToolObservation(toolCallsByClass, toolObservationsBySource, serverBillableUnits, observation);
             await onToolCall?.({
-              timestamp: record.timestamp,
+              timestamp,
               timestampMs,
               model: currentModel ?? "unknown",
               surfaceClassification,
@@ -506,7 +512,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         if (response.cacheWriteAssumedZero) presence.cache_write_input_tokens = false;
         const tier = response.model === null ? null : Object.hasOwn(response,'requestTier')
           ?response.requestTier:tierAt(tierTimeline, timestampMs, seedTier, sourceRecordOrdinal);
-        await onUsage({ timestamp: record.timestamp, model: response.model ?? 'unknown',
+        await onUsage({ timestamp, model: response.model ?? 'unknown',
           raw: response.raw, rawAvailability: presence, components: canonicalComponents(response.raw),
           componentAvailability: canonicalComponentAvailability(presence, response.raw),
           tierSemantics: normalizeProviderTier(tier?.rawTier ?? null, {
@@ -559,7 +565,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
       }
       for (const window of rateLimitWindows) {
         await applyGateDecision(leadingRateLimitGate.offer(window, timestampMs, {
-          timestamp: record.timestamp,
+          timestamp,
           timestampMs,
           window,
           surfaceClassification,
@@ -635,7 +641,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
       seenEvents.add(eventKey);
       const effectiveTier = tierAt(tierTimeline, timestampMs, seedTier, sourceRecordOrdinal);
       await onUsage({
-        timestamp: record.timestamp,
+        timestamp,
         model,
         raw: usage,
         rawAvailability: usagePresence,

@@ -15,6 +15,21 @@ const COMPONENT_KEYS = [
   "total_tokens",
 ];
 
+const ROLLOUT_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/iu;
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+export function rolloutTimestampMs(value) {
+  const match = typeof value === "string" && value.length <= 35 ? ROLLOUT_TIMESTAMP.exec(value) : null;
+  if (match === null) return Number.NaN;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const maximumDay = month === 2 && leapYear ? 29 : DAYS_IN_MONTH[month - 1];
+  if (!(day >= 1 && day <= maximumDay)) return Number.NaN;
+  return Date.parse(value);
+}
+
 export function validAbortSignal(signal) {
   return signal === null
     || (typeof signal === "object"
