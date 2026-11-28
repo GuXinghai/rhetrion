@@ -246,14 +246,24 @@ function orderedRefusals(values) {
  * tolerates everywhere else. */
 function collapseDuplicateInstants(rows) {
   const best = new Map();
+  const matchingDatasets = new Map();
   for (const row of rows) {
+    const measurement = quotaObservationKey(row);
+    const datasets = matchingDatasets.get(measurement) ?? new Set();
+    datasets.add(row.datasetId);
+    matchingDatasets.set(measurement, datasets);
     const key = JSON.stringify([row.observedAt, row.slot]);
     const previous = best.get(key);
     if (!previous || row.usedPercent > previous.usedPercent
         || (row.usedPercent === previous.usedPercent
           && row.snapshotId.localeCompare(previous.snapshotId) < 0)) best.set(key, row);
   }
-  return [...best.values()];
+  // A plotted point can have several exact copies. Preserve all its coverage
+  // receipts even when only one copy contributes to the measured series.
+  return [...best.values()].map((row) => ({
+    ...row,
+    datasetIds: matchingDatasets.get(quotaObservationKey(row)),
+  }));
 }
 
 /** Split one `resetsAt` group into the cycles actually inside it.
@@ -279,29 +289,35 @@ function splitAtCycleRestarts(ordered) {
   // group on every interleave. A cycle restarts per slot, so the previous
   // reading of the SAME slot is the only meaningful comparison.
   let previousBySlot = new Map();
-  for (const row of ordered) {
-    const previous = previousBySlot.get(row.slot);
-    if (previous && previous.usedPercent - row.usedPercent > MAX_BACKWARD_NOISE_PP) {
+  for (let start = 0; start < ordered.length;) {
+    let end = start + 1;
+    while (end < ordered.length && ordered[end].observedAt === ordered[start].observedAt) end++;
+    const instant = ordered.slice(start, end);
+    if (instant.some((row) => {
+      const previous = previousBySlot.get(row.slot);
+      return previous && previous.usedPercent - row.usedPercent > MAX_BACKWARD_NOISE_PP;
+    })) {
       segments.push([]);
       previousBySlot = new Map();
     }
-    segments.at(-1).push(row);
-    previousBySlot.set(row.slot, row);
+    for (const row of instant) {
+      segments.at(-1).push(row);
+      previousBySlot.set(row.slot, row);
+    }
+    start = end;
   }
   return segments.filter((segment) => segment.length > 0);
 }
 
 function orderQuotaRows(rows) {
-  return collapseDuplicateInstants(
-    [...new Map(rows.map((row) => [quotaObservationKey(row), row])).values()],
-  ).sort((left, right) => (
+  return collapseDuplicateInstants(rows).sort((left, right) => (
     left.observedAt.localeCompare(right.observedAt)
     || left.slot.localeCompare(right.slot)
     || left.snapshotId.localeCompare(right.snapshotId)
   ));
 }
 
-function buildOneReset(ordered, allUsage, datasetStatus) {
+function buildOneReset(ordered, allUsage, datasetStatus, segmentIndex) {
   const first = ordered[0];
   const firstObservedMs = Date.parse(first.observedAt);
   const lastObservedMs = Date.parse(ordered.at(-1).observedAt);
@@ -316,10 +332,10 @@ function buildOneReset(ordered, allUsage, datasetStatus) {
   const refusals = [];
   if (first.accountTrackId === "unattributed") refusals.push("unattributed_account");
 
-  const referencedDatasets = new Set([
-    ...ordered.map((row) => row.datasetId),
-    ...matchedUsage.map((row) => row.datasetId),
-  ]);
+  const referencedDatasets = new Set(matchedUsage.map((row) => row.datasetId));
+  for (const row of ordered) {
+    for (const datasetId of row.datasetIds) referencedDatasets.add(datasetId);
+  }
   if ([...referencedDatasets].some((id) => datasetStatus.get(id) !== true)) {
     refusals.push("incomplete_dataset");
   }
@@ -410,7 +426,10 @@ function buildOneReset(ordered, allUsage, datasetStatus) {
     status: refusalCodes.length === 0 ? "eligible" : "refused",
     refusalCodes,
     continuityKey: continuityKey(first),
-    resetKey: resetKey(first),
+    // The initial cycle retains the scheduled-window identity. A material
+    // restart adds its observation time without renaming an earlier cycle.
+    resetKey: segmentIndex === 0 ? resetKey(first)
+      : JSON.stringify([...keyParts(first), first.resetsAt, first.observedAt]),
     accountTrackId: first.accountTrackId,
     provider: first.provider,
     planType: first.planType,
@@ -458,7 +477,7 @@ export function buildResetEvidence(input) {
   }
   const resets = [...groups.values()]
     .flatMap((rows) => splitAtCycleRestarts(orderQuotaRows(rows))
-      .map((segment) => buildOneReset(segment, usage, datasetStatus)))
+      .map((segment, index) => buildOneReset(segment, usage, datasetStatus, index)))
     .sort((left, right) => (
       left.firstObservedAt.localeCompare(right.firstObservedAt)
       || left.resetKey.localeCompare(right.resetKey)

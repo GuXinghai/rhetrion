@@ -4,7 +4,9 @@ import test from "node:test";
 import {
   analyzeQuotaCalibration,
   buildResetEvidence,
+  buildRollingQuotaComparisons,
   fitResetCapacity,
+  resetKey,
 } from "@app-usagemonitor/quota-analysis";
 
 function opaqueId(kind, value) {
@@ -165,8 +167,45 @@ test("forecasts use two to three completed prior resets and never future resets"
   assert.equal(withFuture.resets[2].priorForecast.priorResetCount, 2);
   assert.equal(withFuture.resets[4].priorForecast.priorResetCount, 3);
   for (const row of withFuture.resets.slice(2)) {
-    assert.ok(row.priorForecast.trainedThrough <= row.firstObservedAt);
+    assert.ok(row.priorForecast.trainedThrough < row.firstObservedAt);
   }
+});
+
+test("reused reset schedules yield distinct cycles and a strictly prior rolling forecast", () => {
+  const input = calibrationInput({ capacities: Array(4).fill(600_000_000_000) });
+  const commonResetAt = input.quotaSnapshots.at(-1).resetsAt;
+  input.quotaSnapshots = input.quotaSnapshots.map((row) => ({
+    ...row,
+    slot: "primary",
+    windowDurationMinutes: 10_080,
+    resetsAt: commonResetAt,
+  }));
+  const evidence = buildResetEvidence(input);
+  const [track] = analyzeQuotaCalibration(evidence).tracks;
+  const keys = evidence.resets.map((cycle) => cycle.resetKey);
+  assert.equal(keys.length, 4);
+  assert.equal(new Set(keys).size, 4);
+  assert.equal(keys[0], resetKey(input.quotaSnapshots[0]));
+  const cutoff = evidence.resets.at(-1).firstObservedAt;
+  const prefix = buildResetEvidence({
+    ...input,
+    quotaSnapshots: input.quotaSnapshots.filter((row) => row.observedAt < cutoff),
+    usageEvents: input.usageEvents.filter((row) => row.observedAt < cutoff),
+  });
+  assert.deepEqual(prefix.resets, evidence.resets.slice(0, -1));
+  const { score, ...capacityForecast } = track.resets.at(-1).priorForecast;
+  assert.deepEqual(capacityForecast.priorResetKeys, keys.slice(0, -1));
+  assert.ok(capacityForecast.trainedThrough < cutoff);
+  assert.ok(score.pointCount > 0);
+  const rolling = buildRollingQuotaComparisons({
+    resetEvidence: evidence.resets.at(-1), capacityForecast,
+  });
+  assert.equal(rolling.status, "conditional_comparison");
+  assert.ok(rolling.comparisons.length > 0);
+  assert.throws(() => analyzeQuotaCalibration({
+    ...evidence,
+    resets: [...evidence.resets.slice(0, -1), evidence.resets[0]],
+  }), /quota_calibration_invalid_input/u);
 });
 
 test("the later thirty percent is scored but cannot change the fitted capacity", () => {

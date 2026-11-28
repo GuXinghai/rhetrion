@@ -156,13 +156,12 @@ test("missing endpoint observations are not filled across gaps", () => {
 });
 
 test("a capacity trained on the current reset is refused", () => {
-  const result = build(rollingFixture(), {
-    ...forecast(),
-    trainedThrough: instant(1, 2),
-  });
-  assert.equal(result.status, "not_testable");
-  assert.deepEqual(result.refusalCodes, ["forecast_not_strictly_prior"]);
-  assert.deepEqual(result.comparisons, []);
+  for (const trainedThrough of [instant(1, 1), instant(1, 2)]) {
+    const result = build(rollingFixture(), { ...forecast(), trainedThrough });
+    assert.equal(result.status, "not_testable");
+    assert.deepEqual(result.refusalCodes, ["forecast_not_strictly_prior"]);
+    assert.deepEqual(result.comparisons, []);
+  }
 });
 
 test("a forecast naming the current reset is refused", () => {

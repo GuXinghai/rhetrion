@@ -229,6 +229,43 @@ test("a second slot in the same group never looks like a cycle restart", () => {
   assert.equal(buildResetEvidence(restartWithinSlot).resetCount, 2);
 });
 
+test("a restart keeps every observation at its boundary instant in one cycle", () => {
+  const input = fixture();
+  input.quotaSnapshots = input.quotaSnapshots.map((row, index) => ({
+    ...row,
+    slot: "secondary",
+    usedPercent: index < 4 ? 30 + index : index - 4,
+  }));
+  input.quotaSnapshots.push({
+    ...input.quotaSnapshots[4],
+    snapshotId: opaqueId("snapshot", 9_000),
+    slot: "primary",
+  });
+  const [prior, next] = buildResetEvidence(input).resets;
+  assert.equal(prior.lastObservedAt, instant(3));
+  assert.equal(next.firstObservedAt, instant(4));
+  assert.deepEqual(next.slots, ["primary", "secondary"]);
+  assert.ok(next.refusalCodes.includes("simultaneous_slot_conflict"));
+});
+
+test("exact quota copies preserve every source dataset regardless of order", () => {
+  const input = fixture();
+  const incompleteDatasetId = opaqueId("dataset", 9_998);
+  input.datasets.push({ datasetId: incompleteDatasetId, complete: false });
+  input.quotaSnapshots.push({
+    ...input.quotaSnapshots[0],
+    snapshotId: opaqueId("snapshot", 9_998),
+    datasetId: incompleteDatasetId,
+  });
+  const expected = buildResetEvidence(input);
+  input.quotaSnapshots.reverse();
+  input.datasets.reverse();
+  assert.deepEqual(buildResetEvidence(input), expected);
+  assert.equal(expected.resets[0].snapshotCount, 8);
+  assert.equal(expected.resets[0].sourceDatasetCount, 2);
+  assert.deepEqual(expected.resets[0].refusalCodes, ["incomplete_dataset"]);
+});
+
 test("partial, stale, backward, and incompletely priced evidence fails closed", () => {
   const partial = fixture();
   partial.datasets[0].complete = false;

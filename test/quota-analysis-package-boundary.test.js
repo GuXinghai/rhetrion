@@ -77,22 +77,13 @@ const WINDOW_EXPORTS = Object.freeze([
 ]);
 const SOURCE_HASHES = Object.freeze({
   "quota-calibration.js":
-    "7d19a7a0184c65378c3214b439c2cac647747457823d91d2999991847a552bbc",
+    "d4b0211158835a7bbf08b05e2ed6f62b94e6454d8e3100ab333dab2d06fec292",
   "quota-rolling.js":
-    "2afca11d40c61c463524cc8f4d267c128dbe427c72fb6c2e3ed68b056ca70977",
+    "6eb2702830d6d4bf3c1a4e590adcd771b48a9989987aaa366fc4f6a8e4771dca",
   "quota-tracks.js":
-    // Re-pinned 2026-09-18 for the reviewed cycle-restart split and
-    // duplicate-instant collapse. Two refusals became repairs: an instant a
-    // source reported more than once now settles to its highest reading rather
-    // than refusing the cycle, and a fall past the 5pp jitter tolerance now
-    // SPLITS the reset group into the cycles inside it rather than discarding
-    // both. The 5pp tolerance itself is unchanged — measured, it sits in the
-    // valley between jitter and genuine restarts. Both refusal codes remain
-    // emitted as fail-closed guards for a caller that bypasses the repairs.
-    // Both the split and its guard compare WITHIN a slot: `slot` is absent from
-    // the group key, so a cross-slot comparison split healthy groups on the
-    // primary/secondary crossover.
-    "922350e53fd58920fd9f9a9354db1a67b131cb302490b898cb4a5ca8379f9645",
+    // Reused reset schedules emit distinct cycle keys. Exact copies retain
+    // each corroborating dataset when the measured series uses one point.
+    "fe6c4724bb33d08b9cf7d2525c5e4f6b303c006604c87516b95f31556244f8cc",
   "quota-windows.js":
     // Re-pinned for the reviewed local-only quota display-name contract:
     // bounded provider copy cannot affect identity, calibration, or export,

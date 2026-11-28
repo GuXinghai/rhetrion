@@ -101,6 +101,8 @@ function validateEvidence(row) {
       || !Array.isArray(row.boundaries)
       || !Array.isArray(row.quotaSeries)
       || !Array.isArray(row.usageSeries)
+      || typeof row.resetKey !== "string" || row.resetKey.length === 0
+      || typeof row.continuityKey !== "string" || row.continuityKey.length === 0
       || !isValidQuotaWindowDuration(row.windowDurationMinutes)
       || !Number.isFinite(Date.parse(row.firstObservedAt))
       || !Number.isFinite(Date.parse(row.lastObservedAt))) invalidInput();
@@ -277,17 +279,19 @@ export function forecastCapacityFromPriorResets(priorResetFits, currentResetFit)
   if (!Array.isArray(priorResetFits)
       || !currentResetFit
       || typeof currentResetFit !== "object") invalidInput();
+  const currentStartsAt = Date.parse(currentResetFit.firstObservedAt);
   const prior = priorResetFits
     .filter((row) => (
       row?.schemaVersion === "quota-reset-calibration-v0.1"
       && row.status === "conditional_estimate"
       && row.continuityKey === currentResetFit.continuityKey
-      && row.lastObservedAt <= currentResetFit.firstObservedAt
+      && row.resetKey !== currentResetFit.resetKey
+      && Date.parse(row.lastObservedAt) < currentStartsAt
       && Number.isFinite(row.capacityNanousd)
       && row.capacityNanousd > 0
     ))
     .sort((left, right) => (
-      left.lastObservedAt.localeCompare(right.lastObservedAt)
+      Date.parse(left.lastObservedAt) - Date.parse(right.lastObservedAt)
       || left.resetKey.localeCompare(right.resetKey)
     ))
     .slice(-MAXIMUM_PRIOR_RESETS);
@@ -361,9 +365,10 @@ export function analyzeQuotaCalibration(input) {
       || !Array.isArray(input.resets)
       || input.resetCount !== input.resets.length) invalidInput();
   const evidence = input.resets.map(validateEvidence).sort((left, right) => (
-    left.firstObservedAt.localeCompare(right.firstObservedAt)
+    Date.parse(left.firstObservedAt) - Date.parse(right.firstObservedAt)
     || left.resetKey.localeCompare(right.resetKey)
   ));
+  if (new Set(evidence.map((row) => row.resetKey)).size !== evidence.length) invalidInput();
   const fits = [];
   for (const currentEvidence of evidence) {
     const current = fitResetCapacity(currentEvidence);

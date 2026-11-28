@@ -151,7 +151,7 @@ export function buildRollingQuotaComparisons(input) {
   const forecast = validateForecast(input.capacityForecast);
   const refusalCodes = [];
   if (evidence.status !== "eligible") refusalCodes.push("source_evidence_refused");
-  if (forecast.trainedThrough > evidence.firstObservedAt) {
+  if (Date.parse(forecast.trainedThrough) >= Date.parse(evidence.firstObservedAt)) {
     refusalCodes.push("forecast_not_strictly_prior");
   }
   if (forecast.priorResetKeys.includes(evidence.resetKey)) {
