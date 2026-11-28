@@ -3977,11 +3977,22 @@ html[data-theme="dark"] {
 .workload-card svg text { fill:var(--neutral-muted); font:12px system-ui,sans-serif; }
 .workload-remaining { display:flex; align-items:baseline; gap:10px; }
 .workload-remaining strong { font-size:32px; font-variant-numeric:tabular-nums; }
+.workload-card-header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px 12px; min-height:38px; }
+.workload-card-header h3 { margin:0; }
+.workload-card-header + .workload-remaining { margin-top:16px; }
+.workload-current-plan { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 7px; margin:0 0 0 auto; color:var(--neutral-muted); font-size:13px; }
+.workload-current-plan strong { color:var(--neutral-ink); }
+.workload-hours-windows { display:inline-flex; gap:2px; padding:3px; border:1px solid var(--neutral-line); border-radius:9px; }
+.workload-hours-windows button { min-height:30px; padding:4px 8px; border:0; border-radius:6px; background:transparent; color:var(--neutral-muted); font:inherit; white-space:nowrap; }
+.workload-hours-windows button[aria-pressed="true"] { background:var(--neutral-ink); color:var(--neutral-surface); }
+@media(pointer:coarse) { .workload-hours-windows button { min-width:44px; min-height:44px; } }
 .workload-hours-row { display:grid; grid-template-columns:76px minmax(0,1fr) 94px; gap:12px; align-items:center; margin:25px 0; }
 .workload-hours-row strong { text-align:end; font-size:15px; white-space:nowrap; font-variant-numeric:tabular-nums; }
 .workload-hour-track { height:9px; border-radius:5px; overflow:hidden; background:var(--neutral-track); }
 .workload-hour-track i { display:block; height:100%; border-radius:5px; }
 .workload-hours-row.is-composite { font-weight:700; }
+.workload-estimate-status { margin:0; color:var(--neutral-muted); line-height:1.5; min-block-size:1.5em; }
+.workload-estimate-status[aria-hidden="true"] { visibility:hidden; }
 .workload-current-value { display:block; font-size:37px; margin:22px 0; }
 .workload-load-columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:16px; }
 .workload-card[data-workload-card="current"] { container-type:inline-size; }

@@ -310,6 +310,7 @@ const workload = fields("schemaVersion policyVersion generatedAt attemptedAt tim
   allowance: fields("remainingPercent observedAt", { points: list(fields("at remainingPercent breakBefore")) }),
   planAttribution: fields("policyVersion estimationPlanType inferredObservations unresolvedObservations"),
   workHours: list(fields("level ratePpPerHour hours inferred")),
+  workHoursByWindow: fields("resetAt", { windows: keyed(["1", "3", "7"], list(fields("level hours"))) }),
   classification: fields("version", { centers: list(SCALAR) }),
   recentClassification: fields("version", { centers: list(SCALAR) }),
   daily: list(fields("date light medium heavy unclassified covered inferred", {

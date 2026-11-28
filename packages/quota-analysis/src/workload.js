@@ -13,6 +13,7 @@ export const WORKLOAD_POLICY = Object.freeze({
   comparisonDeadlineUncertaintyMs: 5 * MINUTE,
 });
 const LEVELS = ["light", "medium", "heavy"];
+const FORECAST_DAYS = [1, 3, 7];
 const finite = (x) => typeof x === "number" && Number.isFinite(x);
 const iso = (ms) => new Date(ms).toISOString();
 const hours = (ms) => ms / HOUR;
@@ -322,14 +323,18 @@ function quotaConsumptionStages(observations) {
 // not exact IDs: while both deadlines are still in the future, nearby readings
 // describe the same pending expiry. At/after expiry that inference is forbidden.
 // Process chronologically; future observations never relabel earlier evidence.
+function observedWeeklyReset(raw) {
+  const event = normalizeQuotaResetEvent(raw);
+  return event?.provider === "openai_codex" && event.windowDurationMins === 10080
+    && ["scheduled_reset", "unknown_reset", "banked_reset_used"].includes(event.kind) ? event : null;
+}
+
 function weeklyQuotaTracks(observations, resetEvents, history = false) {
   const scopes = new Map();
   const budget = WORKLOAD_POLICY.comparisonDeadlineUncertaintyMs;
   const resets=new Map();
-  for(const raw of resetEvents){const event=normalizeQuotaResetEvent(raw);
-    if(event&&event.provider==="openai_codex"&&event.windowDurationMins===10080
-      &&["scheduled_reset","unknown_reset","banked_reset_used"].includes(event.kind))
-      resets.set(`${event.observedAt}:${event.planType}:${event.limitId}`,event);
+  for(const raw of resetEvents){const event=observedWeeklyReset(raw);
+    if(event)resets.set(`${event.observedAt}:${event.planType}:${event.limitId}`,event);
   }
   const unusedDeadline=q=>q.usedPercent===0&&Math.abs(q.resetAtMs-q.atMs-WORKLOAD_POLICY.comparisonWindowMs)<=budget;
   return observations.map(q => {
@@ -386,12 +391,112 @@ function weeklyQuotaTracks(observations, resetEvents, history = false) {
   });
 }
 
+function forecastCycle(observations, latest, nowMs, plan, resetEvents) {
+  const account = latest?.forecastAccountKey;
+  if (!account || !latest.direct || latest.conflict || latest.stale || latest.sourcePlanType !== plan
+    || latest.resetAtMs <= nowMs) return null;
+  const known = observations.filter(q => q.forecastAccountKey === account && !q.stale);
+  // An explicit different plan or a conflict cuts the history available for
+  // this forecast even if the earlier plan and deadline happen to match again.
+  const boundary = known.findLast(q => q.conflict || (q.sourcePlanType && q.sourcePlanType !== "unknown"
+    && q.sourcePlanType !== plan))?.atMs ?? -1;
+  const candidates = known.filter(q => q.atMs > boundary && q.sourcePlanType === plan
+    && q.limitId === "codex" && Number.isSafeInteger(q.resetAtMs) && q.atMs < q.resetAtMs
+    && q.resetAtMs - q.atMs <= WORKLOAD_POLICY.comparisonWindowMs + WORKLOAD_POLICY.comparisonDeadlineUncertaintyMs);
+  const observed = new Set(candidates.map(q => iso(q.atMs)));
+  let resetBoundary = -1;
+  for (const raw of resetEvents) {
+    const evidence = observedWeeklyReset(raw);
+    if (evidence?.limitId === "codex" && evidence.planType === plan && observed.has(evidence.observedAt)) {
+      resetBoundary = Math.max(resetBoundary, Date.parse(evidence.observedAt));
+    }
+  }
+  // A validated reset remains a forecast boundary when an account gap hid
+  // the preceding reading needed by the ordinary consumption track.
+  const inCycle = candidates.filter(q => q.atMs >= resetBoundary);
+  const tracks = weeklyQuotaTracks(inCycle.map(q => ({ ...q, accountKey: account, evidence: true })), resetEvents);
+  const current = tracks.at(-1);
+  if (inCycle.at(-1) !== latest || current?.comparisonStale) return null;
+  return new Set(inCycle.filter((_, index) => !tracks[index].comparisonStale
+    && tracks[index].resetKey === current.resetKey));
+}
+
+function workHoursForecast(nowMs, cycle, latest, measure) {
+  const windows = FORECAST_DAYS.map(days => ({ from: nowMs - days * 24 * HOUR, pp: 0, workMs: 0 }));
+  const bins = new Map();
+  function add(a, b, delta, workMs, costs, totalUsd, priced) {
+    if (workMs <= 0 || !cycle?.has(a) || !cycle.has(b)) return;
+    const eligible = windows.filter(window => a.atMs >= window.from);
+    if (!eligible.length) return;
+    for (const window of eligible) {
+      window.pp += delta;
+      window.workMs += workMs;
+    }
+    if (!priced) return;
+    function binAt(atMs) {
+      let bin = bins.get(atMs);
+      if (!bin) {
+        bin = { atMs, workMs: 0, usd: 0, priced: true, samples: new Map() };
+        bins.set(atMs, bin);
+      }
+      return bin;
+    }
+    function sampleAt(bin, window) {
+      let sample = bin.samples.get(window);
+      if (!sample) {
+        sample = { pp: 0, workMs: 0 };
+        bin.samples.set(window, sample);
+      }
+      return sample;
+    }
+    for (const cost of costs) {
+      const bin = binAt(receiptBucket(cost.atMs));
+      bin.usd += cost.usd;
+      if (totalUsd > 0) for (const window of eligible) sampleAt(bin, window).pp += delta * cost.usd / totalUsd;
+    }
+    const step = WORKLOAD_POLICY.bucketMs;
+    for (let at = Math.floor(a.atMs / step) * step; at < b.atMs; at += step) {
+      const covered = measure(Math.max(a.atMs, at), Math.min(b.atMs, at + step));
+      if (covered <= 0) continue;
+      const bin = binAt(at);
+      bin.workMs += covered;
+      if (totalUsd > 0) for (const window of eligible) sampleAt(bin, window).workMs += covered;
+    }
+  }
+  function result() {
+    const model = fitWorkload([...bins.values()]);
+    const byWindow = new Map(windows.map(window => [window, new Map()]));
+    for (const bin of bins.values()) {
+      const level = classify(bin.usd / hours(bin.workMs), model);
+      if (!LEVELS.includes(level)) continue;
+      for (const [window, sample] of bin.samples) {
+        const totals = byWindow.get(window);
+        const sum = totals.get(level) ?? { pp: 0, workMs: 0 };
+        sum.pp += sample.pp;
+        sum.workMs += sample.workMs;
+        totals.set(level, sum);
+      }
+    }
+    const remaining = cycle ? 100 - latest.usedPercent : null;
+    function row(level, sample) {
+      const rate = sample?.workMs >= WORKLOAD_POLICY.minimumForecastWorkMs ? sample.pp / hours(sample.workMs) : null;
+      return { level, hours: ratioHours(remaining, rate) };
+    }
+    return {
+      resetAt: cycle ? iso(latest.resetAtMs) : null,
+      windows: Object.fromEntries(windows.map((window, index) => [FORECAST_DAYS[index],
+        [...LEVELS.map(level => row(level, byWindow.get(window).get(level))), row("composite", window)]])),
+    };
+  }
+  return { add, result };
+}
+
 export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], capacity = null,
   capacityHistory = [], liveSinceMs = nowMs, sourceFresh = false, timeZone = "UTC", comparisonCapacityUsd = null,
   comparisonBaseline = null, comparisonQuota = [], comparisonResetEvents = [],
   comparisonAccountKey = null,
   comparisonContinuityThroughMs = null, comparisonEvidenceError = null, estimationPlanType = null,
-  quotaResetEvents = comparisonResetEvents, usageCoverageFromMs = 0, usageGaps = [] }) {
+  quotaResetEvents = comparisonResetEvents, usageCoverageFromMs = 0, usageGaps = [], forecastWorkHours = false }) {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new TypeError("workload_clock_invalid");
   const fromMs = Math.max(0, nowMs - WORKLOAD_POLICY.historyMs);
   const dateFormatter=new Intl.DateTimeFormat("en-CA",{timeZone,year:"numeric",month:"2-digit",day:"2-digit"});
@@ -482,6 +587,13 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
       pairs.push([previous,b,b.usedPercent-previous.usedPercent]);
     previous = b;
   }
+  const accepted = observations.filter((q) => !q.conflict && !q.stale);
+  const last = observations.at(-1);
+  // Current balance is independent of the availability of consumption pairs.
+  const latest = last?.conflict || last?.direct === true ? last : accepted.at(-1);
+  const forecast = forecastWorkHours
+    ? workHoursForecast(nowMs, forecastCycle(allObservations, latest, nowMs, estimatePlan, quotaResetEvents), latest, measure)
+    : null;
   let actualPp = 0, actualWorkMs = 0, estimationPp=0, estimationWorkMs=0, estimateInferred=false;
   let segmentPriceMissing=false;
   const summaries=new Map(),unallocatedPlans=new Map(),unallocatedRecords=[];
@@ -506,6 +618,7 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
     if(estimate&&ms>0&&!unknown){estimationPp+=delta;estimationWorkMs+=ms;estimateInferred ||= inferred;}
     const totalUsd = costs.reduce((s,u) => s+(hasPrice(u) ? u.usd : 0),0);
     const priced = costs.every(hasPrice);
+    if (!unknown) forecast?.add(a, b, delta, ms, costs, totalUsd, priced);
     segmentPriceMissing ||= !priced;
     if (!incompleteHistory && priced && totalUsd > 0) {
       let assigned=0;
@@ -543,10 +656,6 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
       if (covered > 0) { bin.coveredWorkMs += covered; bin.actualCovered = true; }
     }
   }
-  const accepted = observations.filter((q) => !q.conflict && !q.stale);
-  const last = observations.at(-1);
-  // Current balance is independent of the availability of consumption pairs.
-  const latest = last?.conflict || last?.direct===true ? last : accepted.at(-1);
   const remainingPercent = latest && !latest.conflict ? 100-latest.usedPercent : null;
   const estimateRemaining=latest&&forEstimate(latest)&&!latest.conflict&&!latest.stale?remainingPercent:null;
   const workHours = ["heavy","medium","light"].map((level) => {
@@ -729,7 +838,8 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
     planAttribution:{policyVersion:'observed-plan-period-v1',estimationPlanType:estimatePlan,
       inferredObservations:observations.filter(q=>q.planAttribution==='inferred').length,
       unresolvedObservations:observations.filter(q=>q.planType==='unknown').length},
-    workHours, classification:{ centers, version:WORKLOAD_POLICY.version },
+    workHours, ...(forecast ? { workHoursByWindow: forecast.result() } : {}),
+    classification:{ centers, version:WORKLOAD_POLICY.version },
     recentClassification:{centers:recentModel?.centers??null,version:'elapsed-fifteen-minute-v1'},daily, current, trend,
     segmentation:{policyVersion:'quota-recovery-stages-v2',pendingSince:previous?iso(previous.atMs):null,
       plans:[...summaries.values()]},

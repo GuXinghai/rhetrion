@@ -94,7 +94,7 @@ export async function readWorkloadQuotaEvidence({stateFile,fromMs,nowMs,historyF
         throw Object.assign(new Error("quota_history_too_large"),{code:"quota_history_too_large"});
     }});
   const evidence={status:result.status,observations,resetEvents,historyResetEvents,continuityThroughMs};
-  quotaContexts.set(evidence,{historyQuota,scopedResetEvents,comparisonQuota});
+  quotaContexts.set(evidence,{historyQuota,scopedResetEvents,comparisonQuota,lastIdentity});
   return evidence;
 }
 function validBaseline(b){return b===null||b&&Object.keys(b).length===5
@@ -160,11 +160,16 @@ export async function buildLocalIndexWorkloadProjection({
 
 const SAFE_ERRORS = new Set(["local_index_newer_version", "local_index_family_mismatch",
   "local_index_unavailable", "price_missing", "numeric_invalid", "workload_context_too_large"]);
-function failure(code, previous, nowMs, liveQuota, stage) {
+function failure(code, previous, nowMs, liveQuota, stage, forecastWorkHours) {
   const error = { code: SAFE_ERRORS.has(code) ? code : stage==="aggregation"?"aggregation_failed":"workload_read_failed", stage, retryable: true };
-  const fallback=analyzeWorkload({nowMs,quota:liveQuota});
-  return previous ? { ...structuredClone(previous), status:"stale", current:{state:"unknown",level:null,ratePpPerHour:null,hours:null},attemptedAt:new Date(nowMs).toISOString(), errors:[error] }
-    : {...fallback,status:"unavailable",errors:[error]};
+  const fallback=analyzeWorkload({nowMs,quota:liveQuota,forecastWorkHours});
+  if (!previous) return {...fallback,status:"unavailable",errors:[error]};
+  const retained = { ...structuredClone(previous), status:"stale",
+    current:{state:"unknown",level:null,ratePpPerHour:null,hours:null},attemptedAt:new Date(nowMs).toISOString(), errors:[error] };
+  if (forecastWorkHours && retained.schemaVersion === fallback.schemaVersion && !retained.workHoursByWindow) {
+    retained.workHoursByWindow = fallback.workHoursByWindow;
+  }
+  return retained;
 }
 function liveWeeklyQuota(windows){
   return windows.filter(q=>Number(q.durationMinutes??q.windowDurationMinutes??q.windowMinutes)===10080
@@ -286,7 +291,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
         // Rollout quota facts have no proven collector account identity. Keep
         // the source facts, but do not assign them to the current account.
         quota=knownScope?(context?.historyQuota??[]).filter(q=>q.scopeToken===accountScopeToken)
-          .map(({scopeToken,...q})=>q):[];
+          .map(({scopeToken,...q})=>({...q,forecastAccountKey:scopeToken})): [];
       }
       if (current) {
         const atMs=Date.parse(current.observedAt), resetAtMs=Date.parse(current.resetAt ?? current.resetsAt);
@@ -294,7 +299,9 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
         const matching=quota.filter(q=>q.atMs===atMs&&q.usedPercent===usedPercent&&q.resetAtMs===resetAtMs).at(-1);
         if(Number.isFinite(atMs)&&Number.isFinite(resetAtMs)&&Number.isFinite(usedPercent)) quota.push({atMs,usedPercent,
           ...(scoped?{accountKey:knownScope?matching?.accountKey??`${accountScopeToken}:current:${atMs}`:null,
-            observationOrder:matching?.observationOrder??Number.MAX_SAFE_INTEGER,conflict:matching?.conflict===true}:{}),
+            observationOrder:matching?.observationOrder??Number.MAX_SAFE_INTEGER,conflict:matching?.conflict===true,
+            forecastAccountKey:matching?.planType===current.planType && context?.lastIdentity===accountScopeToken
+              ? matching?.forecastAccountKey : undefined}:{}),
           resetAtMs,planType:current.planType??"unknown",limitId:"codex",direct:true,resetKey:`${resetAtMs}:${current.planType??"unknown"}:codex`});
       }
       const ancestors=workAncestors(database);
@@ -474,6 +481,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
           WHERE repair_status IN ('open','queued') AND confidence='exact'
             AND event_upper_ms>? AND event_lower_ms<=? LIMIT 1`).get(retainedFrom,retainedThrough)!==undefined);
       const state=analyzeWorkload({nowMs,events,usage,quota,estimationPlanType:plan,capacity:cap,capacityHistory:validHistory,liveSinceMs:comparisonFrom,sourceFresh,timeZone,
+        forecastWorkHours:scoped,
         usageCoverageFromMs:unknownUsageExtent?Math.max(evidenceFrom,nowMs):evidenceFrom,
         usageGaps:unknownUsageExtent?[]:usageGaps.map(g=>({lowerMs:Math.max(0,g.event_lower_ms),upperMs:Math.max(0,g.event_upper_ms)})),quotaResetEvents:scoped
           ?(context?.scopedResetEvents??[]).filter(x=>x.token===accountScopeToken).map(x=>x.event)
@@ -527,7 +535,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
     });
   } catch(error) {
     if(signal?.aborted)throw error;
-    const value=failure(error?.code,previous,nowMs,liveQuota,stage);
+    const value=failure(error?.code,previous,nowMs,liveQuota,stage,scoped);
     const newest=liveQuota.filter(q=>q.atMs<=nowMs).at(-1);
     if(newest&&(!previous?.allowance?.observedAt||newest.atMs>Date.parse(previous.allowance.observedAt))) {
       value.allowance={...value.allowance,remainingPercent:100-newest.usedPercent,observedAt:new Date(newest.atMs).toISOString()};

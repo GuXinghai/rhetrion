@@ -512,6 +512,16 @@ test("unreadable store retains last-good time and exposes a classified failure",
   const result=readLocalIndexWorkload({indexFile:"nonexistent-overview-test.sqlite",nowMs:at+M,previous});
   assert.equal(result.status,"stale");assert.equal(result.generatedAt,previous.generatedAt);assert.ok(result.errors.length);
 });
+test("an unavailable dashboard index still provides the three empty work-hour windows",()=>{
+  const result=readLocalIndexWorkload({indexFile:"nonexistent-overview-test.sqlite",nowMs:at+M,accountScopeToken:null});
+  assert.equal(result.status,"unavailable");
+  assert.equal(result.workHoursByWindow.resetAt,null);
+  assert.deepEqual(Object.keys(result.workHoursByWindow.windows),["1","3","7"]);
+  for(const rows of Object.values(result.workHoursByWindow.windows)){
+    assert.equal(rows.length,4);
+    assert.ok(rows.every(row=>row.hours===null));
+  }
+});
 test("projection uses retained ancestry to deduplicate paginated work without changing facts",async()=>{
   const w=createWorkspace({files:2,events:2});
   try{

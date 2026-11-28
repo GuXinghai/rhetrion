@@ -807,6 +807,8 @@ export interface WorkUsageEvent {
 }
 export interface WorkQuotaObservation { atMs: number; usedPercent: number; resetKey: string;
   resetAtMs?: number; planType?: string; limitId?: string; accountKey?: string | null; direct?: boolean;
+  /** Confirmed collector identity across independently paired account epochs. Never published. */
+  forecastAccountKey?: string;
   /** Stable local collector order for distinct completed reads at the same timestamp. */
   observationOrder?: number }
 export interface WorkloadInput {
@@ -822,6 +824,7 @@ export interface WorkloadInput {
   comparisonEvidenceError?: string | null;
   estimationPlanType?: string | null;
   quotaResetEvents?: QuotaResetEvent[];
+  forecastWorkHours?: boolean;
   usageCoverageFromMs?: number;
   /** Proven inclusive missing-usage timestamp bounds; unknown extents require the coverage fence. */
   usageGaps?: { lowerMs: number; upperMs: number }[];
@@ -852,6 +855,10 @@ export interface WorkloadResult {
   planAttribution: {policyVersion: "observed-plan-period-v1"; estimationPlanType: string | null;
     inferredObservations: number; unresolvedObservations: number};
   workHours: { level: WorkloadLevel | "composite"; ratePpPerHour: number | null; hours: number | null; inferred: boolean }[];
+  workHoursByWindow?: {
+    resetAt: string | null;
+    windows: Record<1 | 3 | 7, { level: Exclude<WorkloadLevel, "unclassified"> | "composite"; hours: number | null }[]>;
+  };
   classification: { centers: number[] | null; version: string };
   recentClassification: { centers: number[] | null; version: "elapsed-fifteen-minute-v1" };
   daily: { date: string; light: number; medium: number; heavy: number; unclassified: number; covered: boolean; inferred: boolean;

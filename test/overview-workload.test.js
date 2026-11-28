@@ -17,6 +17,80 @@ function recentWindowFixture(){
       ...[[-10,1/6],[-5,1/6],[0,3]].map(([minutes,usd])=>({atMs:nowMs+minutes*M,session:'session',usd,priced:true}))]};
 }
 
+function forecastFixture() {
+  const resetAtMs=nowMs+2*1440*M;
+  const known=(minutes,used,accountKey='epoch-before',extra={})=>planQuota(minutes,used,'pro',{
+    accountKey,forecastAccountKey:'confirmed-account',resetAtMs,...extra,
+  });
+  const work=(start,end,key)=>[event("start",nowMs-start*M,{key}),event("complete",nowMs-end*M,{key})];
+  return {
+    nowMs, forecastWorkHours:true, estimationPlanType:'pro',
+    events:[...work(8000,7940,'prior-cycle'),...work(3000,2940,'four-days'),
+      ...work(1450,1420,'edge'),...work(120,60,'recent')],
+    quota:[
+      known(8000,20,'epoch-before',{resetAtMs:nowMs-2*1440*M}),
+      known(7940,32,'epoch-before',{resetAtMs:nowMs-2*1440*M}),
+      known(3000,10),known(2940,14),
+      known(1450,14),known(1420,16),
+      planQuota(200,18,'pro',{resetAtMs,accountKey:null}),
+      known(120,30,'epoch-after'),known(60,32,'epoch-after'),known(0,32,'epoch-after',{direct:true}),
+    ],
+  };
+}
+
+test("rolling work hours reuse closed current-cycle epochs and keep both endpoints inside each window",()=>{
+  const input=forecastFixture();
+  const value=analyzeWorkload(input);
+  const hours=days=>value.workHoursByWindow.windows[days].find(row=>row.level==='composite').hours;
+  assert.equal(hours(1),34);
+  assert.equal(hours(3),68/(8/2.5));
+  assert.equal(hours(7),hours(3));
+  assert.equal(value.workHours.at(-1).hours,34);
+  assert.deepEqual(analyzeWorkload({...input,quota:input.quota.toReversed()}).workHoursByWindow,value.workHoursByWindow);
+  assert.doesNotMatch(JSON.stringify(value.workHoursByWindow),/confirmed-account|epoch-before|epoch-after/);
+});
+
+test("rolling work hours require the current identity, plan, and unexpired reset evidence",()=>{
+  const input=forecastFixture(),direct=input.quota.at(-1);
+  const composite=quota=>analyzeWorkload({...input,quota}).workHoursByWindow.windows[7].at(-1).hours;
+  const prior=input.quota.slice(0,-1);
+  assert.equal(composite([...prior,{...direct,forecastAccountKey:undefined}]),null);
+  assert.equal(composite([...prior,{...direct,resetAtMs:nowMs}]),null);
+  assert.equal(composite([...prior,{...direct,resetAtMs:direct.resetAtMs+30*M}]),null);
+  const switchPlan=planQuota(150,25,'plus',{accountKey:'another-plan',forecastAccountKey:'confirmed-account',
+    resetAtMs:direct.resetAtMs});
+  assert.equal(composite([...input.quota,switchPlan]),34);
+  const foreign=input.quota.map(q=>q.accountKey==='epoch-before'?{...q,forecastAccountKey:'different-account'}:q);
+  assert.equal(composite(foreign),34);
+});
+
+test("a confirmed reset during an account gap cuts estimates even with an unchanged deadline",()=>{
+  const input=forecastFixture(), at=nowMs-120*M, iso=ms=>new Date(ms).toISOString();
+  const reset={schemaVersion:'quota-reset-event-v0.1',kind:'unknown_reset',reason:'confirmed_unscheduled_quota_drop',
+    provider:'openai_codex',planType:'pro',limitId:'codex',windowDurationMins:10080,precision:'observation_interval',
+    occurredAt:iso(at),observedAt:iso(at),intervalStartedAt:iso(at-20*M)};
+  const value=analyzeWorkload({...input,quotaResetEvents:[reset]});
+  assert.equal(value.workHoursByWindow.windows[7].at(-1).hours,34);
+});
+
+test("all rolling windows share the same classes and allocate only priced sample consumption",()=>{
+  const start=nowMs-45*M;
+  const scoped={accountKey:'current-epoch',forecastAccountKey:'current-account',resetAtMs:nowMs+1440*M};
+  const value=analyzeWorkload({
+    nowMs,forecastWorkHours:true,events:[event('start',start),event('complete',nowMs)],
+    usage:Array.from({length:9},(_,i)=>({atMs:start+(i+1)*5*M,session:'session',usd:1+Math.floor(i/3),priced:true})),
+    quota:[planQuota(45,20,'pro',scoped),planQuota(0,32,'pro',{...scoped,direct:true})],
+  });
+  const {windows}=value.workHoursByWindow;
+  assert.deepEqual(windows[1],windows[3]);
+  assert.deepEqual(windows[3],windows[7]);
+  const byLevel=Object.fromEntries(windows[3].map(row=>[row.level,row.hours]));
+  assert.equal(byLevel.light,68/8);
+  assert.equal(byLevel.medium,68/16);
+  assert.equal(byLevel.heavy,68/24);
+  assert.equal(byLevel.composite,68/16);
+});
+
 test('fifteen-minute API intensity and sixty-minute quota trend use separate observed units',()=>{
   const input=recentWindowFixture(),before=structuredClone(input),v=analyzeWorkload(input);
   assert.equal(v.current.windowMinutes,15);assert.equal(v.trend.windowMinutes,60);

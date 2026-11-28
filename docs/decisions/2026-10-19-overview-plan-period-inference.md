@@ -22,8 +22,7 @@ are retained unchanged, and new historical evidence can recompute the periods.
 Historical daily consumption retains all periods. Same-day plans render as
 separate groups because their percentage points are not equivalent. Pairing
 never crosses a reset or plan-period boundary. Remaining work hours use only
-the latest period of the current plan and retain inferred-sample markers;
-unavailable samples do not borrow another period's rate.
+the latest period of the current plan under the original policy.
 
 As approved on 2026-10-19, this exception applied only to overview history and explicitly qualified
 estimates. At that time the strict startup comparison, provider normalization, raw local
@@ -48,3 +47,12 @@ authority retain their checks. A projected plan cannot authorize an otherwise
 ambiguous reset. The saved baseline retains its source label so a later refresh
 cannot mistake an inferred label for an explicit observation. Raw index facts,
 the accounting ledger and calibration attribution remain unchanged.
+
+On 2026-11-26 the owner approved 1-, 3- and 7-day windows for the remaining
+work-hours card, with 3 days selected initially. A complete Overview rebuild
+calculates all three at the same instant. Each uses only complete observation
+pairs inside the rolling window with explicitly observed current plan and
+confirmed current account and weekly cycle. Independently closed pairs from
+different collector epochs can contribute when their account and cycle are
+confirmed. Pairs never span an account gap, plan change, or reset. The three
+windows share classification cuts trained on eligible current-cycle samples.

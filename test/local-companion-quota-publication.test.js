@@ -129,6 +129,32 @@ test('same-account quota publishes a changed value at the same timestamp without
   assert.equal((await store.publishQuota()).published,false);
 });
 
+test('all work-hour windows expire and are withheld when a new balance publishes',async()=>{
+  const candidate=await scopedCandidate(1,'synthetic-account-a');
+  const windows=Object.fromEntries([1,3,7].map(days=>[days,[{level:'composite',hours:days+4}]]));
+  candidate.overview.workload={...candidate.overview.workload,
+    planAttribution:{estimationPlanType:'pro'},
+    allowance:{remainingPercent:99,observedAt:instant(1),points:[]},
+    workHoursByWindow:{resetAt:instant(120),windows}};
+  let now=Date.parse(instant(1));
+  const next=quota(2);
+  next.quota.windows[0].durationMinutes=10080;
+  next.quotaWindows[0].durationMinutes=10080;
+  const store=new LocalCompanionDataStore({builder:async()=>candidate,quotaReader:async()=>next,snapshotNow:()=>now});
+  await store.initialize();
+  const forecast=()=>store.getOverview().workload.workHoursByWindow;
+  const unavailable=()=>{
+    assert.equal(forecast().resetAt,null);
+    assert.ok(Object.values(forecast().windows).flat().every(row=>row.hours===null));
+  };
+  assert.deepEqual(forecast().windows,windows);
+  now=Date.parse(instant(120));
+  unavailable();
+  now=Date.parse(instant(2));
+  assert.equal((await store.publishQuota()).published,true);
+  unavailable();
+});
+
 test('full publication orders same-time quota by durable record order before request completion order',async()=>{
   let candidate=await scopedCandidate(1,'synthetic-account-a');
   const current={...quota(1),recordOrder:2};

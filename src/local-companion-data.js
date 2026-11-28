@@ -3555,6 +3555,11 @@ export async function readLocalCompanionQuota({
   };
 }
 
+function withoutForecastHours(forecast) {
+  return { resetAt: null, windows: Object.fromEntries(Object.entries(forecast.windows ?? {})
+    .map(([days, rows]) => [days, (rows ?? []).map(row => ({ ...row, hours: null }))])) };
+}
+
 function quotaPublicationComponent(overview, paceForecast) {
   return {
     quota: overview.quota,
@@ -3793,12 +3798,18 @@ export class LocalCompanionDataStore {
     const { paceOutlook: _paceOutlook, ...retainedWeekly } = snapshot.weekly ?? {};
     let workload=snapshot.overview.workload;
     const weekly=component.quota.windows?.find(q=>q.limitId==='codex'&&q.durationMinutes===10080);
-    if(workload?.allowance&&(component.quota.observedAt!==workload.allowance.observedAt
-      ||weekly?.remainingPercent!==workload.allowance.remainingPercent)){
+    const balanceChanged=workload?.allowance&&(component.quota.observedAt!==workload.allowance.observedAt
+      ||weekly?.remainingPercent!==workload.allowance.remainingPercent);
+    if(balanceChanged){
       // Historical rates remain evidence, but their remaining-hours outputs
       // were evaluated against another balance. Rebuild those with analysis.
       workload={...workload,workHours:workload.workHours?.map(row=>({...row,hours:null})),
         current:workload.current?{...workload.current,hours:null}:workload.current};
+    }
+    const forecast=workload?.workHoursByWindow;
+    if(forecast?.resetAt&&(balanceChanged||forecast.resetAt!==weekly?.resetAt
+      ||weekly?.planType!==workload.planAttribution?.estimationPlanType)){
+      workload={...workload,workHoursByWindow:withoutForecastHours(forecast)};
     }
     return {
       ...snapshot,
@@ -4062,11 +4073,16 @@ export class LocalCompanionDataStore {
 
   getOverview() {
     const snapshot = this.#required();
+    const overview = structuredClone(snapshot.overview);
+    const forecast = overview.workload?.workHoursByWindow;
+    if (forecast?.resetAt && Date.parse(forecast.resetAt) <= this.#snapshotNow()) {
+      overview.workload.workHoursByWindow = withoutForecastHours(forecast);
+    }
     return {
       schemaVersion: snapshot.schemaVersion,
       mode: snapshot.mode,
       generatedAt: snapshot.generatedAt,
-      ...structuredClone(snapshot.overview),
+      ...overview,
       ...(hasWeeklyPace(snapshot.weekly)
         ? { weeklyPace: this.#currentWeeklyPace(snapshot, this.#snapshotNow()) } : {}),
     };

@@ -25,21 +25,70 @@ const currentPayload=()=>({...payload(),schemaVersion:'overview-workload-v9',
   trend:{windowMinutes:60,state:'available',ratePpPerHour:1,usdPerHour:4.2,level:'medium',observedFrom:'2026-10-15T11:40:00Z',
     observedThrough:'2026-10-15T12:00:00Z',coveredMinutes:20,inferred:false}});
 
+test("remaining work hours switch only the selected window and survive a refresh",()=>{
+  const root=documentFixture(), value=currentPayload();
+  value.workHoursByWindow={resetAt:'2026-10-17T12:00:00Z',windows:{
+    1:value.workHours.map(row=>({...row,hours:null})),
+    3:value.workHours.map(row=>({...row,hours:3})),
+    7:value.workHours.map(row=>({...row,hours:7})),
+  }};
+  render(root,value);
+  const card=()=>root.all().find(node=>node.dataset.workloadCard==='hours');
+  const choices=()=>card().all().filter(node=>node.tagName==='button');
+  const status=()=>card().all().find(node=>node.className==='workload-estimate-status');
+  const heavy=()=>card().all().find(node=>node.dataset.level==='heavy').children.at(-1).textContent;
+  const statusSlot=status();
+  assert.deepEqual(choices().map(node=>node.textContent),['1 天','3 天','7 天']);
+  assert.equal(choices()[1].attrs['aria-pressed'],'true');
+  assert.equal(heavy(),'3 小时');
+  assert.equal(statusSlot.attrs['aria-hidden'],'true');
+  choices()[0].focus();choices()[0].listeners.click();
+  assert.equal(heavy(),'—');
+  assert.equal(status(),statusSlot);
+  assert.equal(statusSlot.attrs['aria-hidden'],'false');
+  assert.equal(choices()[0].attrs['aria-pressed'],'true');
+  render(root,value);
+  assert.equal(root.ownerDocument.activeElement,choices()[0]);
+  assert.equal(heavy(),'—');
+  const refreshedSlot=status();
+  assert.equal(refreshedSlot.attrs['aria-hidden'],'false');
+  choices()[2].listeners.click();
+  assert.equal(heavy(),'7 小时');
+  assert.equal(status(),refreshedSlot);
+  assert.equal(refreshedSlot.attrs['aria-hidden'],'true');
+  render(root,{...value,status:'stale'});
+  const staleSlot=status();
+  assert.equal(staleSlot.attrs['aria-hidden'],'false');
+  assert.equal(choices()[2].attrs['aria-pressed'],'true');
+  assert.equal(heavy(),'—');
+  choices()[1].listeners.click();
+  assert.equal(status(),staleSlot);
+  assert.equal(staleSlot.attrs['aria-hidden'],'false');
+  render(root,{...value,workHoursByWindow:{...value.workHoursByWindow,resetAt:value.generatedAt}});
+  assert.equal(heavy(),'—');
+});
+
 test('current quota renders independently while historical statistics are old or absent',()=>{
   const normalized=normalizeDashboardPayload({overview:{quota:{status:'available',observedAt:'2026-10-15T12:00:00Z'},
-    quotaWindows:[{limitId:'codex',durationMinutes:10080,usedPercent:21,remainingPercent:79}]}});
-  for(const data of [null,normalizeOverviewWorkload(payload())]){
+    quotaWindows:[{limitId:'codex',durationMinutes:10080,usedPercent:21,remainingPercent:79,planType:'plus'}]}});
+  const historical=normalizeOverviewWorkload({...currentPayload(),status:'stale',planAttribution:{estimationPlanType:'pro'}});
+  for(const data of [null,historical]){
     const root=documentFixture();
     renderOverviewWorkload(root,data,{translate:(key,values)=>translate(key,values,'zh-Hans'),locale:'zh-CN',
       currentQuota:{status:normalized.quotaWindows.length?'available':'unavailable',windows:normalized.quotaWindows}});
     const card=root.all().find(x=>x.dataset.workloadCard==='allowance');
     assert.match(card.textContent,/79%/u);
     assert.doesNotMatch(card.textContent,/66%/u);
+    assert.match(card.children[0].textContent,/当前套餐Plus/u);
+    assert.doesNotMatch(card.textContent,/Pro 200/u);
+    assert.equal(root.all().find(x=>x.dataset.workloadCard==='hours').all().some(x=>x.className==='workload-current-plan'),false);
   }
   const root=documentFixture();
-  renderOverviewWorkload(root,normalizeOverviewWorkload(payload()),{translate:(key,values)=>translate(key,values,'zh-Hans'),
+  renderOverviewWorkload(root,historical,{translate:(key,values)=>translate(key,values,'zh-Hans'),
     currentQuota:{status:'unavailable',windows:[]}});
-  assert.doesNotMatch(root.all().find(x=>x.dataset.workloadCard==='allowance').textContent,/66%/u);
+  const current=root.all().find(x=>x.dataset.workloadCard==='allowance');
+  assert.doesNotMatch(current.textContent,/66%|Pro 200/u);
+  assert.match(current.children[0].textContent,/当前套餐状态未知/u);
 });
 
 test('missing allowance observations never claim that collection is running',()=>{
@@ -116,7 +165,7 @@ test('unclassified API intensity retains observed values including zero without 
     assert.equal(current.all().find(x=>x.dataset.workloadWindow==='shortTerm').children[2].children[1].textContent,`US$${value}／小时`);
     assert.doesNotMatch(current.textContent,/数据不足|未分类/);
   }
-  assert.match(root.all().find(x=>x.dataset.workloadCard==='hours').textContent,/当前套餐时段/);
+  assert.equal(root.all().find(x=>x.className==='workload-estimate-status').attrs['aria-hidden'],'true');
 });
 
 test('quota trend refuses invalid coverage and stale values without hiding specific failures',()=>{
@@ -261,7 +310,7 @@ test('v4 plan groups retain inferred labels, separate same-day plans and qualify
     {planType:'pro',covered:true,inferred:false,heavy:1,medium:0,light:0,unclassified:0}];
   const n=normalizeOverviewWorkload(p);assert.doesNotMatch(JSON.stringify(n),/never-render/);render(root,p);
   const daily=root.all().find(x=>x.dataset.workloadCard==='daily'),hours=root.all().find(x=>x.dataset.workloadCard==='hours');
-  assert.match(hours.textContent,/预计剩余工时|当前套餐时段/);assert.match(hours.textContent,/Pro/);assert.doesNotMatch(hours.textContent,/10×/);
+  assert.match(hours.textContent,/预计剩余工时/);assert.doesNotMatch(hours.textContent,/Pro|10×/);
   assert.match(hours.textContent,/\*/);assert.match(daily.textContent,/100\*/);assert.match(daily.textContent,/Pro 200/);assert.doesNotMatch(daily.textContent,/\d+×/);
   assert.doesNotMatch(hours.textContent,/含按套餐时段推定/);
   assert.equal(daily.all().filter(x=>x.tagName==='p').length,0);const bars=daily.all().filter(x=>x.tagName==='rect');
@@ -269,11 +318,13 @@ test('v4 plan groups retain inferred labels, separate same-day plans and qualify
   assert.equal(Number(bars[0].attrs.height),4*Number(bars[1].attrs.height));
   p.workHours=[];render(root,p);
   const emptyHours=root.all().find(x=>x.dataset.workloadCard==='hours');
-  assert.ok(emptyHours.textContent.includes(translate('workload.estimateUnavailable',{},'zh-Hans')));
+  const status=emptyHours.all().find(x=>x.className==='workload-estimate-status');
+  assert.equal(status.textContent,translate('workload.estimateUnavailable',{},'zh-Hans'));
+  assert.equal(status.attrs['aria-hidden'],'false');
   assert.doesNotMatch(emptyHours.textContent,/正在采集|采集中/u);
   p.daily[0].plans[0].planType='<script>secret';
   assert.equal(normalizeOverviewWorkload(p).daily[0].plans[0].planType,'unknown');
-  for(const locale of['en-US','zh-Hans','es'])for(const key of['workload.inferred','workload.planGroups','workload.estimateScope','workload.estimateUnavailable'])
+  for(const locale of['en-US','zh-Hans','es'])for(const key of['workload.inferred','workload.planGroups','workload.currentPlan','workload.estimateUnavailable'])
     assert.notEqual(translate(key,{plan:'synthetic'},locale),key);
 });
 test("stale results keep timestamp and classified errors visible",()=>{

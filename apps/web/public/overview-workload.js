@@ -1,5 +1,6 @@
 const COLORS = {heavy:"var(--workload-heavy)",medium:"var(--workload-medium)",light:"var(--workload-light)",composite:"var(--neutral-ink)",unclassified:"var(--neutral-muted)"};
 const LEVELS=["heavy","medium","light","composite"];
+const HOUR_WINDOWS=[1,3,7];
 import { CODEX_PLAN_DISPLAY_NAMES } from './codex-catalog.generated.js';
 const PLAN_LABELS={free:'Free',go:'Go',plus:'Plus',pro:CODEX_PLAN_DISPLAY_NAMES.pro,prolite:CODEX_PLAN_DISPLAY_NAMES.prolite,promax:CODEX_PLAN_DISPLAY_NAMES.promax,team:'Team',business:'Business',enterprise:'Enterprise',edu:'Edu'};
 const finite=(v)=>typeof v==="number"&&Number.isFinite(v);
@@ -38,6 +39,17 @@ export function normalizeOverviewWorkload(value) {
   const plan=(x)=>Object.hasOwn(PLAN_LABELS,x)?x:'unknown';
   const levels=x=>Object.fromEntries(["heavy","medium","light","unclassified"].map(k=>[k,scalar(x[k])]));
   const status=["available","partial","stale","unavailable"].includes(value.status)?value.status:"unavailable";
+  const forecast = value.workHoursByWindow;
+  const forecastWindows = value.schemaVersion === "overview-workload-v9" && forecast?.windows;
+  const usableForecast = forecastWindows && ["available", "partial"].includes(status) && instant(forecast.resetAt)
+    && instant(value.generatedAt) && Date.parse(forecast.resetAt) > Date.parse(value.generatedAt);
+  const workHoursByWindow = forecastWindows ? Object.fromEntries(HOUR_WINDOWS.map(days => {
+      const rowsForWindow = rows(forecast.windows[days]);
+      const valid = usableForecast && rowsForWindow.length === LEVELS.length
+        && LEVELS.every(level => rowsForWindow.some(row => row?.level === level));
+      return [days, LEVELS.map(level => ({ level, hours: valid
+        ? scalar(rowsForWindow.find(row => row.level === level).hours) : null }))];
+    })) : null;
   function recent(x,minutes){
     const unknown={windowMinutes:minutes,state:'unknown',level:null,hours:null,ratePpPerHour:null,usdPerHour:null};
     // Retained versions had different denominators or grade cuts. Only v9 supplies
@@ -78,6 +90,7 @@ export function normalizeOverviewWorkload(value) {
     planAttribution:{estimationPlanType:plan(value.planAttribution?.estimationPlanType),
       inferredObservations:Number.isSafeInteger(value.planAttribution?.inferredObservations)&&value.planAttribution.inferredObservations>=0?value.planAttribution.inferredObservations:0},
     workHours:LEVELS.map(level=>{const x=rows(value.workHours).find(x=>x.level===level);return {level,hours:scalar(x?.hours),inferred:x?.inferred===true};}),
+    workHoursByWindow,
     daily:rows(value.daily).slice(-7).filter(x=>/^\d{4}-\d{2}-\d{2}$/u.test(x?.date??"")).map(x=>({date:x.date,covered:x.covered===true,
       ...levels(x),inferred:x.inferred===true,
       plans:rows(x.plans).slice(0,10).filter(p=>p&&typeof p==='object').map(p=>({planType:plan(p.planType),covered:p.covered===true,inferred:p.inferred===true,...levels(p)}))})),
@@ -93,13 +106,22 @@ export function normalizeOverviewWorkload(value) {
 export function renderOverviewWorkload(root,data,{translate:t,locale="en-US",currentQuota=undefined}={}) {
   const doc=root.ownerDocument;
   const focused=root.contains?.(doc.activeElement)?doc.activeElement?.dataset?.workloadDiagnosticFocus:null;
+  const focusedWindow=root.contains?.(doc.activeElement)?doc.activeElement?.dataset?.workHoursDays:null;
   const node=(tag,cls,text)=>{const el=doc.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el;};
   const num=(x,digits=1)=>finite(x)?new Intl.NumberFormat(locale,{maximumFractionDigits:digits}).format(x):"—";
   const hour=(x)=>finite(x)?t("workload.hours",{value:num(x)}):"—";
-  const planLabel=p=>PLAN_LABELS[p]??t('workload.unknown');
+  const planLabel=p=>Object.hasOwn(PLAN_LABELS,p)?PLAN_LABELS[p]:t('workload.unknown');
   const svgNode=(name,attrs={})=>{const el=doc.createElementNS("http://www.w3.org/2000/svg",name);for(const[k,v]of Object.entries(attrs))el.setAttribute(k,String(v));return el;};
   const time=(at)=>new Intl.DateTimeFormat(locale,{hour:"2-digit",minute:"2-digit"}).format(new Date(at));
-  const card=(key)=>{const c=node("article","workload-card");c.dataset.workloadCard=key;c.append(node("h3","",t(`workload.title.${key}`)));return c;};
+  const card=(key,detail)=>{
+    const c=node("article","workload-card"),heading=node("h3","",t(`workload.title.${key}`));
+    c.dataset.workloadCard=key;
+    if(detail){
+      const header=node("div","workload-card-header");
+      header.append(heading,detail);c.append(header);
+    }else c.append(heading);
+    return c;
+  };
   function lineChart(points,key,valueKey,range=null){
     const svg=svgNode("svg",{viewBox:"0 0 640 210",role:"img","aria-label":t(`workload.title.${key}`)});
     const valid=points.filter(p=>finite(p[valueKey]));
@@ -131,19 +153,54 @@ export function renderOverviewWorkload(root,data,{translate:t,locale="en-US",cur
     q.limitId==='codex'&&q.durationMinutes===10080):null;
   const remaining=currentQuota===undefined?w?.allowance?.remainingPercent
     :finite(currentWindow?.remainingPercent)?currentWindow.remainingPercent:null;
+  const plan=currentQuota===undefined&&["available","partial"].includes(w?.status)
+    ?w.planAttribution?.estimationPlanType:currentWindow?.planType;
   const grid=node("div","workload-grid");root.append(grid);
-  const allowance=card("allowance"),value=node("div","workload-remaining");value.append(node("span","",t("workload.current")),node("strong","",finite(remaining)?`${num(remaining)}%`:"—"));
+  const currentPlan=node("p","workload-current-plan");
+  currentPlan.append(node("span","",t("workload.currentPlan")),node("strong","",planLabel(plan)));
+  const allowance=card("allowance",currentPlan),value=node("div","workload-remaining");value.append(node("span","",t("workload.current")),node("strong","",finite(remaining)?`${num(remaining)}%`:"—"));
   allowance.append(value,lineChart(w?.allowance?.points??[],"allowance","remainingPercent",[0,100]));grid.append(allowance);
-  const workHours=card("hours"),maxHours=Math.max(0,...(w?.workHours??[]).map(x=>x.hours??0));
-  for(const level of LEVELS){const item=w?.workHours?.find(x=>x.level===level),val=item?.hours??null;
-    const row=node("div",`workload-hours-row ${level==="composite"?"is-composite":""}`);row.dataset.level=level;
-    const track=node("div","workload-hour-track"),fill=node("i");fill.style.width=`${maxHours>0&&val!==null?100*val/maxHours:0}%`;fill.style.backgroundColor=COLORS[level];track.append(fill);
-    row.append(node("span","",t(`workload.level.${level}`)),track,node("strong","",`${hour(val)}${item?.inferred&&val!==null?' *':''}`));workHours.append(row);}
-  if(['overview-workload-v4','overview-workload-v5','overview-workload-v6','overview-workload-v7','overview-workload-v8','overview-workload-v9'].includes(w?.schemaVersion)){
-    workHours.append(node('p','',t('workload.estimateScope',{plan:planLabel(w.planAttribution.estimationPlanType)})));
-    if(w.workHours.every(x=>x.hours===null))workHours.append(node('p','',t('workload.estimateUnavailable')));
+  const windowResults=w?.workHoursByWindow;
+  const view=views.get(root)??{open:false,page:0};
+  views.set(root,view);
+  const buttons=[];
+  const choices=windowResults?node("div","workload-hours-windows"):null;
+  if(choices){
+    choices.setAttribute("role","group");
+    choices.setAttribute("aria-label",t("workload.estimateWindow"));
+    for(const days of HOUR_WINDOWS){
+      const button=node("button","",t(days===1?"workload.estimateDay":"workload.estimateDays",{days:num(days,0)}));
+      button.type="button";
+      button.dataset.workHoursDays=String(days);
+      button.addEventListener("click",()=>{view.hoursDays=days;paintHours();});
+      buttons.push(button);choices.append(button);
+    }
   }
+  const workHours=card("hours",choices);
+  const hourRows=LEVELS.map(level=>{
+    const row=node("div",`workload-hours-row ${level==="composite"?"is-composite":""}`);row.dataset.level=level;
+    const track=node("div","workload-hour-track"),fill=node("i"),text=node("strong");fill.style.backgroundColor=COLORS[level];track.append(fill);
+    row.append(node("span","",t(`workload.level.${level}`)),track,text);workHours.append(row);
+    return { level, fill, text };
+  });
+  const hasScope=['overview-workload-v4','overview-workload-v5','overview-workload-v6','overview-workload-v7','overview-workload-v8','overview-workload-v9'].includes(w?.schemaVersion);
+  const message=node("p","workload-estimate-status",t("workload.estimateUnavailable"));
+  workHours.append(message);
+  const maxHours=Math.max(0,...(windowResults?Object.values(windowResults).flat():w?.workHours??[]).map(row=>row.hours??0));
+  function paintHours(){
+    const days=view.hoursDays??3;
+    const estimates=windowResults?.[days]??w?.workHours??[];
+    for(const button of buttons)button.setAttribute("aria-pressed",String(button.dataset.workHoursDays===String(days)));
+    for(const {level,fill,text} of hourRows){
+      const item=estimates.find(row=>row.level===level), val=item?.hours??null;
+      fill.style.width=`${maxHours>0&&val!==null?100*val/maxHours:0}%`;
+      text.textContent=`${hour(val)}${item?.inferred&&val!==null?' *':''}`;
+    }
+    message.setAttribute("aria-hidden",String(!hasScope||estimates.some(row=>row.hours!==null)));
+  }
+  paintHours();
   grid.append(workHours);
+  buttons.find(button=>button.dataset.workHoursDays===focusedWindow)?.focus({preventScroll:true});
   const daily=card("daily"),svg=svgNode("svg",{viewBox:"0 0 640 210",role:"img","aria-label":t("workload.title.daily")});
   const days=w?.daily??[],groups=d=>d.plans?.length?d.plans:[d],total=d=>["heavy","medium","light","unclassified"].reduce((s,k)=>s+(d[k]??0),0),max=Math.max(1,...days.flatMap(d=>groups(d).map(total)));
   for(let i=0;i<=4;i++){const yy=174-i*154/4;svg.append(svgNode("line",{x1:46,x2:622,y1:yy,y2:yy,stroke:"var(--neutral-line)"}));const label=svgNode("text",{x:38,y:yy+4,"text-anchor":"end"});label.textContent=num(max*i/4);svg.append(label);}

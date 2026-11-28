@@ -68,6 +68,11 @@ missing usage cannot produce zero expected consumption. This is an analysis
 policy update, with no persisted schema or cache-format change; see
 [workload semantics](./local-index-schema.md#source-state).
 
+The overview exposes `workHoursByWindow` with `1`, `3` and `7` day estimates
+for the current weekly reset. Each level can be null when compatible work and
+quota samples are insufficient. The card selects 3 days initially. New balance
+evidence or an expired reset invalidates the estimates until they are rebuilt.
+
 The local single-account capacity policy permits the selected same-plan
 historical fit as an estimation input without assigning it to the current
 account. Explicit foreign-account inputs and known account-change boundaries
