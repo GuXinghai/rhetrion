@@ -4040,6 +4040,12 @@ export function normalizeDashboardPayload(payload = {}, fragments = {}) {
     accountAttribution: window?.accountAttribution ?? quota?.accountAttribution
   }, index));
   const weekly = normalizeWeekly(payload?.weekly ?? fragments.weekly);
+  // Current allowance and pace must come from the same overview publication.
+  // Older servers supply these figures only in the weekly report.
+  if (Object.hasOwn(overview, "weeklyPace")) {
+    weekly.paceForecast = normalizeWeeklyPaceForecast(overview.weeklyPace?.paceForecast);
+    weekly.paceOutlook = normalizeWeeklyPaceOutlook(overview.weeklyPace?.paceOutlook);
+  }
   // The companion keeps the established seven-day artifact at `weekly` and
   // publishes a separately fitted five-hour history in this duration-keyed
   // lane. Keeping the two inputs distinct prevents a shorter window from

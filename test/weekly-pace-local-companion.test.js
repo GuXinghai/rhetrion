@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { buildLocalCompanionSnapshot } from "../src/local-companion-data.js";
+import {
+  buildLocalCompanionSnapshot, LocalCompanionDataStore, readLocalCompanionQuota,
+} from "../src/local-companion-data.js";
 import {
   commitLocalCollectorState,
   defaultLocalCollectorStatePath,
@@ -124,6 +126,78 @@ test("local companion sends a private account-scoped pace ETA as a safe public p
   }
 });
 
+test("weekly pace follows the exact fast/full quota publication and expires at request time", async () => {
+  const root = await mkdtemp(join(tmpdir(), "weekly-pace-publication-"));
+  const stateFile = defaultLocalCollectorStatePath(root);
+  const observedAt = new Date(NOW).toISOString();
+  const earlier = new Date(NOW - 15 * 60_000).toISOString();
+  let now = NOW;
+  const clock = () => now;
+  const readQuota = () => readLocalCompanionQuota({ collectorStateFile: stateFile, now: clock });
+  const append = (...records) => commitLocalCollectorState({ stateFile, checkpoint: {}, records, clock });
+  try {
+    await writeCollectorState(root, [
+      quotaRecord({ observedAt: earlier, usedPercent: 20 }),
+      quotaRecord({ observedAt, usedPercent: 30 }),
+    ]);
+    let candidate = await buildLocalCompanionSnapshot({
+      root, collectorStateFile: stateFile, now: clock, allowDevelopmentArtifactFallback: false,
+    });
+    const store = new LocalCompanionDataStore({
+      builder: async () => candidate, quotaReader: readQuota, snapshotNow: clock,
+    });
+    await store.initialize();
+    const initial = store.getWeeklyPaceOutlook();
+    assert.equal(initial.status, "available");
+    assert.equal(initial.remainingPercent, 70);
+    assert.equal(initial.projection.projectedExhaustionAt, "2026-08-03T14:15:00.000Z");
+    now += 30 * 60_000;
+    assert.deepEqual(store.getWeeklyPaceOutlook(), initial);
+    now += 1;
+    assert.equal(store.getWeeklyPaceOutlook().status, "unavailable");
+    assert.equal(store.getWeekly().paceForecast.status, "unavailable");
+    assert.equal(store.getOverview().weeklyPace.paceOutlook.status, "unavailable");
+
+    now = NOW;
+    await append(quotaRecord({ observedAt, usedPercent: 35 }));
+    assert.equal((await store.publishQuota()).published, true);
+    const corrected = store.getWeekly();
+    assert.equal(corrected.paceForecast.status, "available");
+    assert.equal(corrected.paceForecast.remainingPercent, 65);
+    assert.equal(corrected.paceForecast.observationCount, 2);
+    await store.reload();
+    assert.deepEqual(store.getWeekly().paceForecast, corrected.paceForecast,
+      "a full result from the older same-time record cannot replace the quick pace");
+
+    await append(quotaRecord({ observedAt, usedPercent: 95, account: "B" }));
+    assert.equal((await store.publishQuota()).published, true);
+    assert.equal(store.getWeeklyPaceOutlook().status, "collecting");
+    assert.equal(store.getWeeklyPaceOutlook().remainingPercent, 5);
+    await append(quotaRecord({ observedAt, usedPercent: 35 }));
+    assert.equal((await store.publishQuota()).published, true);
+    assert.equal(store.getWeeklyPaceOutlook().status, "collecting",
+      "a return to identical A evidence does not borrow the first account epoch");
+    assert.equal(store.getWeeklyPaceOutlook().remainingPercent, 65);
+    await assert.rejects(store.reload(), { code: "local_companion_snapshot_publication_scope_changed" });
+
+    candidate = await buildLocalCompanionSnapshot({
+      root, collectorStateFile: stateFile, now: clock, allowDevelopmentArtifactFallback: false,
+    });
+    await store.reload();
+    assert.deepEqual(store.getOverview().weeklyPace, {
+      paceForecast: store.getWeekly().paceForecast,
+      paceOutlook: store.getWeeklyPaceOutlook(),
+    });
+    await append(quotaRecord({ observedAt, usedPercent: 95, account: null }));
+    assert.equal((await store.publishQuota()).published, true);
+    assert.equal(store.getWeeklyPaceOutlook().status, "unavailable");
+    assert.doesNotMatch(JSON.stringify(store.getOverview().weeklyPace),
+      /scopeId|scopeToken|openai-account:v1|recordOrder|epoch/);
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
 test("the local pace adapter refuses an unattributed or non-app-server current observation", () => {
   const prior = quotaRecord({
     observedAt: "2026-08-03T12:15:00.000Z",
@@ -194,6 +268,8 @@ test("an observed exhausted pool stays distinct from absent evidence, including 
   const stale = projectWeeklyPaceForecast({ currentRecord: current, nowMs: NOW + 31 * 60_000 });
   assert.equal(stale.status, "unavailable");
   assert.equal(projectWeeklyPaceOutlook({ forecast: stale, nowMs: NOW }).remainingPercent, null);
+  assert.equal(projectWeeklyPaceForecast({ currentRecord: current, nowMs: NOW - 1 }).status,
+    "unavailable");
   const nearly = projectWeeklyPaceForecast({ currentRecord: { ...current,
     windows: [{ ...current.windows[0], usedPercent: 99.9999999 }] }, nowMs: NOW });
   assert.notEqual(nearly.status, "exhausted");

@@ -19,7 +19,6 @@ const APP_SERVER_SOURCES = new Set([
   "app_server_notification",
 ]);
 const MAX_CURRENT_AGE_MS = 30 * 60_000;
-const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60_000;
 const HOUR_MS = 60 * 60_000;
 const PACE_ON_TRACK_LOWER_RATIO = 0.85;
 const PACE_ON_TRACK_UPPER_RATIO = 1.15;
@@ -60,6 +59,12 @@ function canonicalInstant(value) {
   return Number.isFinite(milliseconds) && new Date(milliseconds).toISOString() === value
     ? value
     : null;
+}
+
+export function isCurrentWeeklyPaceObservation(observedAt, nowMs) {
+  const observedMs = Date.parse(canonicalInstant(observedAt) ?? "");
+  const ageMs = nowMs - observedMs;
+  return Number.isFinite(nowMs) && ageMs >= 0 && ageMs <= MAX_CURRENT_AGE_MS;
 }
 
 function finite(value, { minimum = -Infinity, maximum = Infinity } = {}) {
@@ -356,7 +361,7 @@ function publicForecast(result, observedUsedPercent) {
   };
 }
 
-function unavailableForecast() {
+export function unavailableWeeklyPaceForecast() {
   return {
     schemaVersion: SCHEMA_VERSION,
     status: "unavailable",
@@ -448,7 +453,7 @@ function outlookRates(forecast) {
  * provider payload, reset-credit state, or free text. Consumers validate and
  * render these values; they do not independently classify the pace.
  */
-export function projectWeeklyPaceOutlook({ forecast, nowMs = Date.now() } = {}) {
+export function projectWeeklyPaceOutlook({ forecast, nowMs = Date.now(), observedAt } = {}) {
   const unavailable = emptyOutlook();
   if (!isExactWeeklyPaceForecast(forecast)
       || !Number.isFinite(nowMs)) return unavailable;
@@ -465,13 +470,17 @@ export function projectWeeklyPaceOutlook({ forecast, nowMs = Date.now() } = {}) 
     ? forecast.observationCount
     : null;
   const elapsedHours = finite(forecast.pace?.elapsedHours, { minimum: 0 });
-  const hoursToReset = Number.isFinite(resetMs)
-    ? (resetMs - nowMs) / HOUR_MS
-    : null;
+  if (observedAt !== undefined && !isCurrentWeeklyPaceObservation(observedAt, nowMs)) {
+    return unavailable;
+  }
+  // The provider balance and the pace belong to the same observation. Use
+  // that instant for the geometry while applying expiry at request time.
+  const anchorMs = observedAt === undefined ? nowMs : Date.parse(observedAt);
+  const hoursToReset = (resetMs - anchorMs) / HOUR_MS;
   if (remainingPercent === null
       || observationCount === null
       || elapsedHours === null
-      || !(hoursToReset > 0)) return unavailable;
+      || !(resetMs > nowMs)) return unavailable;
 
   if (forecast.status === "exhausted") {
     return {
@@ -547,8 +556,11 @@ export function projectWeeklyPaceOutlook({ forecast, nowMs = Date.now() } = {}) 
     ? Math.max(0, Math.min(1, activeExhaustionHours / hoursToReset))
     : null;
   const projectedExhaustionAt = standing === "over"
-    ? new Date(nowMs + coveredHours * HOUR_MS).toISOString()
+    ? new Date(anchorMs + coveredHours * HOUR_MS).toISOString()
     : null;
+  if (projectedExhaustionAt !== null && Date.parse(projectedExhaustionAt) <= nowMs) {
+    return unavailable;
+  }
 
   return {
     schemaVersion: WEEKLY_PACE_OUTLOOK_SCHEMA_VERSION,
@@ -597,13 +609,11 @@ export function projectWeeklyPaceForecast({
     weeklyPaceSnapshotsFromCollectorRecord(currentRecord),
   );
   if (current === null || !Array.isArray(observations)) {
-    return unavailableForecast();
+    return unavailableWeeklyPaceForecast();
   }
-  const currentObservedMs = Date.parse(current.observedAt);
   const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
-  if (currentObservedMs < effectiveNowMs - MAX_CURRENT_AGE_MS
-      || currentObservedMs > effectiveNowMs + MAX_FUTURE_CLOCK_SKEW_MS) {
-    return unavailableForecast();
+  if (!isCurrentWeeklyPaceObservation(current.observedAt, effectiveNowMs)) {
+    return unavailableWeeklyPaceForecast();
   }
   const compatible = observations
     .filter((row) => row && typeof row === "object" && sameTrack(row, current))
@@ -619,6 +629,6 @@ export function projectWeeklyPaceForecast({
       observations: compatible,
     }), current.usedPercent);
   } catch {
-    return unavailableForecast();
+    return unavailableWeeklyPaceForecast();
   }
 }

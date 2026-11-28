@@ -6653,8 +6653,15 @@ function weeklyPaceTrack(standing, hoursToReset, resetAt) {
   return track;
 }
 
-function weeklyPaceWaitingText(primary) {
-  if (primary.status === "stale") {
+function weeklyPaceObservationIsStale(window, now = Date.now()) {
+  if (window?.status === "stale") return true;
+  if (window?.observedAt === undefined) return false;
+  const observedAt = forecastTimestamp(window.observedAt);
+  return observedAt === null || observedAt > now || now - observedAt > 30 * 60_000;
+}
+
+function weeklyPaceWaitingText(primary, stale = weeklyPaceObservationIsStale(primary)) {
+  if (stale) {
     return { title: "allowance.waitingStaleTitle", copy: "allowance.waitingStaleCopy" };
   }
   if (primary.accountAttribution === "unattributed") {
@@ -6668,8 +6675,8 @@ function renderWeeklyPaceWaiting(card, data) {
     ? data.quotaWindows.find(isPrimaryCodexWeeklyQuotaWindow)
     : null;
   if (!primary) return;
-  const stale = primary.status === "stale";
-  const waiting = weeklyPaceWaitingText(primary);
+  const stale = weeklyPaceObservationIsStale(primary);
+  const waiting = weeklyPaceWaitingText(primary, stale);
   const heading = node("div", "weekly-pace-forecast-heading");
   const kicker = node("p", "panel-kicker");
   const logo = node("img", "quota-codex-icon");
@@ -6700,12 +6707,15 @@ function renderWeeklyPaceWaiting(card, data) {
  */
 function weeklyPaceReading(data, now = Date.now()) {
   const forecast = data?.weekly?.paceForecast;
-  const stalePrimary = Array.isArray(data?.quotaWindows)
-    && data.quotaWindows.some(window => isPrimaryCodexWeeklyQuotaWindow(window)
-      && window.status === "stale");
-  if (stalePrimary || !forecast || typeof forecast !== "object" || Array.isArray(forecast)) {
+  const currentWindow = Array.isArray(data?.quotaWindows)
+    ? data.quotaWindows.find(isPrimaryCodexWeeklyQuotaWindow)
+    : null;
+  if (weeklyPaceObservationIsStale(currentWindow, now)
+      || currentWindow?.accountAttribution === "unattributed"
+      || !forecast || typeof forecast !== "object" || Array.isArray(forecast)) {
     return null;
   }
+  const observedAt = forecastTimestamp(currentWindow?.observedAt);
   const pace = forecast.pace && typeof forecast.pace === "object"
     ? forecast.pace
     : {};
@@ -6721,6 +6731,15 @@ function weeklyPaceReading(data, now = Date.now()) {
     forecast.reset_at,
   );
   if (resetAt === null || resetAt <= now) return null;
+  const windowResetAt = forecastTimestamp(currentWindow?.resetAt);
+  if (windowResetAt !== null && windowResetAt !== resetAt) return null;
+  if (forecast.schemaVersion === "local-weekly-pace-forecast-v0.2" && observedAt !== null) {
+    // The exact forecast rounds hours to six decimals. Subtracting that span
+    // identifies the observation within 1.8 ms, even on two same-reset reads.
+    const observedHoursToReset = finite(forecast.hoursToReset);
+    if (observedHoursToReset === null
+        || Math.abs(resetAt - observedAt - observedHoursToReset * 3_600_000) > 2) return null;
+  }
 
   let remaining = firstFiniteForecastNumber(
     forecast.remainingPercent,
@@ -6734,6 +6753,9 @@ function weeklyPaceReading(data, now = Date.now()) {
   );
   if (remaining === null && used !== null) remaining = 100 - used;
   if (remaining !== null && (remaining < 0 || remaining > 100)) remaining = null;
+  const windowUsed = finite(currentWindow?.usedPercent);
+  if (windowUsed !== null && remaining !== null
+      && Math.abs(windowUsed + remaining - 100) > 0.000001) return null;
 
   const rates = weeklyPaceRates(pace, forecast);
   const headlinePace = rates.headline;
@@ -6753,7 +6775,7 @@ function weeklyPaceReading(data, now = Date.now()) {
     forecast.allowanceAt,
   );
   if (etaAt === null && suppliedHoursToExhaustion !== null && suppliedHoursToExhaustion > 0) {
-    etaAt = now + suppliedHoursToExhaustion * 3_600_000;
+    etaAt = (observedAt ?? now) + suppliedHoursToExhaustion * 3_600_000;
   }
   const available = status === "available"
     || (status === "" && etaAt !== null && headlinePace !== null);
@@ -6814,7 +6836,7 @@ function weeklyPaceReading(data, now = Date.now()) {
   );
   // A contradiction between the status and dates is an integration error, not
   // a reason to show a confident-looking card. Wait for the next refresh.
-  if (available && (etaAt === null || etaAt <= now || etaAt > resetAt)) return null;
+  if (available && (etaAt === null || etaAt <= now || etaAt >= resetAt)) return null;
   if (!available && !reachesResetFirst && !collectingEvidence) return null;
   if (collectingEvidence && remaining === null) return null;
   if (!collectingEvidence
@@ -6828,17 +6850,23 @@ function weeklyPaceReading(data, now = Date.now()) {
   // appears at all, but it no longer decides how the card reads: an engine ETA
   // built on the active-interval pace is exactly the reading that overstated
   // the burn.
-  const standing = collectingEvidence
+  const observedStanding = collectingEvidence
     ? null
     : weeklyPaceStanding({
       remainingPercent: remaining,
-      hoursToReset,
+      hoursToReset: (resetAt - (observedAt ?? now)) / 3_600_000,
       pacePpPerHour: headlinePace,
     });
+  let standing = observedStanding;
+  if (observedStanding !== null && observedAt !== null) {
+    const coveredHours = available && etaAt !== null
+      ? (etaAt - now) / 3_600_000 : hoursToReset;
+    standing = { ...observedStanding, coveredHours, dryHours: hoursToReset - coveredHours };
+  }
   const paceState = standing?.state
     ?? (collectingEvidence ? null : reachesResetFirst ? "under" : null);
   const projectedEtaAt = standing !== null && standing.state === "over"
-    ? now + standing.coveredHours * 3_600_000
+    ? observedAt === null ? now + standing.coveredHours * 3_600_000 : etaAt
     : null;
   return {
     remaining,
@@ -6909,7 +6937,7 @@ function renderOverviewPace(data) {
     : null;
   if (!primary) return;
   const reading = weeklyPaceReading(data);
-  const stale = primary.status === "stale";
+  const stale = weeklyPaceObservationIsStale(primary);
   const heading = node("div", "overview-pace-heading");
   const kicker = node("p", "panel-kicker");
   const logo = node("img", "quota-codex-icon");
@@ -6925,7 +6953,7 @@ function renderOverviewPace(data) {
   link.setAttribute("href", "#allowance/forecast");
 
   if (reading === null) {
-    const waiting = weeklyPaceWaitingText(primary);
+    const waiting = weeklyPaceWaitingText(primary, stale);
     element.classList.add("is-waiting");
     heading.append(node("span", "evidence-chip overview-pace-chip",
       t(stale ? "allowance.stale" : "allowance.waiting")));

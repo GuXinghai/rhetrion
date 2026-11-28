@@ -1010,7 +1010,7 @@ test("a deferred quick reload keeps the projection surfaces it cannot rebuild", 
   assert.equal(emptying.getWeekly().datasets.weekly_values.length, 0);
 });
 
-test("weekly pace reads re-project the strict forecast at request time", async () => {
+test("weekly pace reads suppress snapshots without current quota scope proof", async () => {
   const nowMs = Date.parse("2026-08-03T12:00:00.000Z");
   const resetsAt = new Date(nowMs + 100 * 60 * 60_000).toISOString();
   const forecast = {
@@ -1059,11 +1059,9 @@ test("weekly pace reads re-project the strict forecast at request time", async (
     nowMs: nowMs + 60 * 60_000,
   });
   assert.equal(builds, 1);
-  assert.equal(initial.status, "available");
-  assert.equal(initial.standing, "under");
-  assert.equal(initial.projection.hoursToReset, 100);
-  assert.equal(oneHourLater.projection.hoursToReset, 99);
-  assert.ok(oneHourLater.projection.sparePercent > initial.projection.sparePercent);
+  assert.equal(initial.status, "unavailable");
+  assert.deepEqual(oneHourLater, initial);
+  assert.equal(store.getWeekly({ nowMs }).paceForecast.status, "unavailable");
   assert.deepEqual(
     store.getWeekly({ nowMs: nowMs + 60 * 60_000 }).paceOutlook,
     oneHourLater,

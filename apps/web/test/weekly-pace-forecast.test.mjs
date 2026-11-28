@@ -281,7 +281,7 @@ class FakeElement {
 function overviewHarness() {
   const target = new FakeElement("aside", "overview-pace");
   target.hidden = true;
-  const render = new Function(
+  const { renderOverviewPace: render, weeklyPaceReading: read } = new Function(
     "finite", "formatDecimal", "formatPercent", "formatAllowanceDuration", "t",
     "node", "clear", "$", "allowanceTimestamp", "document",
     "isPrimaryCodexWeeklyQuotaWindow", "PACE_STATE_LABELS",
@@ -295,12 +295,13 @@ function overviewHarness() {
     ${sliceDeclaration("weeklyPaceRates")}
     ${sliceDeclaration("weeklyPaceStanding")}
     ${sliceDeclaration("formatPaceRatio")}
+    ${sliceDeclaration("weeklyPaceObservationIsStale")}
     ${sliceDeclaration("weeklyPaceReading")}
     ${sliceDeclaration("weeklyPaceHeadlineText")}
     ${sliceDeclaration("weeklyPaceCopyText")}
     ${sliceDeclaration("weeklyPaceWaitingText")}
     ${sliceDeclaration("renderOverviewPace")}
-    return renderOverviewPace;
+    return { renderOverviewPace, weeklyPaceReading };
   `,
   )(
     (value) => (typeof value === "number" && Number.isFinite(value) ? value : null),
@@ -316,12 +317,37 @@ function overviewHarness() {
     (window) => window?.limitId === "codex" && window?.durationMinutes === 10_080,
     { over: "allowance.over", on: "allowance.on", under: "allowance.under" },
   );
-  return { target, render };
+  return { target, render, read };
 }
 
 const HOUR = 3_600_000;
 const weeklyWindow = (extra = {}) => ({ limitId: "codex", durationMinutes: 10_080, ...extra });
 const resetIn = (hours) => new Date(Date.now() + hours * HOUR).toISOString();
+
+test("the dashboard anchors the run-out and refuses another or expired observation", () => {
+  const { read } = overviewHarness();
+  const now = Date.parse("2026-08-03T12:00:00.000Z");
+  const instant = (ms) => new Date(ms).toISOString();
+  const resetAt = instant(now + 100 * HOUR);
+  const etaAt = now + 8 * HOUR;
+  const window = weeklyWindow({
+    status: "live", observedAt: instant(now), resetAt, usedPercent: 20,
+  });
+  const paceForecast = {
+    schemaVersion: "local-weekly-pace-forecast-v0.2",
+    status: "available", remainingPercent: 80, resetsAt: resetAt,
+    hoursToReset: 100, etaAt: instant(etaAt), observationCount: 5,
+    pace: { overallPercentagePointsPerHour: 10, elapsedHours: 2, sampleCount: 4 },
+  };
+  const payload = { quotaWindows: [window], weekly: { paceForecast } };
+  assert.equal(read(payload, now).projectedEtaAt, etaAt);
+  assert.equal(read(payload, now + 30 * 60_000).projectedEtaAt, etaAt);
+  assert.equal(read(payload, now + 30 * 60_000).standing.coveredHours, 7.5);
+  assert.equal(read(payload, now + 30 * 60_000 + 1), null);
+  assert.equal(read({ ...payload, quotaWindows: [{ ...window, observedAt: instant(now + 1_000) }] },
+    now + 1_000), null);
+  assert.equal(read({ ...payload, quotaWindows: [{ ...window, usedPercent: 35 }] }, now), null);
+});
 
 test("the overview names the run-out when the pace exhausts the window", () => {
   const { target, render } = overviewHarness();

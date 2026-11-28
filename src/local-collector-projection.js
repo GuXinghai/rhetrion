@@ -26,6 +26,7 @@ import {
 import {
   projectWeeklyPaceForecast,
   projectWeeklyPaceOutlook,
+  unavailableWeeklyPaceForecast,
   weeklyPaceSnapshotsFromCollectorRecord,
 } from "./weekly-pace-projection.js";
 
@@ -64,6 +65,45 @@ export function localCollectorQuotaRecordScopeToken(record) {
       && typeof scope.scopeId === "string" && scope.scopeId.length > 0
       && scope.scopeId.length <= 512
     ? createHash("sha256").update(scope.scopeId).digest("hex") : null;
+}
+
+/** Both collector readers traverse durable record order. Keep only the
+ * current account epoch and let the last record at each instant win. */
+export function createLocalWeeklyPaceEvidence(nowMs) {
+  const startMs = nowMs - RECENT_TIMELINE_DAYS * 24 * 60 * 60 * 1_000;
+  const observations = new Map();
+  let currentEpoch = null;
+  function trim() {
+    if (observations.size <= MAX_WEEKLY_PACE_OBSERVATIONS) return;
+    const oldest = [...observations.keys()].sort().slice(0, -MAX_WEEKLY_PACE_OBSERVATIONS);
+    for (const observedAt of oldest) observations.delete(observedAt);
+  }
+  return {
+    observe(record, observedMs, epoch) {
+      if (epoch !== currentEpoch) {
+        observations.clear();
+        currentEpoch = epoch;
+      }
+      if (epoch === null || observedMs < startMs || observedMs > nowMs) return;
+      // The last durable record owns this observation even if it has no
+      // eligible weekly window.
+      const snapshots = weeklyPaceSnapshotsFromCollectorRecord(record);
+      observations.set(record.observedAt, snapshots.length <= 2 ? snapshots : []);
+      if (observations.size > MAX_WEEKLY_PACE_OBSERVATIONS * 2) trim();
+    },
+    forecast(currentRecord, epoch) {
+      if (epoch === null || epoch !== currentEpoch
+          || !observations.get(currentRecord?.observedAt)?.length) {
+        return unavailableWeeklyPaceForecast();
+      }
+      trim();
+      return projectWeeklyPaceForecast({
+        currentRecord,
+        nowMs,
+        observations: [...observations.values()].flat(),
+      });
+    },
+  };
 }
 
 function fixedError(code) {
@@ -155,7 +195,7 @@ export async function readLocalCollectorProjection(
   const historicalResetClassifier = createResetEventClassifier();
   const reconstructedResetEvents = [];
   const prospectiveResetEvents = [];
-  const weeklyPaceSnapshots = [];
+  const weeklyPaceEvidence = createLocalWeeklyPaceEvidence(nowMs);
   let toolTotal = 0;
   let recordCount = indexedSummary?.recordCount ?? 0;
   const malformedLines = Number.isSafeInteger(state.migration?.source?.malformedLines)
@@ -212,23 +252,7 @@ export async function readLocalCollectorProjection(
           latestQuotaRecordOrder = recordId;
           latestQuotaEpoch = quotaEpoch;
         }
-        if (observedMs >= recentStartMs && observedMs <= nowMs + 5 * 60_000) {
-          weeklyPaceSnapshots.push(
-            ...weeklyPaceSnapshotsFromCollectorRecord(value),
-          );
-          if (weeklyPaceSnapshots.length > MAX_WEEKLY_PACE_OBSERVATIONS * 2) {
-            weeklyPaceSnapshots.sort((left, right) => (
-              left.observedAt.localeCompare(right.observedAt)
-              || left.receivedAt.localeCompare(right.receivedAt)
-              || left.accountTrackId.localeCompare(right.accountTrackId)
-              || left.slot.localeCompare(right.slot)
-            ));
-            weeklyPaceSnapshots.splice(
-              0,
-              weeklyPaceSnapshots.length - MAX_WEEKLY_PACE_OBSERVATIONS,
-            );
-          }
-        }
+        weeklyPaceEvidence.observe(value, observedMs, token === null ? null : quotaEpoch);
         if (observedMs <= nowMs + 5 * 60_000) {
           if (value.source === "app_server_read") {
             reconstructedResetEvents.push(...historicalResetClassifier.observe({
@@ -306,24 +330,10 @@ export async function readLocalCollectorProjection(
       }
     },
   });
-  if (weeklyPaceSnapshots.length > MAX_WEEKLY_PACE_OBSERVATIONS) {
-    weeklyPaceSnapshots.sort((left, right) => (
-      left.observedAt.localeCompare(right.observedAt)
-      || left.receivedAt.localeCompare(right.receivedAt)
-      || left.accountTrackId.localeCompare(right.accountTrackId)
-      || left.slot.localeCompare(right.slot)
-    ));
-    weeklyPaceSnapshots.splice(
-      0,
-      weeklyPaceSnapshots.length - MAX_WEEKLY_PACE_OBSERVATIONS,
-    );
-  }
-  const paceForecast = projectWeeklyPaceForecast({
-    currentRecord: latestQuotaRecord,
-    observations: weeklyPaceSnapshots,
-    nowMs,
+  const paceForecast = weeklyPaceEvidence.forecast(latestQuotaRecord, latestQuotaEpoch);
+  const paceOutlook = projectWeeklyPaceOutlook({
+    forecast: paceForecast, nowMs, observedAt: latestQuotaRecord?.observedAt,
   });
-  const paceOutlook = projectWeeklyPaceOutlook({ forecast: paceForecast, nowMs });
   const projection = {
     status: "available",
     recordCount,

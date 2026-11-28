@@ -46,6 +46,17 @@ test("the browser retains the native pace outlook from the canonical companion p
   }
 });
 
+test("a split weekly response cannot override the pace served with the current quota", () => {
+  const previous = { paceForecast: forecast(), paceOutlook: outlook() };
+  const current = { paceForecast: null, paceOutlook: projectWeeklyPaceOutlook() };
+  const normalized = normalizeDashboardPayload({}, {
+    overview: { weeklyPace: current },
+    weekly: { weekly: previous },
+  });
+  assert.equal(normalized.weekly.paceForecast, null);
+  assert.deepEqual(normalized.weekly.paceOutlook, current.paceOutlook);
+});
+
 test("exhausted forecasts and outlooks preserve observed zero and reject invented pace geometry", () => {
   const exhausted = forecast({ status: "exhausted", currentUsedPercent: 100, remainingPercent: 0,
     etaAt: null, hoursToExhaustion: 0 });

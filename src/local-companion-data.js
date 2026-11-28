@@ -65,6 +65,7 @@ import {
 import {
   RECENT_COLLECTOR_PERIOD_LABEL,
   RECENT_TIMELINE_DAYS,
+  createLocalWeeklyPaceEvidence,
   localCollectorQuotaPublicationScope,
   localCollectorQuotaRecordScopeToken,
 } from "./local-collector-projection.js";
@@ -78,6 +79,7 @@ import {
 import {
   isExactWeeklyPaceForecast,
   projectWeeklyPaceOutlook,
+  unavailableWeeklyPaceForecast,
 } from "./weekly-pace-projection.js";
 import {
   resolveLocalLegacyReportReadPath,
@@ -3486,6 +3488,7 @@ export async function readLocalCompanionQuota({
   let latestScope = null;
   let latestRecordOrder = null;
   let previousScope=undefined,epoch=null,latestEpoch=null;
+  const weeklyPaceEvidence = createLocalWeeklyPaceEvidence(nowMs);
   let count = 0;
   await forEachLocalCollectorRecord({
     stateFile: collectorStateFile,
@@ -3502,6 +3505,7 @@ export async function readLocalCompanionQuota({
         const token=localCollectorQuotaRecordScopeToken(record);
         if(token!==previousScope||token===null)epoch=recordId;
         previousScope=token;
+        weeklyPaceEvidence.observe(record, observedMs, token === null ? null : epoch);
         if (latest === null || record.observedAt >= latest.observedAt) {
           latest = record;
           latestScope = token;
@@ -3527,6 +3531,7 @@ export async function readLocalCompanionQuota({
     scopeToken,
     recordOrder: latestRecordOrder,
     epoch: latestEpoch,
+    paceForecast: weeklyPaceEvidence.forecast(latest, latestEpoch),
     quota: {
       status: windows.length > 0 ? "available" : "unavailable",
       observedAt,
@@ -3548,6 +3553,20 @@ export async function readLocalCompanionQuota({
       source: "content_free_collector_state",
     },
   };
+}
+
+function quotaPublicationComponent(overview, paceForecast) {
+  return {
+    quota: overview.quota,
+    quotaWindows: overview.quotaWindows,
+    quotaFreshness: overview.quotaFreshness,
+    paceForecast: isExactWeeklyPaceForecast(paceForecast)
+      ? paceForecast : unavailableWeeklyPaceForecast(),
+  };
+}
+
+function hasWeeklyPace(weekly) {
+  return weekly && (Object.hasOwn(weekly, "paceForecast") || Object.hasOwn(weekly, "paceOutlook"));
 }
 
 export class LocalCompanionDataStore {
@@ -3662,8 +3681,9 @@ export class LocalCompanionDataStore {
     ));
     let persistenceCandidate = candidate;
     const latestQuota = this.#quotaPublication;
-    const candidateScope = snapshotQuotaPublicationScopes.get(candidate) ?? null;
     const candidateObservedAt = candidate.overview?.quota?.observedAt;
+    const originalScope = snapshotQuotaPublicationScopes.get(candidate) ?? null;
+    const candidateScope = originalScope?.observedAt === candidateObservedAt ? originalScope : null;
     const matchingScope = latestQuota?.scopeToken !== null
       && latestQuota?.scopeToken !== undefined
       && candidateScope?.scopeToken === latestQuota.scopeToken
@@ -3692,6 +3712,11 @@ export class LocalCompanionDataStore {
       publishedScopeToken = latestQuota.scopeToken;
       publishedRecordOrder = latestQuota.recordOrder;
       publishedEpoch = latestQuota.epoch;
+    } else if (newerRecord) {
+      this.#quotaPublication = {
+        ...candidateScope, sequence,
+        component: quotaPublicationComponent(next.overview, next.weekly?.paceForecast),
+      };
     } else if (latestQuota?.component.quota.observedAt !== candidate.overview?.quota?.observedAt
         || candidateScope?.scopeToken !== latestQuota?.scopeToken) {
       this.#quotaPublication = null;
@@ -3747,11 +3772,7 @@ export class LocalCompanionDataStore {
           && (sameRecord || !Number.isSafeInteger(result.recordOrder)&&sameValues)))))) {
       return { published: false, observedAt: previousAt };
     }
-    const component = structuredClone({
-      quota: result.quota,
-      quotaWindows: result.quotaWindows,
-      quotaFreshness: result.quotaFreshness,
-    });
+    const component = structuredClone(quotaPublicationComponent(result, result.paceForecast));
     const accountContinuous=scopeToken!==null&&scopeToken===this.#snapshotQuotaScopeToken
       && result.epoch===this.#snapshotQuotaEpoch;
     this.#snapshot = this.#withQuotaComponent(this.#snapshot, component);
@@ -3768,6 +3789,8 @@ export class LocalCompanionDataStore {
   }
 
   #withQuotaComponent(snapshot, component) {
+    const { paceForecast, ...quotaComponent } = component;
+    const { paceOutlook: _paceOutlook, ...retainedWeekly } = snapshot.weekly ?? {};
     let workload=snapshot.overview.workload;
     const weekly=component.quota.windows?.find(q=>q.limitId==='codex'&&q.durationMinutes===10080);
     if(workload?.allowance&&(component.quota.observedAt!==workload.allowance.observedAt
@@ -3777,7 +3800,11 @@ export class LocalCompanionDataStore {
       workload={...workload,workHours:workload.workHours?.map(row=>({...row,hours:null})),
         current:workload.current?{...workload.current,hours:null}:workload.current};
     }
-    return { ...snapshot, overview: { ...snapshot.overview, ...component, workload } };
+    return {
+      ...snapshot,
+      overview: { ...snapshot.overview, ...quotaComponent, workload },
+      weekly: { ...retainedWeekly, paceForecast },
+    };
   }
 
   async #restoreLastAuthoritativeSnapshot() {
@@ -4040,6 +4067,8 @@ export class LocalCompanionDataStore {
       mode: snapshot.mode,
       generatedAt: snapshot.generatedAt,
       ...structuredClone(snapshot.overview),
+      ...(hasWeeklyPace(snapshot.weekly)
+        ? { weeklyPace: this.#currentWeeklyPace(snapshot, this.#snapshotNow()) } : {}),
     };
   }
 
@@ -4054,29 +4083,37 @@ export class LocalCompanionDataStore {
     return structuredClone(this.#required().gradient);
   }
 
-  getWeekly({ nowMs = Date.now() } = {}) {
-    const weekly = structuredClone(this.#required().weekly);
-    if (isExactWeeklyPaceForecast(weekly?.paceForecast)) {
-      weekly.paceOutlook = projectWeeklyPaceOutlook({
-        forecast: weekly.paceForecast,
-        nowMs,
-      });
+  getWeekly({ nowMs = this.#snapshotNow() } = {}) {
+    const snapshot = this.#required();
+    const weekly = structuredClone(snapshot.weekly);
+    if (hasWeeklyPace(weekly)) {
+      Object.assign(weekly, this.#currentWeeklyPace(snapshot, nowMs));
     }
     return weekly;
   }
 
-  // Re-project request-time reset geometry from the strict small forecast;
-  // this neither reruns accounting nor clones the large weekly datasets.
-  getWeeklyPaceOutlook({ nowMs = Date.now() } = {}) {
-    const weekly = this.#required().weekly;
-    if (isExactWeeklyPaceForecast(weekly?.paceForecast)) {
-      return projectWeeklyPaceOutlook({
-        forecast: weekly.paceForecast,
-        nowMs,
-      });
-    }
-    const outlook = weekly?.paceOutlook;
-    return outlook === undefined ? null : structuredClone(outlook);
+  // This cache-only route verifies the same observation as the weekly report.
+  getWeeklyPaceOutlook({ nowMs = this.#snapshotNow() } = {}) {
+    return this.#currentWeeklyPace(this.#required(), nowMs).paceOutlook;
+  }
+
+  #currentWeeklyPace(snapshot, nowMs) {
+    const forecast = snapshot.weekly?.paceForecast;
+    const quota = snapshot.overview?.quota;
+    const matches = this.#snapshotQuotaScopeToken !== null
+      && isExactWeeklyPaceForecast(forecast)
+      && quota?.accountAttribution === "attributed_pseudonymous"
+      && Array.isArray(quota.windows)
+      && quota.windows.some((window) => window.limitId === "codex"
+        && window.durationMinutes === SEVEN_DAY_WINDOW_MINUTES
+        && window.resetAt === forecast.resetsAt
+        && Math.abs(window.usedPercent - forecast.currentUsedPercent) <= 0.000001);
+    const paceOutlook = matches
+      ? projectWeeklyPaceOutlook({ forecast, observedAt: quota.observedAt, nowMs })
+      : projectWeeklyPaceOutlook();
+    const paceForecast = paceOutlook.status === "unavailable"
+      ? unavailableWeeklyPaceForecast() : structuredClone(forecast);
+    return { paceForecast, paceOutlook };
   }
 
   getQuality() {
