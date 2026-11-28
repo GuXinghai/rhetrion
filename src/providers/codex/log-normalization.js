@@ -76,8 +76,26 @@ export function deltaComponentPresence(current, previous) {
   ]));
 }
 
-export function subtractUsage(current, previous) {
-  return Object.fromEntries(COMPONENT_KEYS.map((key) => [key, Math.max(0, current[key] - (previous?.[key] ?? 0))]));
+export function cumulativeUsageDelta(current, previous, presence = null) {
+  if (previous === null) return null;
+  const delta = {};
+  for (const key of COMPONENT_KEYS) {
+    if (presence?.[key] === false || current[key] == null || previous[key] == null) {
+      delta[key] = null;
+      continue;
+    }
+    const quantity = current[key] - previous[key];
+    if (!Number.isSafeInteger(quantity) || quantity < 0) return null;
+    delta[key] = quantity;
+  }
+  const { input_tokens: input, output_tokens: output, total_tokens: total } = delta;
+  // A contradiction among observed counters invalidates the delta, even if
+  // the reported total rose. Missing counters cannot prove a contradiction.
+  const remainder = total === null ? null : total - (input ?? 0) - (output ?? 0);
+  if (remainder !== null && (remainder < 0 || (input !== null && output !== null && remainder !== 0))
+      || input !== null && (delta.cached_input_tokens ?? 0) + (delta.cache_write_input_tokens ?? 0) > input
+      || output !== null && delta.reasoning_output_tokens > output) return null;
+  return delta;
 }
 
 export function sameUsage(left, right) {

@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, writeFile } from "./helpers/windows-source-fixture.js";
 import assert from "node:assert/strict";
-import { rm, stat } from "node:fs/promises";
+import { appendFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -101,7 +101,7 @@ function rolloutLines() {
   return lines;
 }
 
-async function interleavedCorpus() {
+async function interleavedCorpus(lines = rolloutLines()) {
   const root = await mkdtemp(join(tmpdir(), "interleaved-streams-"));
   const sessions = join(root, "sessions", "2026", "06", "29");
   await mkdir(sessions, { recursive: true });
@@ -109,9 +109,50 @@ async function interleavedCorpus() {
     sessions,
     "rollout-2026-06-29T14-00-00-interleaved.jsonl",
   );
-  await writeFile(path, `${rolloutLines().join("\n")}\n`);
+  await writeFile(path, `${lines.join("\n")}\n`);
   return { root, path };
 }
+
+test("rising cumulative totals cannot hide a component regression or a contradictory delta", async () => {
+  const anchor = usage(1_000, 9_000);
+  const { root, path } = await interleavedCorpus([
+    ...rolloutLines().slice(0, 2),
+    tokenCount("2026-06-29T14:00:01.000Z", anchor, anchor),
+  ]);
+  try {
+    await refreshCodexHome(root);
+    await appendFile(path, `${[
+      tokenCount("2026-06-29T14:00:02.000Z", usage(0, 10_100), usage(90, 10)),
+      tokenCount("2026-06-29T14:00:03.000Z", { ...usage(100, 10_120), total_tokens: 10_210 }, null),
+      tokenCount("2026-06-29T14:00:04.000Z", { ...usage(200, 10_130), total_tokens: 10_320 }, null),
+    ].join("\n")}\n`);
+
+    const expected = [[1_000, 9_000], [90, 10], [100, 10]];
+    const scanned = [];
+    const result = await scanCodexLogEvents({
+      codexHome: root, startAt: START_AT, endAt: END_AT,
+      onUsage: ({ raw }) => scanned.push([raw.input_tokens, raw.output_tokens]),
+    });
+    assert.deepEqual(scanned, expected);
+    assert.equal(result.diagnostics.cumulativePrefixUnattributed, 1);
+
+    const indexed = join(root, "index.sqlite");
+    const cold = join(root, "cold.sqlite");
+    await refreshCodexHome(root);
+    await refreshCodexHome(root, { indexFile: cold });
+    for (const file of [indexed, cold]) {
+      withReadOnlyStore(file, (database) => {
+        const rows = database.prepare(`SELECT tokens_in_uncached AS input, tokens_out_combined AS output
+          FROM usage_event ORDER BY observed_at_ms`).all();
+        assert.deepEqual(rows.map(({ input, output }) => [input, output]), expected);
+        assert.equal(database.prepare("SELECT count FROM source_diagnostic WHERE code = ?")
+          .get("cumulativePrefixUnattributed").count, 1);
+      });
+    }
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
 
 test("provider parser charges per-turn values across interleaved streams and a mid-file reset", async () => {
   const { root } = await interleavedCorpus();

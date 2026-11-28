@@ -255,6 +255,22 @@ test("checkpoint legacy total-only prefixes anchor later deltas without charging
   assert.ok(result.diagnostics.some((item) => item.code === "cumulative_prefix_unattributed" && item.count === 1));
 });
 
+test("checkpoint refuses a rising cumulative total with regressed components after resume", async () => {
+  const timestamp = "2026-07-24T12:00:01.000Z";
+  const anchor = usage({ input: 1_000, output: 9_000 });
+  const result = await checkpointRecordsFixture([
+    { timestamp, type: "session_meta", payload: { id: "synthetic-counter-stream" } },
+    { timestamp, type: "turn_context", payload: { model: "gpt-5.6-sol" } },
+    JSON.parse(tokenCount(timestamp, anchor, anchor, 1)),
+    JSON.parse(tokenCount("2026-07-24T12:00:02.000Z", usage({ input: 0, output: 10_100 }),
+      usage({ input: 90, output: 10 }), 2)),
+    JSON.parse(tokenCount("2026-07-24T12:00:03.000Z", usage({ input: 100, output: 10_120, total: 10_210 }), null, 3)),
+  ], { interruptAfterBatch: 8 });
+  const events = result.records.filter((item) => item.recordType === "usageEvent");
+  assert.deepEqual(events.map(({ record }) => record.totalInputContextTokens).sort((a, b) => a - b), [90, 1_000]);
+  assert.ok(result.diagnostics.some((item) => item.code === "cumulative_prefix_unattributed" && item.count === 1));
+});
+
 test("checkpoint compaction recovery uses only independent agreeing prior tier evidence", async () => {
   const timestamp = "2026-07-24T12:00:01.000Z";
   const payload = { thread_id: "synthetic-compactor-thread", turn_id: "synthetic-compactor-turn",

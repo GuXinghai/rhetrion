@@ -2679,7 +2679,7 @@ export async function buildLocalCompanionSnapshot({
   }
   if (historyCoverage.cumulativeUsageCoverageStatus === "partial") {
     warnings.push(
-      "Historical cumulative usage starts with an unattributed prefix. Later observed usage remains counted; the prefix cannot be assigned a request time, model or price.",
+      "Historical cumulative usage has unattributed amounts after an initial or inconsistent snapshot. Verified usage remains counted. The missing coverage has no verified request time, model or price.",
     );
   }
   const thirtyDayUsage = usage.find((period) => period.id === "30d");

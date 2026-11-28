@@ -7,13 +7,13 @@ import {
   CODEX_WORK_LIFECYCLE_EVENT_TYPES,
   codexWorkLifecycle,
   cumulativeSnapshotKey,
+  cumulativeUsageDelta,
   createResponseUsagePlan,
   deltaComponentPresence,
   extractToolObservations,
   normalizeProviderTier,
   normalizeTokenUsage,
   sameUsage,
-  subtractUsage,
   tokenComponentPresence,
 } from "../../providers/codex/logs.js";
 import { CODEX_CHECKPOINT_SCAN_VERSION, stableJson } from "../../export/index.js";
@@ -624,23 +624,16 @@ async function scanRecordPhase({ workspace, source, checkpoint, secret, bounds, 
             const first = state.previousTotals === null;
             const regressed = !first
               && total.total_tokens < state.previousTotals.total_tokens;
-            const delta = subtractUsage(total, state.previousTotals);
             const deltaPresence = deltaComponentPresence(totalPresence, state.previousTotalsPresence);
+            const delta = normalizeTokenUsage(cumulativeUsageDelta(total, state.previousTotals, deltaPresence));
             const chargePerTurnOnly = state.reAnchored;
             state.previousTotals = total;
             state.previousTotalsPresence = totalPresence;
-            if (regressed) {
-              state.reAnchored = true;
-              if (last && last.total_tokens > 0) {
-                usage = last;
-                usagePresence = lastPresence;
-              }
-            } else if (first) {
-              // A first total is an unknown historical prefix. It anchors
-              // later deltas but establishes spend only when last is present.
+            if (first || regressed || delta === null) {
+              if (!first) state.reAnchored = regressed;
               usage = last;
               usagePresence = lastPresence;
-              if (last === null && total.total_tokens > 0
+              if (!(last?.total_tokens > 0) && total.total_tokens > 0
                   && !responsePlan.suppressLegacyAt(entry.lineOrdinal)) {
                 batch.diagnostics.add("cumulative_prefix_unattributed");
               }

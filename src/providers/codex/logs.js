@@ -2,7 +2,7 @@ import { createCodexLogIngestion } from "./log-ingestion.js";
 import { createCodexLogParser } from "./log-parser.js";
 import { createCodexLogSources } from "./log-sources.js";
 
-export const CODEX_LOG_SCAN_VERSION = "codex-log-scan-v13";
+export const CODEX_LOG_SCAN_VERSION = "codex-log-scan-v14";
 
 const FILESYSTEM_METHODS = Object.freeze([
   "defaultCodexHome",
@@ -119,11 +119,11 @@ export {
   createLeadingRateLimitGate,
   createSnapshotLineage,
   cumulativeSnapshotKey,
+  cumulativeUsageDelta,
   deltaComponentPresence,
   extractToolObservations,
   normalizeTokenUsage,
   sameUsage,
-  subtractUsage,
   tokenComponentPresence,
 } from "./log-normalization.js";
 

@@ -30,8 +30,8 @@ local-only and never leave the owner-only file.
 | `PRAGMA application_id` | `1431128370` (`0x554D4932`) | Format guard. A mismatch fails with `local_index_family_mismatch`. |
 | `meta.family` | `local-index-store` | Logical family, written once at creation. |
 | `PRAGMA user_version` | `11` | Format version. Ordinary runtime opens only 11. The first writable open of a v9 store runs v9→v10→v11; a v10 store runs v10→v11. Read-only older opens remain refused. The historical v8→v9 copy tool is retired under v11. |
-| Parser stamp | `local-index-rollout-typed-v3+unified-rollout-typed-v23` | Excludes explicitly API-key/custom-provider sessions from usage, quota, tools and work; discovery also omits them from new index admission. Existing older subscription sources reparse atomically; original records and unavailable historical evidence remain untouched. |
-| Telemetry publication parser label | `unified-rollout-typed-v23` | The shared extractor revision fits the existing v1.1/v1.2 wire contract. Internal store stamps and the publication fingerprint retain store provenance; no hosted schema is widened. |
+| Parser stamp | `local-index-rollout-typed-v3+unified-rollout-typed-v24` | Refuses contradictory legacy cumulative deltas and continues to exclude explicit API-key/custom-provider sessions. Present older subscription sources reparse atomically, preserving source records and unavailable historical evidence. |
+| Telemetry publication parser label | `unified-rollout-typed-v24` | The shared extractor revision fits the existing v1.1/v1.2 wire contract. Internal store stamps and the publication fingerprint retain store provenance. |
 | Commit sequence | `store_state.commit_seq` | Monotonic publication counter. Readers key their caches and the companion generation id off it. |
 | Calculation revision | `store_state.calculation_revision` | Monotonic semantic-change counter, committed with facts. Equality can support a calculation reuse proof; it does not replace the publication fence. |
 
@@ -257,9 +257,11 @@ store with sources is opened for writing: `usage_event_observed`,
   evidence; `responseModelRecoveryVersion` records the completed evaluation
   version, including evaluations that remain unknown. Both move atomically
   with the source cursor and facts; cancellation/failure commits neither.
-  `cumulativePrefixUnattributed` counts initial positive legacy cumulative
-  snapshots without an independently reported latest increment. Such a snapshot
-  establishes a baseline, not a request's model, time or charge. Later supported
+  `cumulativePrefixUnattributed` counts positive legacy cumulative baselines
+  without an independently reported latest increment, including a new baseline
+  after a contradictory delta. A decrease in any measured counter or an
+  impossible relation between measured deltas disqualifies the difference.
+  Missing counters remain unknown. Later supported
   deltas remain countable. Coverage readers report null for unevaluated sources;
   a known positive prefix count survives alongside older sources and prevents a
   complete-history claim.
@@ -349,8 +351,9 @@ future-dated setting leaves speed unknown instead of borrowing an older value.
 Compactor speed recovery requires independent prior-settings evidence agreeing
 with the replacement context; the replacement alone proves no earlier speed.
 
-The provider scanner is `codex-log-scan-v13` and the checkpoint scanner is
-`codex-export-checkpoint-scan-v0.9`. Both reuse the provider's closed task
+The provider scanner is `codex-log-scan-v14` and the checkpoint scanner is
+`codex-export-checkpoint-scan-v0.10`. Both use the same cumulative-delta check
+and reuse the provider's closed task
 lifecycle normalizer and treat completion and cancellation as terminal within
 the source's own task scope. Malformed terminals remain diagnostic, not closures;
 future terminals cannot close an earlier window. Changed scanner compatibility

@@ -6,6 +6,7 @@ import {
   codexWorkLifecycle,
   CODEX_WORK_LIFECYCLE_EVENT_TYPES,
   cumulativeSnapshotKey,
+  cumulativeUsageDelta,
   createResponseUsagePlan,
   projectCompactionUsageLine,
   RESPONSE_MODEL_RECOVERY_VERSION,
@@ -270,17 +271,6 @@ function lineageUsage(value) {
   // child still matches snapshots of a parent whose source has rotated away.
   if (TOKEN_KEYS.every((key) => value[key] !== null)) return value;
   return Object.fromEntries(TOKEN_KEYS.map((key) => [key, value[key] ?? 0]));
-}
-
-function subtract(current, previous) {
-  const result = {};
-  for (const key of TOKEN_KEYS) {
-    result[key] = current[key] === null
-      || (previous !== null && previous !== undefined && previous[key] == null)
-      ? null
-      : Math.max(0, current[key] - (previous?.[key] ?? 0));
-  }
-  return result;
 }
 
 // Tolerance when deciding that a cumulative delta "materially exceeds" the
@@ -834,7 +824,7 @@ export async function extractRolloutUsage(path, {
         const salvaged = salvagePartialTokenCount(text);
         if (salvaged === null) return;
         diagnostics.salvagedRecords += 1;
-        const delta = subtract(salvaged, previousTotals);
+        const delta = cumulativeUsageDelta(salvaged, previousTotals);
         rebaseTotals(salvaged);
         // A degraded record still obeys the fork boundary. Only rule 2 is
         // available here: rule 1 needs the `last_token_usage` half of the
@@ -845,7 +835,13 @@ export async function extractRolloutUsage(path, {
           diagnostics.unattributedForkReplayEventsSkipped += 1;
           return;
         }
-        if (delta.total_tokens <= 0) return;
+        if (delta === null) {
+          if (salvaged.total_tokens > 0 && !responsePlan.suppressLegacyAt(lineEndOffset)) {
+            diagnostics.cumulativePrefixUnattributed += 1;
+          }
+          return;
+        }
+        if (!(delta.total_tokens > 0)) return;
         // A truncated record carries no per-turn value, so after a counter
         // regression the best available charge is the delta from the new
         // anchor — which this already is.
@@ -1053,23 +1049,16 @@ export async function extractRolloutUsage(path, {
         const first = previousTotals === null;
         const regressed = !first
           && total.total_tokens < previousTotals.total_tokens;
-        const delta = subtract(total, previousTotals);
+        const delta = cumulativeUsageDelta(total, previousTotals);
         const chargePerTurnOnly = reAnchored;
         previousTotals = total;
-        if (regressed) {
-          // A cumulative counter never legitimately goes down: this is a
-          // stream switch or a mid-file reset. Re-anchor without charging any
-          // swing. The row itself is still a real turn when it co-reports a
-          // per-turn value — measured on the live corpus, every regressed
-          // row's total equals its own stream's prior total plus its own
-          // `last_token_usage` — so that per-turn value, and only it, is
-          // charged.
-          reAnchored = true;
-          diagnostics.cumulativeCounterRegressions += 1;
-          if (last && last.total_tokens > 0) usage = last;
-        } else if (first) {
+        if (first || regressed || delta === null) {
+          if (!first) {
+            reAnchored = regressed;
+            diagnostics.cumulativeCounterRegressions += 1;
+          }
           usage = last;
-          if (last === null && total.total_tokens > 0
+          if (!(last?.total_tokens > 0) && total.total_tokens > 0
               && !responsePlan.suppressLegacyAt(lineEndOffset)) {
             diagnostics.cumulativePrefixUnattributed += 1;
           }

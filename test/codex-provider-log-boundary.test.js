@@ -48,6 +48,7 @@ const PROVIDER_PUBLIC_EXPORTS = [
   "createSnapshotLineage",
   "createToolFreeParser",
   "cumulativeSnapshotKey",
+  "cumulativeUsageDelta",
   "deltaComponentPresence",
   "digest",
   "extractToolObservations",
@@ -58,7 +59,6 @@ const PROVIDER_PUBLIC_EXPORTS = [
   "projectCompactionUsageLine",
   "projectRuntimeModelEvidence",
   "sameUsage",
-  "subtractUsage",
   "tokenComponentPresence",
   "unknownCodexTier",
   "validateTierDeclaration",
@@ -98,11 +98,11 @@ const LEGACY_PURE_PROVIDER_BINDINGS = [
   "createLeadingRateLimitGate",
   "createSnapshotLineage",
   "cumulativeSnapshotKey",
+  "cumulativeUsageDelta",
   "deltaComponentPresence",
   "extractToolObservations",
   "normalizeTokenUsage",
   "sameUsage",
-  "subtractUsage",
   "tokenComponentPresence",
 ];
 

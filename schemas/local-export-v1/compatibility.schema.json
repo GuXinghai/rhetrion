@@ -105,7 +105,7 @@
           "const": "codex-checkpoint-state-v0.3"
         },
         "checkpointScanVersion": {
-          "const": "codex-export-checkpoint-scan-v0.9"
+          "enum": ["codex-export-checkpoint-scan-v0.9", "codex-export-checkpoint-scan-v0.10"]
         },
         "packageName": {
           "const": "app-usagemonitor"
@@ -188,7 +188,7 @@
                       "const": "codex-rollout-jsonl"
                     },
                     "parserVersion": {
-                      "const": "codex-log-scan-v13"
+                      "enum": ["codex-log-scan-v13", "codex-log-scan-v14"]
                     },
                     "adapterVersion": {
                       "const": "codex-metadata-export-v6"

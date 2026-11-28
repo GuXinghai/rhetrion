@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, writeFile } from "./helpers/windows-source-fixture.js";
 import assert from "node:assert/strict";
-import { appendFile, copyFile, rm, stat } from "node:fs/promises";
+import { appendFile, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -207,7 +207,7 @@ test("missing cache components remain null; explicit zero remains observed acros
     const refreshed = await refreshCodexHome(value.root, { indexFile: incremental });
     assert.equal(refreshed.sourcesRescanned, 1);
     assert.deepEqual(rows(incremental), expected);
-    assert.equal(LOCAL_UNIFIED_INDEX_PARSER_VERSION, "unified-rollout-typed-v23");
+    assert.equal(LOCAL_UNIFIED_INDEX_PARSER_VERSION, "unified-rollout-typed-v24");
   } finally { await rm(value.root, { recursive: true }); }
 });
 test("unknown and inconsistent cache evidence stays null apart from the approved cache-write assumption", async () => {
@@ -362,7 +362,7 @@ test("synthetic v8 copy keeps old carry provenance unobserved after forward migr
   const v8Copy = join(value.root, "synthetic-v8-copy.sqlite");
   try {
     await refreshCodexHome(value.root, { indexFile: v10Source });
-    await copyFile(v10Source, v8Copy);
+    await writeFile(v8Copy, await readFile(v10Source));
     const legacy = new DatabaseSync(v8Copy);
     try {
       for (const table of ["repair_queue", "projection_watermark", "integrity_gap",
@@ -433,8 +433,8 @@ test("model catalog repair reparses retained Sol 6.1 sources once without changi
     assert.deepEqual(rows(indexFile), initialTokens);
   } finally { await rm(value.root, { recursive: true }); }
 });
-test("v23 keeps reviewed historical boundary provenance and refuses unqualified variants", () => {
-  for (const version of [15, 16, 17, 18, 19, 20, 21, 22, 23]) {
+test("current boundary provenance keeps reviewed historical revisions and refuses unqualified variants", () => {
+  for (const version of [15, 16, 17, 18, 19, 20, 21, 22, 23, 24]) {
     for (const suffix of ["", "-partial", "-parent-model", "-parent-model-partial"]) {
       const parser = `unified-rollout-typed-v${version}${suffix}`;
       assert.equal(isLocalUnifiedIndexBoundaryParserVersion(parser), true, parser);
@@ -443,7 +443,7 @@ test("v23 keeps reviewed historical boundary provenance and refuses unqualified 
     }
   }
   for (const parser of [null, undefined, "", "unified-rollout-typed-v14",
-    "unified-rollout-typed-v24", "unified-rollout-typed-v018",
+    "unified-rollout-typed-v25", "unified-rollout-typed-v018",
     "unified-rollout-typed-v18-future", "unified-rollout-typed-v18 ",
     "unified-rollout-typed-v18-partial-parent-model"]) {
     assert.equal(isLocalUnifiedIndexBoundaryParserVersion(parser), false, String(parser));

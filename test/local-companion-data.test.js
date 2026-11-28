@@ -1298,7 +1298,7 @@ test("legacy cumulative prefixes remain unallocated through index, snapshot and 
     });
     assert.equal(snapshot.overview.pricing.historyPeriodStatus, "available");
     assert.equal(snapshot.overview.accounting.totalTokens, 100);
-    assert.ok(snapshot.overview.warnings.some((warning) => warning.startsWith("Historical cumulative usage starts with an unattributed prefix.")));
+    assert.ok(snapshot.overview.warnings.some((warning) => warning.startsWith("Historical cumulative usage has unattributed amounts")));
     assert.ok(snapshot.overview.warnings.every((warning) => !warning.includes("expand as later foreground refreshes")));
     const { normalizeDashboardPayload } = await import("../apps/web/public/data-client.js");
     const normalized = normalizeDashboardPayload(snapshot.overview);

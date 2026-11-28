@@ -7,11 +7,11 @@ import {
   codexSessionMetaIdentity,
   createLeadingRateLimitGate,
   cumulativeSnapshotKey,
+  cumulativeUsageDelta,
   deltaComponentPresence,
   extractToolObservations,
   normalizeTokenUsage,
   sameUsage,
-  subtractUsage,
   throwIfAborted,
   tokenComponentPresence,
 } from "./log-normalization.js";
@@ -574,33 +574,22 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         const firstCumulativeRecord = previousTotals === null;
         const regressed = !firstCumulativeRecord
           && total.total_tokens < previousTotals.total_tokens;
-        const delta = subtractUsage(total, previousTotals);
         const deltaPresence = deltaComponentPresence(totalPresence, previousTotalsPresence);
+        const delta = normalizeTokenUsage(cumulativeUsageDelta(total, previousTotals, deltaPresence));
         const chargePerTurnOnly = reAnchored;
         previousTotals = total;
         previousTotalsPresence = totalPresence;
-        if (regressed) {
-          // A cumulative counter never legitimately goes down: this is a
-          // stream switch or a mid-file reset. Re-anchor without charging any
-          // swing. The row itself is still a real turn when it co-reports a
-          // per-turn value — measured on the live corpus, every regressed
-          // row's total equals its own stream's prior total plus its own
-          // `last_token_usage` — so that per-turn value, and only it, is
-          // charged.
-          reAnchored = true;
-          diagnostics.cumulativeCounterRegressions =
-            (diagnostics.cumulativeCounterRegressions ?? 0) + 1;
-          if (last && last.total_tokens > 0) {
-            usage = last;
-            usagePresence = lastPresence;
+        if (firstCumulativeRecord || regressed || delta === null) {
+          // An initial or discontinuous cumulative snapshot only anchors a
+          // stream. Charge independent last-usage evidence when available.
+          if (!firstCumulativeRecord) {
+            reAnchored = regressed;
+            diagnostics.cumulativeCounterRegressions =
+              (diagnostics.cumulativeCounterRegressions ?? 0) + 1;
           }
-        } else if (firstCumulativeRecord) {
-          // A first cumulative snapshot locates no individual request or its
-          // historical model/time. Anchor it, keep the coverage gap explicit,
-          // and charge only an independently reported latest increment.
           usage = last;
           usagePresence = lastPresence;
-          if (last === null && total.total_tokens > 0
+          if (!(last?.total_tokens > 0) && total.total_tokens > 0
               && !responsePlan.suppressLegacyAt(sourceRecordOrdinal)) {
             diagnostics.cumulativePrefixUnattributed += 1;
           }
