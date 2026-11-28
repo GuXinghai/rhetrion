@@ -53,6 +53,7 @@ const REPORTING_PUBLIC_EXPORTS = Object.freeze([
   "createUsageExplainerSelectorCodec",
   "createWorkUsageAccumulator",
   "modelPerformanceProjection",
+  "modelPerformanceWindowStart",
   "parseUsageExplainerCursor",
   "projectBoundedWeeklyCalibrationSummary",
   "projectRecordedTokenComponents",
