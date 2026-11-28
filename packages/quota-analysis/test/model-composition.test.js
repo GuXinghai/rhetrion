@@ -421,24 +421,43 @@ test("a mid-bin reset voids the bin: one bin's cost is never attributed to two s
   assert.equal(observations.length, 0);
 });
 
-test("a pegged pool yields no observations, so post-peg cost cannot train the fit", () => {
-  const { observations } = buildCompositionObservations({
+test("first saturation voids its bin, including any cost after the pegged reading", () => {
+  const { observations, voidedBinCount } = buildCompositionObservations({
     quotaRows: [
-      quotaReading(0, 99),
-      quotaReading(1, 100),
-      quotaReading(2, 100),
+      quotaReading(0, 98),
+      quotaReading(1, 99),
+      quotaReading(2.1, 100),
       quotaReading(5, 100),
     ],
     usageRows: [
       usageRow(0.5, "gpt-5.6-sol", 10),
-      // Heavy spend while pegged.
+      usageRow(2.05, "gpt-5.6-sol", 10),
+      // Spend while pegged in the same bin as the final crossing.
       usageRow(3, "gpt-5.6-sol", 500),
       usageRow(4, "gpt-5.6-sol", 500),
     ],
   });
   assert.equal(observations.length, 1);
+  assert.equal(voidedBinCount, 1);
   assert.equal(observations[0].ppDelta, 1);
   assert.deepEqual(observations[0].costByModel, { "gpt-5.6-sol": 10 });
+});
+
+test("contradictory readings at the same instant cannot create or bridge a training sample", () => {
+  const quotaRows = [
+    quotaReading(0, 20), quotaReading(1, 21), quotaReading(1, 26, { resetsAtMs: 700 * HOUR_MS + 1000 }),
+    quotaReading(2.5, 27), quotaReading(4.1, 28), quotaReading(4.1, 28),
+  ];
+  const usageRows = [
+    usageRow(0.8, "gpt-5.6-sol", 17), usageRow(2.2, "gpt-5.6-sol", 13),
+    usageRow(4.05, "gpt-5.6-sol", 11),
+  ];
+  const result = buildCompositionObservations({ quotaRows, usageRows });
+  assert.deepEqual(buildCompositionObservations({ quotaRows: [...quotaRows].reverse(), usageRows }), result);
+  assert.equal(result.voidedBinCount, 1);
+  assert.deepEqual(result.observations.map(row => [row.ppDelta, row.costByModel]), [
+    [1, { "gpt-5.6-sol": 11 }],
+  ]);
 });
 
 test("a crossing smeared past the elapsed gate voids the bins it spans", () => {

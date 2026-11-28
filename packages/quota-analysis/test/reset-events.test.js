@@ -173,6 +173,37 @@ test("a bounded continuity checkpoint preserves banked classification across res
   assert.deepEqual(events.map((event) => event.kind), ["banked_reset_used"]);
 });
 
+test("the stream and checkpoints retain a high-water drop through enough readings to confirm it", () => {
+  const rows = [30, 26, 24, 24].map((usedPercent, minute) => observation(
+    new Date(Date.parse("2026-09-10T00:00:00.000Z") + minute * 60_000).toISOString(),
+    usedPercent,
+  ));
+  const expected = classifyQuotaResetTimeline(rows);
+  assert.equal(expected.length, 1);
+  assert.equal(expected[0].kind, "unknown_reset");
+  assert.equal(expected[0].occurredAt, rows[2].observedAt);
+  assert.equal(expected[0].intervalStartedAt, rows[1].observedAt);
+  for (const restart of [false, true]) {
+    const first = createResetEventClassifier();
+    assert.deepEqual(rows.slice(0, 3).flatMap(row => first.observe(row)), []);
+    const resumed = restart ? createResetEventClassifier() : first;
+    if (restart) {
+      const checkpoint = JSON.parse(JSON.stringify(first.snapshot()));
+      assert.equal(checkpoint.timeline.length, 1);
+      assert.equal(checkpoint.tracks[0].maximumUsedPercent, 30);
+      assert.equal(resumed.restore(checkpoint), true);
+      const malformed = structuredClone(checkpoint);
+      malformed.tracks[0].maximumUsedPercent = 25;
+      assert.equal(normalizeResetEventContinuity(malformed), null);
+    }
+    assert.deepEqual(resumed.observe(rows[3]), expected);
+  }
+  const legacy = createResetEventClassifier();
+  assert.equal(legacy.restore({ schemaVersion: "reset-event-continuity-v0.1",
+    timeline: rows.slice(0, 3), creditBaseline: null }), true);
+  assert.deepEqual(legacy.observe(rows[3]), expected);
+});
+
 test("unknown credit expiry cannot prove a pre-expiry banked reset", () => {
   for (const detailsStatus of ["complete", "partial", "unavailable"]) {
     const classifier = createResetEventClassifier();

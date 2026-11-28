@@ -42,6 +42,7 @@ import {
   unknownSpeedCalibrationOptions,
 } from "./unknown-speed-policy.js";
 import {
+  EVENT_FLAG_RESPONSE_USAGE,
   openLocalIndexStore,
   readCommitSeq,
 } from "./local-index-store.js";
@@ -175,10 +176,16 @@ export async function openLocalIndexCalibrationCorpus({
     // One ordered pass: stamps and attribution together. LAG runs over every
     // committed event of a source, whatever its date, because a predecessor
     // dated after the request is itself evidence (a reversed clock).
+    const previousCounterAt = (alias) => `CASE WHEN (${alias}.flags & ${EVENT_FLAG_RESPONSE_USAGE})=0 THEN (
+        SELECT p.observed_at_ms FROM usage_event p
+        WHERE p.source_id=${alias}.source_id AND p.source_offset<${alias}.source_offset
+          AND (p.flags & ${EVENT_FLAG_RESPONSE_USAGE})=0
+        ORDER BY p.source_offset DESC LIMIT 1
+      ) END AS previous_counter_ms`;
     const openStatement = database.prepare(`
       WITH ordered AS (
         SELECT u.source_id, u.source_offset, u.session_id, u.account_scope_id, u.observed_at_ms,
-               u.model_id AS model_ref, u.tier_id,
+               u.model_id AS model_ref, u.tier_id, u.flags,
                u.tokens_in_uncached, u.tokens_in_cache_read, u.tokens_in_cache_write,
                u.tokens_out_text, u.tokens_out_reasoning, u.tokens_out_combined,
                u.total_input_context,
@@ -187,7 +194,8 @@ export async function openLocalIndexCalibrationCorpus({
         WHERE u.source_offset <= s.scanned_bytes
         WINDOW source_order AS (PARTITION BY u.source_id ORDER BY u.source_offset)
       )
-      SELECT o.source_id, o.source_offset, o.session_id, o.account_scope_id, o.observed_at_ms,
+      SELECT o.source_id, o.source_offset, o.session_id, o.account_scope_id, o.observed_at_ms, o.flags,
+             ${previousCounterAt("o")},
              m.model_id AS model_id, t.codex_speed_mode AS codex_speed_mode,
              t.api_service_tier AS api_service_tier,
              o.tokens_in_uncached, o.tokens_in_cache_read, o.tokens_in_cache_write,
@@ -478,14 +486,24 @@ export async function openLocalIndexCalibrationCorpus({
       const apiInfo={apiUsd:apiPrice.totalUsd,apiCoverage:apiPrice.coverageStatus,
         priceCardIds:apiPrice.selectedPriceCardIds??[],
         unknownSpeed:event.speed==='unknown'&&event.declaredSpeed==='unknown'};
+      // A same-session timestamp can tighten plan context, but a cumulative
+      // amount needs its own source's previous retained counter observation.
+      const isResponse = (Number(row.flags) & EVENT_FLAG_RESPONSE_USAGE) !== 0;
+      const previousCounterMs = row.previous_counter_ms;
+      const quantityStartMs = Number.isSafeInteger(previousCounterMs) && previousCounterMs <= observedMs
+        ? previousCounterMs : null;
       // Process-local metadata only; compact corpus and persisted accounting
       // contracts retain their existing 21 cells.
       Object.defineProperty(projected, "weeklyApiOrigin", { get: () => ({...weeklyApiOrigins.get(sessionId),
-        ...apiInfo,accountScope,sshQuotaUnattributed}) });
+        ...apiInfo,accountScope,sshQuotaUnattributed,
+        quantityBasis: isResponse ? "reported-increment" : "reconstructed-counter-delta",
+        quantityStartMs}) });
+
       return projected;
     }
     const pageSql = (lowerOperator) => database.prepare(`
-      SELECT u.source_id, u.source_offset, u.session_id, u.account_scope_id, u.observed_at_ms, m.model_id AS model_id,
+      SELECT u.source_id, u.source_offset, u.session_id, u.account_scope_id, u.observed_at_ms, u.flags, m.model_id AS model_id,
+             ${previousCounterAt("u")},
              t.codex_speed_mode AS codex_speed_mode, t.api_service_tier AS api_service_tier,
              u.tokens_in_uncached, u.tokens_in_cache_read, u.tokens_in_cache_write,
              u.tokens_out_text, u.tokens_out_reasoning, u.tokens_out_combined,

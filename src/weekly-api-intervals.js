@@ -78,17 +78,54 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
   const accounts=new Map();
   const priceBases=new Map();
   for (const row of rows) { const list=byPlan.get(row.planType) ?? []; list.push(row); byPlan.set(row.planType,list); }
-  const atInterval = (list, at) => {
-    let lo=0,hi=list.length;
-    while(lo<hi){const mid=(lo+hi)>>>1;if(list[mid].endMs<at)lo=mid+1;else hi=mid;}
-    const row=list[lo]; return row && at>row.startMs && at<=row.endMs ? row : null;
+  const firstMatching = (list, matches) => {
+    let low = 0, high = list.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (matches(list[middle])) high = middle;
+      else low = middle + 1;
+    }
+    return low;
   };
+  // Mark intersected contiguous ranges without walking every interval for
+  // every long cumulative delta. The final pass applies the union once.
+  const unresolved = new Map([...byPlan].map(([plan, list]) => [plan, new Int32Array(list.length + 1)]));
   await corpus.forEachRetainedUsage(event => {
     signal?.throwIfAborted();
-    const at=Date.parse(event[0]); if(at>endMs)return;
+    const at = Date.parse(event[0]);
+    if (!Number.isSafeInteger(at) || at > endMs) return;
+    const info = event.weeklyApiOrigin;
+    const recordedBasis = info?.quantityBasis;
+    const legacyStart = Date.parse(event[20]?.[2] ?? "");
+    const candidateStart = recordedBasis === "reconstructed-counter-delta" ? info.quantityStartMs
+      : recordedBasis === "reported-increment" ? null : legacyStart;
+    const quantityStart = Number.isSafeInteger(candidateStart) && candidateStart <= at ? candidateStart : null;
+    const review = at >= FREE_APPROVAL_REVIEW_FROM_MS
+      && (info?.autoReview === true || event[1] === "codex-auto-review");
     for (const [plan,list] of byPlan) {
-      const row=atInterval(list,at); if(!row)continue;
-      const info=event.weeklyApiOrigin;
+      const ending = list[firstMatching(list, row => row.endMs >= at)];
+      const row = ending && at > ending.startMs ? ending : null;
+      const crosses = quantityStart !== null && quantityStart < at && (!row || quantityStart < row.startMs);
+      if (!row && !crosses) continue;
+      const association = review ? null : classifyUsageAttribution(index, {
+        contextKey, observedAtMs: at, quantityBasis: recordedBasis,
+        ...(quantityStart === null ? {} : { intervalStartMs: quantityStart }),
+        observedPlanType: event[20]?.[0] === "same_record" ? event[20][1] : null,
+      }, { planType: plan });
+      if (association?.disposition === "incompatible") continue;
+      if (crosses && !review) {
+        // An interval (a,b] intersects a counter delta (s,t] exactly when
+        // b>s and a<t. No amount is allocated to either side of a split.
+        const from = firstMatching(list, interval => interval.endMs > quantityStart);
+        const through = firstMatching(list, interval => interval.startMs >= at);
+        if (from < through) {
+          const range = unresolved.get(plan);
+          range[from]++;
+          range[through]--;
+        }
+        continue;
+      }
+      if (!row) continue;
       // SSH facts have a price and timestamp, but their quota-account identity
       // has not been proved. They cannot qualify a denominator from local quota.
       if (info?.sshQuotaUnattributed === true) {
@@ -96,15 +133,13 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
         continue;
       }
       const usd=info?.apiUsd??event[11],coverage=info?.apiCoverage??event[12];
-      const review=at>=FREE_APPROVAL_REVIEW_FROM_MS
-        && (info?.autoReview === true || event[1] === "codex-auto-review");
       if(review){row.excludedReviewEvents++;row.excludedReviewUsd=coverage==='fully_priced'&&row.excludedReviewUsd!==null
         ?addUsdStrings(row.excludedReviewUsd,usd):null;continue;}
+      if (recordedBasis === "reconstructed-counter-delta" && quantityStart === null) {
+        row.reason ??= "usage_attribution_unresolved";
+        continue;
+      }
       if(at>=FREE_APPROVAL_REVIEW_FROM_MS&&info?.originKnown===false)row.reason??="review_origin_unresolved";
-      const association=classifyUsageAttribution(index,{contextKey,observedAtMs:at,
-        ...(event[20]?.[2] ? {intervalStartMs:Date.parse(event[20][2])}:{}),
-        observedPlanType:event[20]?.[0]==="same_record"?event[20][1]:null},{planType:plan});
-      if(association.disposition==="incompatible")continue;
       if(event[20]?.[0]==="conflicted" || association.disposition==="unresolved"
           || event.weeklyApiOrigin?.accountConflicted) row.reason ??= "usage_attribution_unresolved";
       row.usageEvents++;
@@ -128,6 +163,14 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
       if(row.priceCardIds.length>256)throw fail("weekly_api_resource_limit");
     }
   });
+  for (const [plan, list] of byPlan) {
+    let active = 0;
+    const range = unresolved.get(plan);
+    list.forEach((row, index) => {
+      active += range[index];
+      if (active > 0) row.reason ??= "usage_attribution_unresolved";
+    });
+  }
   let previous = new Map(); segment=0;
   for(const row of rows){
     if(!row.reason && row.usageEvents===0)row.reason="missing_usage";

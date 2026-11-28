@@ -2,7 +2,7 @@ import { isValidQuotaWindowDuration } from "./quota-windows.js";
 
 export const QUOTA_RESET_EVENT_SCHEMA_VERSION = "quota-reset-event-v0.1";
 export const RESET_EVENT_CONTINUITY_SCHEMA_VERSION =
-  "reset-event-continuity-v0.1";
+  "reset-event-continuity-v0.2";
 
 export const QUOTA_RESET_EVENT_KINDS = Object.freeze([
   "scheduled_reset",
@@ -254,60 +254,91 @@ export function classifyQuotaResetTimeline(values) {
       tracks.clear();
       activeAccount = observation.accountScopeId;
     }
-    const present = new Set();
-    for (const window of observation.windows) {
-      const key = windowKey(window);
-      present.add(key);
-      const currentResetMs = Date.parse(window.resetsAt);
-      const track = tracks.get(key);
-      if (track === undefined) {
-        tracks.set(key, {
-          ...window,
-          observedAt: observation.observedAt,
-          observedAtMs: observation.observedAtMs,
-          maximumUsedPercent: window.usedPercent,
-          pendingDrop: null,
-        });
-        continue;
-      }
+    events.push(...advanceResetTimeline(tracks, observation));
+  }
+  return events;
+}
 
-      const previousResetMs = Date.parse(track.resetsAt);
-      const scheduleAdvanced = currentResetMs
-        > previousResetMs + QUOTA_RESET_CLASSIFICATION_POLICY.resetScheduleJitterMs;
-      const scheduledBoundary = previousResetMs > track.observedAtMs
-        && previousResetMs <= observation.observedAtMs
-        && scheduleAdvanced;
-      if (scheduledBoundary) {
-        events.push(event({
-          kind: "scheduled_reset",
-          occurredAt: track.resetsAt,
-          observedAt: observation.observedAt,
-          intervalStartedAt: track.observedAt,
-          precision: "provider_schedule",
-          reason: "scheduled_boundary",
-          window,
-        }));
-        tracks.set(key, {
-          ...window,
-          observedAt: observation.observedAt,
-          observedAtMs: observation.observedAtMs,
-          maximumUsedPercent: window.usedPercent,
-          pendingDrop: null,
-        });
-        continue;
-      }
+function advanceResetTimeline(tracks, observation) {
+  const events = [];
+  const present = new Set();
+  for (const window of observation.windows) {
+    const key = windowKey(window);
+    present.add(key);
+    const currentResetMs = Date.parse(window.resetsAt);
+    const track = tracks.get(key);
+    if (track === undefined) {
+      tracks.set(key, {
+        ...window,
+        observedAt: observation.observedAt,
+        observedAtMs: observation.observedAtMs,
+        maximumUsedPercent: window.usedPercent,
+        pendingDrop: null,
+      });
+      continue;
+    }
 
-      const dropped = window.usedPercent
-        < track.maximumUsedPercent
-          - QUOTA_RESET_CLASSIFICATION_POLICY.materialDropPercentagePoints;
-      const resetScheduleChangedEarly = scheduleAdvanced
-        && observation.observedAtMs < previousResetMs;
-      if (dropped && resetScheduleChangedEarly) {
+    const previousResetMs = Date.parse(track.resetsAt);
+    const scheduleAdvanced = currentResetMs
+      > previousResetMs + QUOTA_RESET_CLASSIFICATION_POLICY.resetScheduleJitterMs;
+    const scheduledBoundary = previousResetMs > track.observedAtMs
+      && previousResetMs <= observation.observedAtMs
+      && scheduleAdvanced;
+    if (scheduledBoundary) {
+      events.push(event({
+        kind: "scheduled_reset",
+        occurredAt: track.resetsAt,
+        observedAt: observation.observedAt,
+        intervalStartedAt: track.observedAt,
+        precision: "provider_schedule",
+        reason: "scheduled_boundary",
+        window,
+      }));
+      tracks.set(key, {
+        ...window,
+        observedAt: observation.observedAt,
+        observedAtMs: observation.observedAtMs,
+        maximumUsedPercent: window.usedPercent,
+        pendingDrop: null,
+      });
+      continue;
+    }
+
+    const dropped = window.usedPercent
+      < track.maximumUsedPercent
+        - QUOTA_RESET_CLASSIFICATION_POLICY.materialDropPercentagePoints;
+    const resetScheduleChangedEarly = scheduleAdvanced
+      && observation.observedAtMs < previousResetMs;
+    if (dropped && resetScheduleChangedEarly) {
+      events.push(event({
+        kind: "unknown_reset",
+        occurredAt: observation.observedAt,
+        observedAt: observation.observedAt,
+        intervalStartedAt: track.observedAt,
+        precision: "observation_interval",
+        reason: "confirmed_unscheduled_quota_drop",
+        window,
+      }));
+      tracks.set(key, {
+        ...window,
+        observedAt: observation.observedAt,
+        observedAtMs: observation.observedAtMs,
+        maximumUsedPercent: window.usedPercent,
+        pendingDrop: null,
+      });
+      continue;
+    }
+
+    if (dropped) {
+      const confirmed = track.pendingDrop !== null
+        && window.usedPercent <= track.pendingDrop.usedPercent
+          + QUOTA_RESET_CLASSIFICATION_POLICY.materialDropPercentagePoints;
+      if (confirmed) {
         events.push(event({
           kind: "unknown_reset",
-          occurredAt: observation.observedAt,
+          occurredAt: track.pendingDrop.observedAt,
           observedAt: observation.observedAt,
-          intervalStartedAt: track.observedAt,
+          intervalStartedAt: track.pendingDrop.intervalStartedAt,
           precision: "observation_interval",
           reason: "confirmed_unscheduled_quota_drop",
           window,
@@ -319,54 +350,29 @@ export function classifyQuotaResetTimeline(values) {
           maximumUsedPercent: window.usedPercent,
           pendingDrop: null,
         });
-        continue;
+      } else {
+        track.pendingDrop = {
+          observedAt: observation.observedAt,
+          intervalStartedAt: track.observedAt,
+          usedPercent: window.usedPercent,
+        };
+        track.observedAt = observation.observedAt;
+        track.observedAtMs = observation.observedAtMs;
       }
-
-      if (dropped) {
-        const confirmed = track.pendingDrop !== null
-          && window.usedPercent <= track.pendingDrop.usedPercent
-            + QUOTA_RESET_CLASSIFICATION_POLICY.materialDropPercentagePoints;
-        if (confirmed) {
-          events.push(event({
-            kind: "unknown_reset",
-            occurredAt: track.pendingDrop.observedAt,
-            observedAt: observation.observedAt,
-            intervalStartedAt: track.pendingDrop.intervalStartedAt,
-            precision: "observation_interval",
-            reason: "confirmed_unscheduled_quota_drop",
-            window,
-          }));
-          tracks.set(key, {
-            ...window,
-            observedAt: observation.observedAt,
-            observedAtMs: observation.observedAtMs,
-            maximumUsedPercent: window.usedPercent,
-            pendingDrop: null,
-          });
-        } else {
-          track.pendingDrop = {
-            observedAt: observation.observedAt,
-            intervalStartedAt: track.observedAt,
-            usedPercent: window.usedPercent,
-          };
-          track.observedAt = observation.observedAt;
-          track.observedAtMs = observation.observedAtMs;
-        }
-        continue;
-      }
-
-      track.pendingDrop = null;
-      track.maximumUsedPercent = Math.max(
-        track.maximumUsedPercent,
-        window.usedPercent,
-      );
-      track.observedAt = observation.observedAt;
-      track.observedAtMs = observation.observedAtMs;
-      track.resetsAt = window.resetsAt;
+      continue;
     }
-    for (const key of tracks.keys()) {
-      if (!present.has(key)) tracks.delete(key);
-    }
+
+    track.pendingDrop = null;
+    track.maximumUsedPercent = Math.max(
+      track.maximumUsedPercent,
+      window.usedPercent,
+    );
+    track.observedAt = observation.observedAt;
+    track.observedAtMs = observation.observedAtMs;
+    track.resetsAt = window.resetsAt;
+  }
+  for (const key of tracks.keys()) {
+    if (!present.has(key)) tracks.delete(key);
   }
   return events;
 }
@@ -440,17 +446,60 @@ function continuityCreditObservation(value) {
   };
 }
 
+function checkpointTracks(tracks) {
+  return [...tracks.entries()].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+    .map(([, track]) => ({
+      provider: track.provider,
+      planType: track.planType,
+      limitId: track.limitId,
+      windowDurationMins: track.windowDurationMins,
+      resetAt: track.resetsAt,
+      maximumUsedPercent: track.maximumUsedPercent,
+      pendingDrop: track.pendingDrop === null ? null : { ...track.pendingDrop },
+    }));
+}
+
+function restoreTracks(tracks, latest) {
+  if (!Array.isArray(tracks) || tracks.length !== (latest?.windows.length ?? 0)) return null;
+  const observations = new Map(latest?.windows.map(window => [windowKey(window), window]));
+  const restored = new Map();
+  for (const track of tracks) {
+    if (!track || Object.keys(track).sort().join(",")
+        !== "limitId,maximumUsedPercent,pendingDrop,planType,provider,resetAt,windowDurationMins") return null;
+    const maximumUsedPercent = track.maximumUsedPercent;
+    const window = normalizeWindow({ ...track, usedPercent: maximumUsedPercent });
+    if (window === null) return null;
+    const key = windowKey(window);
+    const observed = observations.get(key);
+    if (!observed || restored.has(key) || observed.usedPercent > maximumUsedPercent) return null;
+    const drop = track.pendingDrop;
+    if (drop === null) {
+      if (observed.resetsAt !== window.resetsAt
+          || maximumUsedPercent - observed.usedPercent > QUOTA_RESET_CLASSIFICATION_POLICY.materialDropPercentagePoints) return null;
+    } else if (!drop || Object.keys(drop).sort().join(",") !== "intervalStartedAt,observedAt,usedPercent"
+        || drop.observedAt !== latest.observedAt || canonicalInstant(drop.intervalStartedAt) === null
+        || Date.parse(drop.intervalStartedAt) >= latest.observedAtMs || drop.usedPercent !== observed.usedPercent
+        || maximumUsedPercent - drop.usedPercent <= QUOTA_RESET_CLASSIFICATION_POLICY.materialDropPercentagePoints) return null;
+    restored.set(key, {
+      ...window, observedAt: latest.observedAt, observedAtMs: latest.observedAtMs,
+      maximumUsedPercent, pendingDrop: drop === null ? null : { ...drop },
+    });
+  }
+  return restored;
+}
+
 /**
  * Validate and copy the bounded JSON-safe state used to bridge ordinary
  * companion restarts. Credit identifiers are opaque to this package; the
  * Codex provider supplies keyed fingerprints rather than provider IDs.
  */
 export function normalizeResetEventContinuity(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)
-      || Object.keys(value).length !== 3
-      || value.schemaVersion !== RESET_EVENT_CONTINUITY_SCHEMA_VERSION
-      || !Array.isArray(value.timeline)
-      || value.timeline.length > 3) return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const legacy = value.schemaVersion === "reset-event-continuity-v0.1";
+  if (!legacy && value.schemaVersion !== RESET_EVENT_CONTINUITY_SCHEMA_VERSION
+      || Object.keys(value).sort().join(",") !== (legacy
+        ? "creditBaseline,schemaVersion,timeline" : "creditBaseline,schemaVersion,timeline,tracks")
+      || !Array.isArray(value.timeline) || value.timeline.length > (legacy ? 3 : 1)) return null;
   const timeline = value.timeline.map(continuityObservation);
   if (timeline.includes(null)) return null;
   for (let index = 1; index < timeline.length; index += 1) {
@@ -467,9 +516,15 @@ export function normalizeResetEventContinuity(value) {
       && (latest === null
         || latest.accountScopeId !== creditBaseline.accountScopeId
         || latest.observedAt !== creditBaseline.observedAt)) return null;
+  const tracks = legacy ? new Map() : restoreTracks(value.tracks, normalizeObservation(latest));
+  if (tracks === null) return null;
+  if (legacy) {
+    for (const observation of timeline) advanceResetTimeline(tracks, normalizeObservation(observation));
+  }
   return {
     schemaVersion: RESET_EVENT_CONTINUITY_SCHEMA_VERSION,
-    timeline,
+    timeline: timeline.slice(-1),
+    tracks: checkpointTracks(tracks),
     creditBaseline,
   };
 }
@@ -532,16 +587,19 @@ function conflictingScheduledWindows(previous, current) {
  */
 export function createResetEventClassifier() {
   let previousCreditObservation = null;
-  let timelineHistory = [];
+  let lastTimelineObservation = null;
+  let tracks = new Map();
   return Object.freeze({
     reset() {
       previousCreditObservation = null;
-      timelineHistory = [];
+      lastTimelineObservation = null;
+      tracks.clear();
     },
     snapshot() {
       return normalizeResetEventContinuity({
         schemaVersion: RESET_EVENT_CONTINUITY_SCHEMA_VERSION,
-        timeline: timelineHistory.map(continuityObservation),
+        timeline: lastTimelineObservation === null ? [] : [continuityObservation(lastTimelineObservation)],
+        tracks: checkpointTracks(tracks),
         creditBaseline: previousCreditObservation === null
           ? null
           : continuityCreditObservation({
@@ -553,9 +611,11 @@ export function createResetEventClassifier() {
     restore(value) {
       const continuity = normalizeResetEventContinuity(value);
       previousCreditObservation = null;
-      timelineHistory = [];
+      lastTimelineObservation = null;
+      tracks.clear();
       if (continuity === null) return false;
-      timelineHistory = continuity.timeline.map(normalizeObservation);
+      lastTimelineObservation = normalizeObservation(continuity.timeline.at(-1));
+      tracks = restoreTracks(continuity.tracks, lastTimelineObservation);
       if (continuity.creditBaseline !== null) {
         const observation = normalizeObservation(continuity.creditBaseline);
         previousCreditObservation = {
@@ -569,19 +629,17 @@ export function createResetEventClassifier() {
       const observation = normalizeObservation(value);
       if (observation === null) {
         previousCreditObservation = null;
-        timelineHistory = [];
+        lastTimelineObservation = null;
+        tracks.clear();
         return [];
       }
-      const lastTimelineObservation = timelineHistory.at(-1) ?? null;
       if (lastTimelineObservation !== null
           && (lastTimelineObservation.accountScopeId !== observation.accountScopeId
             || lastTimelineObservation.observedAtMs >= observation.observedAtMs)) {
-        timelineHistory = [];
+        tracks.clear();
       }
-      timelineHistory.push(observation);
-      timelineHistory = timelineHistory.slice(-3);
-      const timelineEvents = classifyQuotaResetTimeline(timelineHistory)
-        .filter((value) => value.observedAt === observation.observedAt);
+      lastTimelineObservation = observation;
+      const timelineEvents = advanceResetTimeline(tracks, observation);
 
       const resetCredits = normalizeInventory(value?.resetCredits);
       if (resetCredits === null) {

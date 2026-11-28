@@ -198,6 +198,10 @@ import {
 export const REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION =
   "local-replay-safe-accounting-v0.26";
 
+// Analytic changes invalidate reuse without changing the preserved SQLite
+// artifact format. Advance for new quota fitting or interval attribution rules.
+export const ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION = "local-quota-analysis-v1";
+
 export const REPLAY_SAFE_ACCOUNTING_SOURCE_MODES = Object.freeze([
   "unified",
 ]);
@@ -3129,6 +3133,7 @@ export async function buildReplaySafeAccountingCache({
     weeklyCalibrationInput: {
       status: "complete",
       encoding: "accounting_streamed_v1",
+      analysisMethodVersion: ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION,
       usageMetadataCapacity: calibrationCorpus.usageMetadataCapacity,
       usageMetadataBytes: calibrationCorpus.usageMetadataBytes,
       // Which corpus fed the calibration: the whole indexed history.
@@ -3619,6 +3624,7 @@ function validWeeklyCalibrationInput(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)
       || value.status !== "complete"
       || !["accounting_compact_v3", "accounting_streamed_v1"].includes(value.encoding)
+      || value.analysisMethodVersion !== ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION
       || !["unified_index", "windowed_scan"].includes(value.source)
       || canonicalInstant(value.coveredAt?.startAt) === null
       || canonicalInstant(value.coveredAt?.endAt) === null
@@ -4630,9 +4636,9 @@ export async function readReplaySafeAccountingCache({
       ? "cache_migration_required"
       : registryOutdated
       ? "cache_price_registry_outdated"
-      : parsed?.schemaVersion !== REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION
-        || parsed?.pricingMethodVersion !== LOCAL_API_PRICING_METHOD_VERSION
+      : parsed?.pricingMethodVersion !== LOCAL_API_PRICING_METHOD_VERSION
         || parsed?.priceEpochBasis !== HISTORICAL_PRICE_EPOCH_BASIS
+        || parsed?.weeklyCalibrationInput?.analysisMethodVersion !== ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION
         ? "cache_accounting_semantics_outdated"
         : "cache_invalid";
     parsed = null;

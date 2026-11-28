@@ -3166,7 +3166,7 @@ test("collector persists only a derived banked-reset event from volatile credit 
     const firstCheckpoint = JSON.parse(firstCheckpointText);
     assert.equal(
       firstCheckpoint.resetEventContinuity.schemaVersion,
-      "reset-event-continuity-v0.1",
+      "reset-event-continuity-v0.2",
     );
     assert.match(
       firstCheckpoint.resetEventContinuity.creditBaseline

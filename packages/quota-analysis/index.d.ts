@@ -51,7 +51,7 @@ export type QuotaWindowDurationMinutes = number;
 export type SupportedQuotaWindowDurationMinutes = QuotaWindowDurationMinutes;
 
 export const QUOTA_RESET_EVENT_SCHEMA_VERSION: "quota-reset-event-v0.1";
-export const RESET_EVENT_CONTINUITY_SCHEMA_VERSION: "reset-event-continuity-v0.1";
+export const RESET_EVENT_CONTINUITY_SCHEMA_VERSION: "reset-event-continuity-v0.2";
 export const QUOTA_RESET_EVENT_KINDS: readonly [
   "scheduled_reset",
   "banked_reset_used",
@@ -143,8 +143,17 @@ export interface ResetEventClassifier {
 }
 
 export interface ResetEventContinuity {
-  schemaVersion: "reset-event-continuity-v0.1";
+  schemaVersion: "reset-event-continuity-v0.2";
   timeline: QuotaResetTimelineObservation[];
+  tracks: {
+    provider: string;
+    planType: string;
+    limitId: string;
+    windowDurationMins: number;
+    resetAt: IsoInstant;
+    maximumUsedPercent: number;
+    pendingDrop: { observedAt: IsoInstant; intervalStartedAt: IsoInstant; usedPercent: number } | null;
+  }[];
   creditBaseline: ResetEventObservation | null;
 }
 

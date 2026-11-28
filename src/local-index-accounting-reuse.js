@@ -13,11 +13,11 @@ import { readLocalIndexCoverage } from "./local-index-report.js";
 import { openLocalIndexStore, readCalculationRevision, withReadSnapshot } from "./local-index-store.js";
 import { createOriginEvidenceCache, readLocalOriginMetadataIdentity } from "./local-origin-evidence-cache.js";
 import { readLocalCollectorAccountingReuse, serializeLocalCollectorAccountingCache, writeLocalCollectorAccountingCache } from "./local-collector-state.js";
-import { assertReplaySafeAccountingCache } from "./replay-safe-accounting-cache.js";
+import { ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION, assertReplaySafeAccountingCache } from "./replay-safe-accounting-cache.js";
 import { declaredSharedSshQuota } from "./local-index-ssh-identity.js";
 
 // Bump when historical calculation semantics change without another input revision.
-const CALCULATION_VERSION = "local-accounting-calculation-v4";
+const CALCULATION_VERSION = ["local-accounting-calculation-v4", ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION].join("/");
 const PROOF_VERSION = "local-accounting-reuse-proof-v1";
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const sameGeneration = (a, b) => a?.id === b?.id && a?.fingerprint === b?.fingerprint;

@@ -179,7 +179,12 @@ timestamps and their canonical ISO strings select the same event-time prices.
 The accounting cache may carry a `local-accounting-freshness-v1` envelope with
 `windows`, `timeline`, `quota`, `calibration`, `weeklyApiIntervals`, and
 `planScope` components; once present, every component and the window digest
-proof are validated. The incremental window cache is a collector-state
+proof are validated. `weeklyCalibrationInput.analysisMethodVersion` identifies
+the quota analysis method. Results without the current method are withheld from
+current analytics and rebuilt atomically in the same v0.26 container. Passive
+reset continuity v0.2 retains each track's high-water and pending drop across
+restarts. The reader can replay the bounded observations saved in v0.1.
+The incremental window cache is a collector-state
 `accounting_window_cache` meta row (envelope v1, cache v3), never a separate
 file. The calibration interval is a closed collector-state
 `accounting_calibration_settings` meta row (`local-accounting-calibration-settings-v1`)

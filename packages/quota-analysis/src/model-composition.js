@@ -82,8 +82,8 @@ function finiteNonNegative(value) {
  * @returns {{observations: Array, voidedBinCount: number, poolCount: number}}
  *   observations: [{binStartMs, poolKey, segmentIndex, ppDelta, costByModel}]
  *   — strictly-positive envelope movement per bin with that bin's per-model
- *   cost. Saturated spans produce no observations by construction: a pegged
- *   pool has no envelope crossings, so post-peg cost never trains the fit.
+ *   cost. The bin that first reports a saturated pool is unavailable because
+ *   bin-level usage does not establish which cost preceded the ceiling.
  */
 function buildCompositionTopology(quotaRows, {
   grainMs = MODEL_COMPOSITION_POLICY.grainMs,
@@ -137,21 +137,28 @@ function buildCompositionTopology(quotaRows, {
   // consecutive such readings are a genuine reset boundary and start a new
   // segment.
   const pools = new Map();
-  for (const row of readings) {
-    const poolKey = clusterKeyByReset.get(`${row.planType}\0${row.resetsAtMs}`);
+  const ambiguousAt = new Set();
+  const sameInstant = new Map();
+  function observe(poolKey, row) {
     let pool = pools.get(poolKey);
     if (pool === undefined) {
-      pool = { key: poolKey, segments: [], pendingDrop: null };
+      pool = { key: poolKey, segments: [], pendingDrop: null, needsAnchor: false };
       pools.set(poolKey, pool);
     }
+    if (row === null) {
+      pool.pendingDrop = null;
+      pool.needsAnchor = true;
+      return;
+    }
     const segment = pool.segments.at(-1);
-    if (segment === undefined) {
+    if (segment === undefined || pool.needsAnchor) {
       pool.segments.push({
         crossings: [],
         envelope: row.usedPercent,
         envelopeMs: row.observedAtMs,
       });
-      continue;
+      pool.needsAnchor = false;
+      return;
     }
     if (row.usedPercent < segment.envelope - resetDropPp) {
       if (pool.pendingDrop !== null
@@ -165,7 +172,7 @@ function buildCompositionTopology(quotaRows, {
       } else {
         pool.pendingDrop = row.usedPercent;
       }
-      continue;
+      return;
     }
     pool.pendingDrop = null;
     if (row.usedPercent > segment.envelope) {
@@ -173,6 +180,7 @@ function buildCompositionTopology(quotaRows, {
         atMs: row.observedAtMs,
         priorMs: segment.envelopeMs,
         deltaPp: row.usedPercent - segment.envelope,
+        saturated: row.usedPercent === 100,
       });
       segment.envelope = row.usedPercent;
       segment.envelopeMs = row.observedAtMs;
@@ -180,6 +188,25 @@ function buildCompositionTopology(quotaRows, {
       segment.envelopeMs = row.observedAtMs;
     }
   }
+  function flushInstant(atMs) {
+    for (const [poolKey, row] of sameInstant) {
+      if (row === null) ambiguousAt.add(atMs);
+      observe(poolKey, row);
+    }
+    sameInstant.clear();
+  }
+  let observedAt = null;
+  for (const row of readings) {
+    if (row.observedAtMs !== observedAt) {
+      flushInstant(observedAt);
+      observedAt = row.observedAtMs;
+    }
+    const poolKey = clusterKeyByReset.get(`${row.planType}\0${row.resetsAtMs}`);
+    const previous = sameInstant.get(poolKey);
+    if (previous === undefined) sameInstant.set(poolKey, row);
+    else if (previous !== null && previous.usedPercent !== row.usedPercent) sameInstant.set(poolKey, null);
+  }
+  flushInstant(observedAt);
 
   // Crossings -> bins, voiding smeared crossings and ambiguous bins.
   const entries = new Map();
@@ -194,6 +221,11 @@ function buildCompositionTopology(quotaRows, {
     return Number.isSafeInteger(index) && Number.isSafeInteger(bin);
   }) && (readings.length === 0 || Number.isSafeInteger(maximumBinIndex - minimumBinIndex + 1));
   const voidedBins = new Set(), voidedRanges = [];
+  function voidBin(bin) {
+    if (integerBins) voidedRanges.push([bin / grainMs, bin / grainMs]);
+    else voidedBins.add(bin);
+  }
+  for (const atMs of ambiguousAt) voidBin(Math.floor(atMs / grainMs) * grainMs);
   for (const pool of pools.values()) {
     for (const [segmentIndex, segment] of pool.segments.entries()) {
       for (const crossing of segment.crossings) {
@@ -202,6 +234,10 @@ function buildCompositionTopology(quotaRows, {
         if (crossing.atMs - crossing.priorMs > maxCrossingElapsedMs) {
           if (integerBins) voidedRanges.push([firstBin / grainMs, lastBin / grainMs]);
           else for (let bin = firstBin; bin <= lastBin; bin += grainMs) voidedBins.add(bin);
+          continue;
+        }
+        if (crossing.saturated) {
+          voidBin(lastBin);
           continue;
         }
         const key = `${pool.key}\0${segmentIndex}\0${lastBin}`;
@@ -233,10 +269,7 @@ function buildCompositionTopology(quotaRows, {
     // copy the bin's FULL cost and the corpus would train on double-counted
     // dollars. Void the bin — the same refusal the reset-grain calibration
     // makes for overlapping observation windows.
-    if (count > 1) {
-      if (integerBins) voidedRanges.push([bin / grainMs, bin / grainMs]);
-      else voidedBins.add(bin);
-    }
+    if (count > 1) voidBin(bin);
   }
   voidedRanges.sort((left, right) => left[0] - right[0] || left[1] - right[1]);
   const mergedRanges = [];

@@ -13,6 +13,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION,
   REPLAY_SAFE_ACCOUNTING_MEMORY_POLICY,
   REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION,
   assertReplaySafeAccountingCache,
@@ -1055,6 +1056,7 @@ test("projects replay-safe diagnostics and aggregates costs, dimensions, and 15-
   assert.deepEqual(cache.weeklyCalibrationInput, {
     status: "complete",
     encoding: "accounting_streamed_v1",
+    analysisMethodVersion: ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION,
     source: "unified_index",
     coveredAt: {
       startAt: "2025-07-27T12:00:00.000Z",
@@ -2568,6 +2570,37 @@ test("replay cache rejects the old prefix-priced version and unreviewed model cr
     };
     assert.throws(() => assertReplaySafeAccountingCache(invalidCrossing), model);
   }
+});
+
+test("outdated quota analysis leaves the v0.26 cache in place until a successful rebuild", async (t) => {
+  const cacheFile = await ownerOnlyCacheFixture(t, "usage-monitor-quota-method-");
+  const options = {
+    cacheFile,
+    now: () => NOW,
+    scan: scanner([usageEvent({
+      timestamp: new Date(NOW).toISOString(),
+      components: { input_uncached_tokens: 1_000 },
+    })]),
+  };
+  const previous = await seedOwnerOnlyCache(options);
+  delete previous.weeklyCalibrationInput.analysisMethodVersion;
+  await writeTestCache(cacheFile, previous);
+  assert.throws(() => assertReplaySafeAccountingCache(previous));
+  assert.deepEqual(await readReplaySafeAccountingCache({ cacheFile }), {
+    status: "unavailable", errorCode: "cache_accounting_semantics_outdated", cache: null,
+  });
+
+  const failure = new Error("synthetic quota rebuild failure");
+  await assert.rejects(refreshReplaySafeAccountingCache({
+    ...options, buildCache: async () => { throw failure; },
+  }), failure);
+  assert.deepEqual(await readTestCache(cacheFile), previous);
+
+  const rebuilt = await refreshReplaySafeAccountingCache(options);
+  assert.equal(rebuilt.schemaVersion, previous.schemaVersion);
+  assert.equal(rebuilt.weeklyCalibrationInput.analysisMethodVersion, ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION);
+  assert.deepEqual((await readReplaySafeAccountingCache({ cacheFile })).cache, rebuilt);
+  assertWindowsOwnerOnly(cacheFile);
 });
 
 test("a replay cache from an older official price registry is withheld", async () => {

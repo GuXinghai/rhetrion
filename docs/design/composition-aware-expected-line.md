@@ -48,10 +48,11 @@ constant or an invented zero.
 
 ### Saturation and reset handling
 
-When a bucket begins at the provider-reported ceiling, both observed and
-expected movement are unavailable for residual accumulation and the row is
-marked as pool-saturated. Cost incurred after the ceiling must not be booked as
-negative drift merely because the percentage cannot rise.
+The composition fit excludes contradictory observations of the same allowance
+pool at the same instant. It also excludes the bin that reaches the provider's
+ceiling when its cost cannot be split at saturation. Buckets starting at the
+ceiling have no observed or expected movement for residual accumulation and are
+marked as pool-saturated.
 
 A reset or a new allowance-pool identity starts a new segment. Residual and
 signed-area calculations exclude saturated spans rather than smoothing through

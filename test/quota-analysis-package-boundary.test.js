@@ -130,7 +130,9 @@ const SOURCE_HASHES = Object.freeze({
     // interval-union storage. Both entrypoints retain the existing fit and
     // refusal semantics; package parity tests and the independent bounded
     // legacy-Set oracle cover ordering, invalid rows, and gap boundaries.
-    "9f33f8f128ffda704cbf2ea587e11b0b801470bde229275f43890e8b166e86fd",
+    // Refuse contradictory readings at one instant and bins that first
+    // enter saturation, where the fit cannot establish a cost boundary.
+    "009eabbeffd8bcc6269d7378b6b4df6c9a03deb1b2656101baf4ebd078638d9d",
 });
 
 test("quota analysis exposes one exact runtime-neutral package root", async () => {
@@ -171,7 +173,7 @@ test("quota analysis exposes one exact runtime-neutral package root", async () =
   );
 });
 
-test("package implementation bytes equal the pre-extraction quota kernels", async () => {
+test("quota-analysis kernels match their reviewed implementation digests", async () => {
   for (const [name, expected] of Object.entries(SOURCE_HASHES)) {
     const bytes = await readFile(
       new URL(`../packages/quota-analysis/src/${name}`, import.meta.url),

@@ -1020,6 +1020,11 @@ crossing, display/current/trend/comparison window edge, exact five-minute start
 event or cleared `last_at_ms`; those buckets are expanded to raw events.
 `priced` coverage is combined across buckets exactly as across events.
 
+A reconstructed cumulative counter delta starts at the preceding observation
+in the same physical source. Every allowance interval it overlaps is withheld
+when dropping the delta into one interval would require guessing the split.
+Usage reported as an explicit increment is assigned by its event time.
+
 ## Generation and publication
 
 There is no staged generation, snapshot file or publication pointer. A commit

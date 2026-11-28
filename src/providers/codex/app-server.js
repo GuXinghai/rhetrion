@@ -701,34 +701,58 @@ export function sanitizeCodexAccountSnapshot(snapshot, capturedAt, {
   if (!raw?.rateLimits) {
     throw new Error(raw?.error?.message ?? "Codex did not return a canonical rate-limit snapshot");
   }
-  const canonical = sanitizeRateLimit(raw.rateLimits);
-  if (canonical === null) {
+  const canonicalInput = sanitizeRateLimit(raw.rateLimits);
+  if (canonicalInput === null) {
     throw new Error("Codex returned a malformed canonical rate-limit snapshot");
   }
   const additional = Object.entries(raw.rateLimitsByLimitId ?? {}).flatMap(([id, limit]) => {
-      const sanitized = sanitizeRateLimit(limit, id);
-      return sanitized === null ? [] : [[sanitized.limitId, sanitized]];
-    });
-  // The canonical entry and keyed entries are representations of ONE response,
-  // not sequential observations. Validate before an object/map can overwrite one.
-  const slots=new Map(),windows=new Map();
-  for(const limit of [canonical,...additional.map(([,limit])=>limit)]){
-    for(const slot of ['primary','secondary']){
-      const window=limit[slot];if(window===null)continue;
-      const slotKey=JSON.stringify([limit.limitId,slot]);
-      const value=JSON.stringify([window.usedPercent,window.windowDurationMins,window.resetsAt]);
-      const windowKey=JSON.stringify([limit.limitId,window.windowDurationMins,window.resetsAt]);
-      if(slots.has(slotKey)&&slots.get(slotKey)!==value
-        ||windows.has(windowKey)&&windows.get(windowKey)!==window.usedPercent){
-        throw new CodexAppServerError('malformed_output','Conflicting quota windows in one app-server response');
+    const sanitized = sanitizeRateLimit(limit, id);
+    return sanitized === null ? [] : [[id, sanitized]];
+  }).sort(([leftKey, left], [rightKey, right]) => (
+    Number(rightKey === right.limitId) - Number(leftKey === left.limitId)
+    || (leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0)
+  ));
+  // All representations describe one response. A missing slot adds no
+  // evidence, while disagreement within a supplied slot invalidates the read.
+  const limits = new Map(), windows = new Map();
+  for (const limit of [canonicalInput, ...additional.map(([, value]) => value)]) {
+    const prior = limits.get(limit.limitId);
+    for (const slot of ["primary", "secondary"]) {
+      const window = limit[slot];
+      if (window === null) continue;
+      const previous = prior?.[slot];
+      const windowKey = JSON.stringify([limit.limitId, window.windowDurationMins, window.resetsAt]);
+      if (previous && (previous.usedPercent !== window.usedPercent
+          || previous.windowDurationMins !== window.windowDurationMins
+          || previous.resetsAt !== window.resetsAt)
+          || windows.has(windowKey) && windows.get(windowKey) !== window.usedPercent) {
+        throw new CodexAppServerError("malformed_output", "Conflicting quota windows in one app-server response");
       }
-      slots.set(slotKey,value);windows.set(windowKey,window.usedPercent);
+      windows.set(windowKey, window.usedPercent);
+    }
+    if (prior && prior.planType !== "unknown" && limit.planType !== "unknown"
+        && prior.planType !== limit.planType) {
+      throw new CodexAppServerError("malformed_output", "Conflicting quota plans in one app-server response");
+    }
+    limits.set(limit.limitId, prior ? {
+      ...prior,
+      planType: prior.planType === "unknown" ? limit.planType : prior.planType,
+      limitName: prior.limitName ?? limit.limitName,
+      primary: prior.primary ?? limit.primary,
+      secondary: prior.secondary ?? limit.secondary,
+    } : limit);
+  }
+  for (const limit of limits.values()) {
+    if (limit.primary && limit.secondary
+        && limit.primary.windowDurationMins === limit.secondary.windowDurationMins
+        && limit.primary.resetsAt === limit.secondary.resetsAt) {
+      const preserveSecondary = limit.limitId === canonicalInput.limitId && canonicalInput.primary === null
+        && canonicalInput.secondary !== null;
+      limits.set(limit.limitId, { ...limit, [preserveSecondary ? "primary" : "secondary"]: null });
     }
   }
-  const byLimitId = Object.fromEntries(additional);
-  if (!Object.hasOwn(byLimitId, canonical.limitId)) {
-    byLimitId[canonical.limitId] = canonical;
-  }
+  const byLimitId = Object.fromEntries(limits);
+  const canonical = limits.get(canonicalInput.limitId);
 
   const usage = snapshot.accountUsage;
   const dailyUsageBuckets = Array.isArray(usage?.dailyUsageBuckets)

@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { buildPlanAttributionIndex,planAttributionContextKey } from '@app-usagemonitor/quota-analysis';
+import { transitionResourceLimits } from '../src/accounting-calibration.js';
 import {buildWeeklyApiIntervals,validWeeklyApiIntervals} from '../src/weekly-api-intervals.js';
-import {buildCalibrationLayer} from '../src/local-index-calibration.js';
+import {buildCalibrationLayer,openLocalIndexCalibrationCorpus} from '../src/local-index-calibration.js';
+import {createLocalIndexWriter,openLocalIndexStore} from '../src/local-index-store.js';
 import {validateWeeklyApiIntervals,createWeeklyApiSmoother,intervalAt} from '../apps/web/public/weekly-api-intervals.js';
+import {createProtectedFixtureDirectory} from './helpers/windows-owner-only-fixture.js';
 
 const start=Date.parse('2026-10-10T00:00:00Z'),minute=60_000,contextKey=planAttributionContextKey('openai_codex','codex');
 const fingerprint=`generation-v2-${'a'.repeat(64)}`;
@@ -32,6 +38,92 @@ test('plateaus carry every exact event once; equal endpoints use (a,b] and money
  assert.equal(result.rows[0].usageEvents,3);assert.equal(result.rows[1].usageEvents,2);
  assert.equal(result.rows[0].weeklyUsd,60);assert.ok(validWeeklyApiIntervals(result));validateWeeklyApiIntervals(result);
  assert.equal(result.rows[0].segment,result.rows[1].segment);
+});
+test("cumulative usage that cannot be split invalidates every intersected quota interval", async () => {
+  const cumulative = (end, actualStart, contextStart, cost = "9") => {
+    const row = usage(end, cost);
+    row[20][2] = new Date(start + contextStart * minute).toISOString();
+    Object.defineProperty(row, "weeklyApiOrigin", { value: {
+      quantityBasis: "reconstructed-counter-delta",
+      quantityStartMs: actualStart === null ? null : start + actualStart * minute,
+    } });
+    return row;
+  };
+  const response = usage(20, "2");
+  response[20][2] = new Date(start + 5 * minute).toISOString();
+  Object.defineProperty(response, "weeklyApiOrigin", { value: { quantityBasis: "reported-increment" } });
+  const readings = [[0,0],[10,1],[20,2],[30,3]];
+  const crossed = await build(readings, [usage(5), cumulative(15, 5, 12), response, usage(25, "3")]);
+  assert.deepEqual(crossed.rows.map(row => [row.reason, row.apiUsd, row.weeklyUsd]), [
+    ["usage_attribution_unresolved", "1", null],
+    ["usage_attribution_unresolved", "2", null],
+    [null, "3", 300],
+  ]);
+  const exact = await build(readings, [usage(5), cumulative(20, 10, 5, "2"),
+    cumulative(25, null, 22)]);
+  assert.deepEqual(exact.rows.map(row => [row.reason, row.apiUsd]), [
+    [null, "1"], [null, "2"], ["usage_attribution_unresolved", "0"],
+  ]);
+  const afterLast = await build(readings, [usage(5), usage(15), cumulative(35, 15, 31)]);
+  assert.deepEqual(afterLast.rows.map(row => row.reason), [null, "usage_attribution_unresolved",
+    "usage_attribution_unresolved"]);
+});
+
+test("the local index uses a source counter, independent of later response and session context", async t => {
+  const root = resolve(".release-build", "weekly-api-quantity-" + randomUUID());
+  createProtectedFixtureDirectory(root);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const indexFile = join(root, "index.sqlite");
+  const database = openLocalIndexStore(indexFile, { create: true });
+  try {
+    const writer = createLocalIndexWriter(database);
+    writer.begin();
+    const sessionId = writer.internSession(Buffer.alloc(32, 7), null);
+    const modelId = writer.internModel("gpt-5.5", "recognized");
+    const tierId = writer.internTier({ apiServiceTier: "standard", billingSurface: "subscription",
+      codexSpeedMode: "standard", tierSource: "observed", providerTierRaw: null });
+    const surfaceId = writer.internSurface({ agentScope: "root", surface: "codex",
+      threadSource: "cli", lineageDisposition: "standalone" });
+    const accountScopeId = writer.internAccountScope({ status: "available", reason: null,
+      planType: "plus", scopeLocal: Buffer.alloc(32, 8) });
+    const sources = [1, 2].map(ordinal => {
+      const details = { sourceLocal: Buffer.alloc(32, ordinal), ordinal, sessionId, surfaceId,
+        path: "synthetic-quantity-" + ordinal, rolloutKey: "synthetic-quantity-" + ordinal,
+        sizeBytes: 100, mtimeMs: 1 };
+      return { ...details, id: writer.registerSource(details).id };
+    });
+    for (const [source, offset, end, responseUsage] of [
+      [0, 10, 5, false], [0, 25, 12, true], [1, 15, 13, false], [0, 40, 15, false],
+    ]) {
+      writer.writeUsageEvent({ sourceId: sources[source].id, sourceOffset: offset,
+        observedAtMs: start + end * minute, eventKey: Buffer.alloc(32, end), sessionId, modelId,
+        tierId, surfaceId, accountScopeId, reasoningEffort: 1, responseUsage,
+        tokensInUncached: 50, tokensInCacheRead: 20, tokensOutCombined: 5 });
+    }
+    const quota = { observedAtMs: start + 10 * minute, limitId: "codex", slot: "secondary",
+      planType: "plus", usedPercent: 10, resetsAtMs: start + 10080 * minute, durationMins: 10080 };
+    writer.writeQuotaOccurrence({ ...quota, sourceId: sources[0].id, sourceOffset: 30, slotOrder: 0,
+      surfaceId, canonicalObservationId: writer.internQuota(quota), provider: "openai_codex", admission: "admitted" });
+    for (const source of sources) writer.commitSourceState(source.id, { ...source, scannedBytes: 100 });
+    writer.commit();
+  } finally { database.close(); }
+  const indexed = await openLocalIndexCalibrationCorpus({
+    indexFile,
+    endMs: start + 20 * minute,
+    limits: transitionResourceLimits(null),
+  });
+  assert.ok(indexed);
+  try {
+    const rows = [];
+    await indexed.forEachRetainedUsage(row => rows.push(row));
+    const delta = rows.find(row => Date.parse(row[0]) === start + 15 * minute);
+    assert.equal(Date.parse(delta[20][2]), start + 13 * minute, "the plan context may use cross-source evidence");
+    assert.equal(delta.weeklyApiOrigin.quantityStartMs, start + 5 * minute);
+    assert.equal(delta.weeklyApiOrigin.quantityBasis, "reconstructed-counter-delta");
+    const response = rows.find(row => Date.parse(row[0]) === start + 12 * minute);
+    assert.equal(response.weeklyApiOrigin.quantityBasis, "reported-increment");
+    assert.equal(response.weeklyApiOrigin.quantityStartMs, null);
+  } finally { indexed.dispose(); }
 });
 test('interleaved stale quota readings cannot count a rebound as a second deduction',async()=>{
  const r=await build([[0,10],[5,11],[6,10],[7,11],[8,10],[9,11],[10,12]],

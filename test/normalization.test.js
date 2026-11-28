@@ -502,6 +502,26 @@ test('one quota response rejects contradictory canonical/keyed windows before ov
   assert.equal(sanitizeCodexAccountSnapshot({rateLimits:{rateLimits:limit}}).canonical.primary.usedPercent,21);
 });
 
+test("partial canonical and aliased quota windows merge by slot without double-counting", () => {
+  const primary = { usedPercent: 21, windowDurationMins: 300, resetsAt: 1784854800 };
+  const secondary = { usedPercent: 36, windowDurationMins: 10080, resetsAt: 1785456000 };
+  const canonical = { limitId: "codex", planType: "pro", primary };
+  const keyed = { codex: { ...canonical }, legacy_alias: { limitId: "codex", secondary } };
+  const read = (rateLimits, rateLimitsByLimitId) => sanitizeCodexAccountSnapshot({
+    rateLimits: { rateLimits, rateLimitsByLimitId },
+  });
+  for (const rateLimitsByLimitId of [keyed, Object.fromEntries(Object.entries(keyed).reverse())]) {
+    const result = read(canonical, rateLimitsByLimitId);
+    assert.deepEqual(result.canonical, result.byLimitId.codex);
+    assert.deepEqual(result.canonical.primary, primary);
+    assert.deepEqual(result.canonical.secondary, secondary);
+    assert.equal(result.canonical.planType, "pro");
+  }
+  const { canonical: duplicate } = read({ limitId: "codex", secondary }, { codex: { primary: secondary } });
+  assert.equal(duplicate.primary, null);
+  assert.deepEqual(duplicate.secondary, secondary);
+});
+
 test("Codex sanitizer rejects malformed quota windows instead of persisting invalid dates", () => {
   const result = sanitizeCodexAccountSnapshot({
     account: null,
