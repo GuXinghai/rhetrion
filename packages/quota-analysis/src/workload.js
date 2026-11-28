@@ -3,7 +3,7 @@ import { normalizeQuotaResetEvent } from "./reset-events.js";
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 export const WORKLOAD_POLICY = Object.freeze({
-  version: "task-workload-v18", bucketMs: 5 * MINUTE, historyMs: 168 * HOUR,
+  version: "task-workload-v20", bucketMs: 5 * MINUTE, historyMs: 168 * HOUR,
   // currentMs retains the historical unresolved-task lookback; recent display
   // windows must not change task-boundary detection when their lengths change.
   currentMs: 15 * MINUTE, shortTermMs: 15 * MINUTE, trendMs: 60 * MINUTE,
@@ -123,7 +123,12 @@ export function taskWorkIntervals(events, { nowMs, liveSinceMs = nowMs, sourceFr
       }
       const startMs = begin?.atMs ?? (finite(end.durationMs) ? end.atMs - end.durationMs : null);
       if (!finite(startMs) || startMs < 0 || end.atMs < startMs) {
-        conflicts++; continue;
+        conflicts++;
+        // A reversed pair has two observed bounds. With no recoverable start,
+        // there is no proof that any earlier work sample is independent.
+        const bound = finite(startMs) ? startMs : 0;
+        conflictIntervals.push({ startMs: Math.max(0, Math.min(bound, end.atMs)), endMs: Math.max(bound, end.atMs) });
+        continue;
       }
       // Work is the observed task interval, including tools and waiting.
       // A separate elapsed timer is diagnostic evidence, not a veto on work.

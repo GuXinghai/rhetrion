@@ -69,6 +69,38 @@ test("overview quota comparison uses verified SSH facts in both raw and bucket r
   }finally{db.close();}
 });
 
+test("undated SSH usage gaps withhold comparison and recent intensity without hiding observed allowance", t => {
+  const w = createWorkspace({ files: 1, events: 1 });
+  t.after(() => w.cleanup());
+  const indexFile = join(w.state, "undated-ssh-usage.sqlite");
+  writeUsageStore(indexFile, [{ observedAtMs: at + 11 * M }]);
+  const reset = at + 7 * 86_400_000;
+  const quota = (minutes, usedPercent) => ({ atMs: at + minutes * M, usedPercent, resetAtMs: reset,
+    planType: "pro", limitId: "codex", resetKey: `${reset}:pro:codex` });
+  const input = { indexFile, nowMs: at + 20 * M, liveSinceMs: at, sourceFresh: true, timeZone: "UTC",
+    quotaWindows: [{ limitId: "codex", durationMinutes: 10080, planType: "pro", usedPercent: 11,
+      observedAt: new Date(at + 19 * M).toISOString(), resetAt: new Date(reset).toISOString() }],
+    quotaEvidence: { observations: [quota(5, 10), quota(19, 11)] },
+    storedState: { comparison: { startedAtMs: at, capacityUsd: 100, planType: "pro", baseline: null } } };
+  const baseline = readLocalIndexWorkload(input);
+  assert.equal(baseline.comparison.coverage, "complete");
+  assert.ok(baseline.comparison.expectedPp > 0);
+  assert.equal(baseline.current.state, "available");
+
+  const database = openLocalIndexStore(indexFile);
+  try {
+    database.prepare("INSERT INTO source_diagnostic(source_id,code,count) SELECT id,?,1 FROM source")
+      .run("sshLegacyOverlapHeld");
+  } finally { database.close(); }
+
+  const result = readLocalIndexWorkload(input);
+  assert.equal(result.comparison.coverage, "partial");
+  assert.equal(result.comparison.expectedPp, null);
+  assert.equal(result.comparison.actualPp, baseline.comparison.actualPp);
+  assert.equal(result.current.state, "unknown");
+  assert.equal(result.allowance.remainingPercent, baseline.allowance.remainingPercent);
+});
+
 function comparableWorkload(value){
   const copy=structuredClone(value);
   copy.pricingDetails?.records?.sort((left,right)=>
@@ -336,6 +368,33 @@ test("quota evidence uses only recorded direct scoped reads and never returns ac
   }finally{w.cleanup();}
 });
 
+test("quota history budget applies only to records within the requested lookback", async t => {
+  const w = createWorkspace({ files: 1, events: 1 });
+  t.after(() => w.cleanup());
+  const stateFile = join(w.state, "bounded-quota-history.sqlite");
+  const observedAt = new Date(at).toISOString();
+  const oldAt = at - 86_400_000;
+  const oldObservedAt = new Date(oldAt).toISOString();
+  const record = {
+    kind: "codex_quota_snapshot", observedAt, source: "app_server_read",
+    accountScope: { status: "available", scopeId: "synthetic-account" },
+    windows: [{ limitId: "codex", slot: "secondary", planType: "pro", usedPercent: 51,
+      windowDurationMins: 10080, resetsAt: (at + 7 * 86_400_000) / 1000 }],
+  };
+  await commitLocalCollectorState({ stateFile, checkpoint: {}, records: [record], clock: () => at });
+  const database = new DatabaseSync(stateFile);
+  try {
+    database.prepare(`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<100000)
+      INSERT INTO records (event_key,record_digest,kind,observed_at,observed_at_ms,record_json,inserted_at)
+      SELECT 'synthetic-'||x,?,'codex_quota_snapshot',?,?,?,? FROM n`).run(
+      "a".repeat(64), oldObservedAt, oldAt, JSON.stringify({ ...record, observedAt: oldObservedAt }), oldObservedAt,
+    );
+  } finally { database.close(); }
+  const evidence = await readWorkloadQuotaEvidence({ stateFile, fromMs: at, nowMs: at });
+  assert.equal(evidence.observations.length, 1);
+  assert.equal(evidence.observations[0].usedPercent, 51);
+});
+
 test("malformed saved reset evidence fails explicitly and a missing file is not a fabricated zero",async()=>{
   const w=createWorkspace({files:1,events:1}),stateFile=join(w.state,"invalid-evidence.sqlite");
   try{
@@ -410,7 +469,7 @@ test('reader preserves orphan receipts without extending work into later same-se
       work:db.prepare('SELECT * FROM work_lifecycle_fact ORDER BY source_offset').all(),
       usage:db.prepare('SELECT * FROM usage_event ORDER BY source_offset').all()};}finally{db.close();}};
     const before=facts(),v=readLocalIndexWorkload({indexFile,nowMs:end,timeZone:'UTC'});
-    assert.equal(v.policyVersion,'task-workload-v18');assert.equal(v.coverage.workMs,5*M);
+    assert.equal(v.policyVersion,'task-workload-v20');assert.equal(v.coverage.workMs,5*M);
     assert.equal(v.coverage.estimationPp,0);assert.equal(v.segmentation.plans[0].observedPp,2);
     assert.equal(v.daily.reduce((s,d)=>s+d.light+d.medium+d.heavy+d.unclassified,0),2);
     assert.ok(v.errors.some(e=>e.code==='work_boundary_incomplete'));

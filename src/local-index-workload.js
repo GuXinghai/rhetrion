@@ -39,6 +39,7 @@ export async function readWorkloadQuotaEvidence({stateFile,fromMs,nowMs,historyF
   let scope=null,continuityThroughMs=null,count=0,lastIdentity=null,epoch=0;
   const historyQuota=[],scopedResetEvents=[],comparisonQuota=[];
   const result=await forEachLocalCollectorRecord({stateFile,kinds:["codex_quota_snapshot"],orderBy:"observed_at",
+    observedAtRange:[Math.min(fromMs,historyFromMs),nowMs],
     onRecord:async (record,{recordId})=>{
       if(++count>100_000)throw Object.assign(new Error("quota_history_too_large"),{code:"quota_history_too_large"});
       if(count%256===0)await setImmediate();
@@ -460,6 +461,10 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
       // Legacy whole-source quarantine bounds describe removed usage only;
       // they cannot bound omitted lifecycle or unseen events.
       const unknownGap=usageGaps.some(g=>g.confidence!=='exact'||g.event_lower_ms===null||g.event_upper_ms===null);
+      // Withheld or malformed SSH usage has no verified time bounds.
+      const heldSshOverlap = database.prepare(
+        "SELECT 1 FROM source_diagnostic WHERE code IN ('sshLegacyOverlapHeld','sshMalformedUsageRecords') AND count>0 LIMIT 1").get();
+      const unknownUsageExtent = unknownGap || heldSshOverlap !== undefined;
       // A retained comparison may begin before this display's usage lookback.
       // Check its complete dated span separately without replaying older usage
       // or treating missing quota history as proof of account continuity.
@@ -469,8 +474,8 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
           WHERE repair_status IN ('open','queued') AND confidence='exact'
             AND event_upper_ms>? AND event_lower_ms<=? LIMIT 1`).get(retainedFrom,retainedThrough)!==undefined);
       const state=analyzeWorkload({nowMs,events,usage,quota,estimationPlanType:plan,capacity:cap,capacityHistory:validHistory,liveSinceMs:comparisonFrom,sourceFresh,timeZone,
-        usageCoverageFromMs:unknownGap?Math.max(evidenceFrom,nowMs):evidenceFrom,
-        usageGaps:unknownGap?[]:usageGaps.map(g=>({lowerMs:Math.max(0,g.event_lower_ms),upperMs:Math.max(0,g.event_upper_ms)})),quotaResetEvents:scoped
+        usageCoverageFromMs:unknownUsageExtent?Math.max(evidenceFrom,nowMs):evidenceFrom,
+        usageGaps:unknownUsageExtent?[]:usageGaps.map(g=>({lowerMs:Math.max(0,g.event_lower_ms),upperMs:Math.max(0,g.event_upper_ms)})),quotaResetEvents:scoped
           ?(context?.scopedResetEvents??[]).filter(x=>x.token===accountScopeToken).map(x=>x.event)
           :quotaEvidence?.historyResetEvents??quotaEvidence?.resetEvents??[],
         comparisonCapacityUsd,comparisonBaseline,comparisonAccountKey:scoped?quota.at(-1)?.accountKey??null:null,
@@ -479,13 +484,13 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
         comparisonContinuityThroughMs:scoped?null:quotaEvidence?.continuityThroughMs??null,
         comparisonEvidenceError:quotaEvidence?.errorCode??null});
       if(usageGaps.length||retainedUsageGap){state.errors.push({code:'integrity_gap',stage:'index'});state.status='partial';}
-      const heldSshOverlap = database.prepare(
-        "SELECT 1 FROM source_diagnostic WHERE code='sshLegacyOverlapHeld' AND count>0 LIMIT 1").get();
       if (heldSshOverlap) {
         if (!state.errors.some(error => error.code === "workload_history_incomplete")) {
           state.errors.push({ code: "workload_history_incomplete", stage: "index" });
         }
         state.status = "partial";
+        if (state.comparison.coverage === "complete") state.comparison.coverage = "partial";
+        state.comparison.expectedPp = null;
       }
       let capture;
       try{capture=readRuntimeModelEvidenceStatus(database);}catch{capture={status:'failed',errorCode:'runtime_evidence_checkpoint_invalid'};}
@@ -496,7 +501,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
         // only the already confirmed dated comparison; never join its baseline
         // to the new live point or price an unobserved span as zero usage.
         state.comparison={...structuredClone(retainedComparison),coverage:'partial'};
-        if(retainedUsageGap){
+        if(retainedUsageGap||heldSshOverlap){
           state.comparison.expectedPp=null;
         }
         state.status='stale';

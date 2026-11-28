@@ -401,7 +401,7 @@ source cursor are provisional; recovery and source replacement remove them with
 the other affected facts. Work includes tools and necessary waiting, and parallel
 intervals count once. Inference performance timing remains independent.
 
-Workload policy `task-workload-v18` projects, rather than rewrites, these facts.
+Workload policy `task-workload-v20` projects, rather than rewrites, these facts.
 SSH rollout sources project content-free task starts, completions and aborts.
 An older SSH source backfills the already committed prefix with a bounded
 work-only cursor so neither usage receipts nor quota deltas are replayed.
@@ -601,6 +601,10 @@ interval reports `comparison_reset_gap`. Confirmed subtotals are retained, not
 cleared. A confirmed reset permits subsequent new-cycle pairs even when the
 boundary itself has a gap; ambiguous pairing stops until a confirmed reset.
 Missing prices retain the known priced subtotal and remain explicit errors.
+Reversed or unbounded task endings exclude overlapping work-time samples.
+Undated withheld or malformed SSH usage withholds usage-dependent estimates
+and comparisons while retaining independently observed quota movement. Quota
+history applies the record budget after filtering by the indexed date range.
 `comparison.coverage` is `complete`, `partial` or `unavailable`, and
 `confirmedThrough` identifies the last confirmed pair. The comparison title
 includes a small startup timestamp. The owner removed the separate startup and

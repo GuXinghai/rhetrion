@@ -422,6 +422,28 @@ test("parallel parent and children count once; inter-task breaks are excluded",(
   assert.deepEqual(unionWorkIntervals([{startMs:0,endMs:10*M},{startMs:5*M,endMs:15*M},{startMs:45*M,endMs:50*M}],0,60*M),
     [{startMs:0,endMs:15*M},{startMs:45*M,endMs:50*M}]);
 });
+test("unusable task endings withhold only work samples they can affect", () => {
+  const observed = {
+    nowMs,
+    events: [event("start", nowMs - 60 * M), event("complete", nowMs - 30 * M)],
+    quota: [planQuota(60, 20, "pro"), planQuota(0, 30, "pro")],
+    usage: [{ atMs: nowMs - 40 * M, session: "session", usd: 1, priced: true }],
+  };
+  const project = extra => analyzeWorkload({ ...observed, events: [...observed.events, ...extra] });
+  assert.equal(project([]).coverage.actualWorkMs, 30 * M);
+  for (const invalid of [
+    [event("complete", nowMs - 25 * M, { key: "reversed" }), event("start", nowMs - 5 * M, { key: "reversed" })],
+    [event("abort", nowMs - 5 * M, { key: "missing-start" })],
+  ]) {
+    const result = project(invalid);
+    assert.equal(result.coverage.actualWorkMs, 0);
+    assert.equal(result.workHours.at(-1).hours, null);
+    assert.ok(result.errors.some(row => row.code === "work_boundary_conflict"));
+  }
+  const outside = [event("complete", nowMs - 80 * M, { key: "outside" }), event("start", nowMs - 70 * M, { key: "outside" })];
+  assert.equal(project(outside).coverage.actualWorkMs, 30 * M);
+});
+
 test("provider task duration recovers a missing start independently of inference timing",()=>{
   const result=taskWorkIntervals([event("complete",nowMs,{durationMs:10*M})],{nowMs});
   assert.equal(result.intervals[0].startMs,nowMs-10*M);

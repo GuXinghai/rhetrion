@@ -61,7 +61,7 @@ They remain private iteration/publication metadata, including worker transport,
 and never enter dashboard DTOs. Current quota publication is independent of
 history generation; the overview balance uses the independently published weekly
 `codex` window. A new balance invalidates previously computed remaining-hour
-outputs until analysis recomputes them. `task-workload-v18` retains recovery
+outputs until analysis recomputes them. `task-workload-v20` retains recovery
 stages and applies proven inclusive usage-gap ranges only to intersecting
 receipt windows. Unknown or legacy whole-source gap extents remain unavailable;
 missing usage cannot produce zero expected consumption. This is an analysis

@@ -1027,12 +1027,16 @@ export async function forEachLocalCollectorRecord({
   onRecord,
   orderBy = "record_id",
   kinds = null,
+  observedAtRange = null,
 } = {}) {
   if (typeof onRecord !== "function"
       || !["record_id", "observed_at"].includes(orderBy)
       || (kinds !== null && (!Array.isArray(kinds)
-        || kinds.some((kind) => typeof kind !== "string" || kind.length < 1)))) {
-    throw new TypeError("Local collector record callback must be a function");
+        || kinds.some((kind) => typeof kind !== "string" || kind.length < 1)))
+      || (observedAtRange !== null && (!Array.isArray(observedAtRange) || observedAtRange.length !== 2
+        || !Number.isSafeInteger(observedAtRange[0]) || !Number.isSafeInteger(observedAtRange[1])
+        || observedAtRange[0] > observedAtRange[1]))) {
+    throw new TypeError("Local collector record scan options are invalid");
   }
   const metadata = await assertSafeStateFile(stateFile, { allowMissing: true });
   if (metadata === null) return { status: "missing", recordCount: 0 };
@@ -1044,16 +1048,17 @@ export async function forEachLocalCollectorRecord({
     if (selectedKinds?.length === 0) {
       return { status: "available", recordCount: 0 };
     }
-    const where = selectedKinds === null
-      ? ""
-      : ` WHERE kind IN (${selectedKinds.map(() => "?").join(", ")})`;
+    const filters = [];
+    if (selectedKinds !== null) filters.push(`kind IN (${selectedKinds.map(() => "?").join(", ")})`);
+    if (observedAtRange !== null) filters.push("observed_at_ms BETWEEN ? AND ?");
+    const where = filters.length ? ` WHERE ${filters.join(" AND ")}` : "";
     const order = orderBy === "observed_at"
       ? " ORDER BY observed_at_ms ASC, record_id ASC"
       : " ORDER BY record_id ASC";
     const statement = database.prepare(
       `SELECT record_id, record_json FROM records${where}${order}`,
     );
-    for (const row of statement.iterate(...(selectedKinds ?? []))) {
+    for (const row of statement.iterate(...(selectedKinds ?? []), ...(observedAtRange ?? []))) {
       let record;
       try {
         record = JSON.parse(row.record_json);
