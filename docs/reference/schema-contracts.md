@@ -240,6 +240,10 @@ admits schemas 12 and 13, preserves the predecessor, and verifies the copied
 observations, cursor state and projection. Ordinary startup performs no schema
 transition. Older writers refuse the successor schema.
 
+Local dashboard buckets qualify each TPS and TTFT measurement against the
+snapshot bounds before aggregation. An out-of-range measurement is omitted
+from its metric while the turn count and other qualified measurements remain.
+
 SQLite error 776 can invoke the separate native hot-journal recovery capability.
 It holds exclusive original main and journal byte locks, recovers a bounded
 protected copy and verifies schema, key, parser and integrity before restoring

@@ -151,6 +151,44 @@ test('invalid or missing tool-free evidence does not invent throughput or alter 
   assert.deepEqual(fallback.speed[0].points, []);
   assert.deepEqual(fallback.toolFree, []);
 });
+
+test('an excessive response rate cannot reject another bin or contaminate a shared bin', () => {
+  for (const outlierAt of [NOW, NOW - DAY]) {
+    const result = modelPerformanceProjection([
+      row({ sample_tokens: 20 }),
+      row({ at: outlierAt, sample_tokens: 1_000_001, sample_duration: 1 }),
+    ], { period: '7', now: NOW });
+    assert.ok(isModelPerformanceSnapshot(result));
+    const model = result.models[0];
+    assert.equal(model.turns, 2);
+    assert.equal(model.ttftTurns, 2);
+    assert.equal(model.timedResponses, 1);
+    assert.equal(model.speedTurns, 1);
+    assert.deepEqual(model.speed[0].points.map(({ n, median, mean }) => [n, median, mean]), [[1, 20, 20]]);
+  }
+});
+
+test('per-metric limits include the exact boundary and keep a qualified speed fallback', () => {
+  const duration = 9_007_199_254;
+  const tokensAtLimit = duration * 1_000_000;
+  const result = modelPerformanceProjection([
+    row({ sample_tokens: tokensAtLimit, sample_duration: duration, ttft: 1_000_000_000_000 }),
+    row({ sample_tokens: tokensAtLimit + 1, sample_duration: duration, ttft: 1_000_000_000_001,
+      tool_free_tokens: 800, tool_free_duration: 2000 }),
+    row({ sample_method: null, ttft: 0, tool_free_tokens: 1_000_001, tool_free_duration: 1 }),
+  ], { now: NOW });
+  assert.ok(isModelPerformanceSnapshot(result));
+  const model = result.models[0];
+  assert.equal(model.turns, 3);
+  assert.equal(model.speedTurns, 2);
+  assert.equal(model.timedResponses, 1);
+  assert.equal(model.toolFreeTurns, 1);
+  assert.equal(model.toolFree[0].median, 400);
+  assert.equal(model.speed[0].points[0].mean, (1_000_000_000 + 400) / 2);
+  assert.equal(model.ttftTurns, 2);
+  assert.equal(model.ttft[0].median, 500_000_000);
+});
+
 test('five percentile summary resists extremes without manufacturing missing bins or sparse bands', () => {
   const rows = [1,2,3,4,100000].map(n => row({ ttft: n * 1000 }));
   rows.push(row({ at: NOW - 2 * DAY, ttft: 0 }));

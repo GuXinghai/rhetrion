@@ -1,5 +1,6 @@
 // Pure, bounded projections of diagnostic timing. No accounting totals.
 const DAY = 86_400_000;
+const MAX_MEASUREMENT = 1_000_000_000; // Upper bound of the timing snapshot in display units.
 const SPEED_MODES = ['standard', 'fast', 'ultrafast'];
 const LABELS = new Map([
   ['gpt-6.2-astra', 'GPT-6.2 Astra'],
@@ -15,6 +16,11 @@ const LABELS = new Map([
 ]);
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const positive = n => count(n) && n > 0;
+function tokensPerSecond(tokens, milliseconds) {
+  // Compare before dividing so rounding cannot admit a value above the cap.
+  if (!positive(tokens) || !positive(milliseconds) || tokens > milliseconds * (MAX_MEASUREMENT / 1000)) return null;
+  return tokens / milliseconds * 1000;
+}
 const progress = value => value === null || value !== null && typeof value === 'object'
   && !Array.isArray(value) && Object.keys(value).length === 2
   && Object.hasOwn(value, 'checked') && Object.hasOwn(value, 'total')
@@ -70,19 +76,22 @@ export function modelPerformanceProjection(rows, { period = 'all', speedMode = '
       speed: new Map(), latency: new Map(), toolFree: new Map() });
     const m = groups.get(r.model), at = Math.floor((r.at - anchor) / size) * size + anchor;
     m.turns++;
-    if (['receipt', 'legacy'].includes(r.sample_method) && positive(r.sample_tokens)
-      && positive(r.sample_duration) && positive(r.sample_responses)
-      && count(r.sample_total_responses) && r.sample_responses <= r.sample_total_responses) {
-      m.speedTurns++; m.timedResponses += r.sample_responses;
-      add(m.speed, at, r.sample_tokens * 1000 / r.sample_duration);
-    } else if (positive(r.tool_free_tokens) && positive(r.tool_free_duration)) {
-      // Prefer response timing; use full-turn throughput only as a fallback.
-      // Each turn contributes once, before computing the combined percentiles.
-      const value = r.tool_free_tokens * 1000 / r.tool_free_duration;
-      m.speedTurns++; m.toolFreeTurns++;
-      add(m.speed, at, value); add(m.toolFree, at, value);
+    const responseRate = ['receipt', 'legacy'].includes(r.sample_method) && positive(r.sample_responses)
+      && count(r.sample_total_responses) && r.sample_responses <= r.sample_total_responses
+      ? tokensPerSecond(r.sample_tokens, r.sample_duration) : null;
+    // Each turn contributes one qualified speed. Full-turn timing can cover
+    // a turn whose response timing cannot be published.
+    const speed = responseRate ?? tokensPerSecond(r.tool_free_tokens, r.tool_free_duration);
+    if (speed !== null) {
+      m.speedTurns++;
+      add(m.speed, at, speed);
+      if (responseRate !== null) m.timedResponses += r.sample_responses;
+      else { m.toolFreeTurns++; add(m.toolFree, at, speed); }
     }
-    if (count(r.ttft)) { m.ttftTurns++; add(m.latency, at, r.ttft / 1000); }
+    if (count(r.ttft) && r.ttft <= MAX_MEASUREMENT * 1000) {
+      m.ttftTurns++;
+      add(m.latency, at, r.ttft / 1000);
+    }
   }
   return { schemaVersion: 6, method: 5, status: 'ready', collecting: false, stale: false,
     updatedAt: new Date(now).toISOString(), period, speedMode, excludedUnknownTurns, interval, start, end, historyProgress,
