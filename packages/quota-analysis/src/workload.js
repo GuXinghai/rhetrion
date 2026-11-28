@@ -127,7 +127,7 @@ export function taskWorkIntervals(events, { nowMs, liveSinceMs = nowMs, sourceFr
         // A reversed pair has two observed bounds. With no recoverable start,
         // there is no proof that any earlier work sample is independent.
         const bound = finite(startMs) ? startMs : 0;
-        conflictIntervals.push({ startMs: Math.max(0, Math.min(bound, end.atMs)), endMs: Math.max(bound, end.atMs) });
+        incomplete.push({ startMs: Math.max(0, Math.min(bound, end.atMs)), endMs: Math.max(bound, end.atMs) });
         continue;
       }
       // Work is the observed task interval, including tools and waiting.
