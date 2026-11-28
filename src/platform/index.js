@@ -189,7 +189,8 @@ export {
 export { createWorkUsageProjectResolver, createCodexWorkUsageProjectResolver, normalizeWorkUsageRepositoryOrigin } from "./work-usage-projects.js";
 export { readCodexLocalProjectMemberships } from "./local-codex-projects.js";
 
-export { openTimingStore, ingestTimingFile, ingestSshTimingSource, timingReport, readTimingRows } from './inference-timing-store.js';
+export { openTimingStore, ingestTimingFile, ingestSshTimingSource, timingReport, readTimingRows,
+  readTimingProjectionState } from './inference-timing-store.js';
 export { TIMING_STORE_SCHEMA_VERSIONS } from './inference-timing-store.js';
 export { forEachRolloutLine, ROLLOUT_LINE_BYTES } from './rollout-line-reader.js';
 export { readCodexRuntimeLogBatch } from './codex-runtime-log-reader.js';

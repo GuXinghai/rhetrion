@@ -31,6 +31,7 @@ export const MODEL_PERFORMANCE_DIAGNOSTICS = Object.freeze([
   'timing_snapshot_scope_mismatch',
   'timing_history_unavailable', 'timing_source_recovery_failed',
   'timing_source_decode_failed', 'timing_source_read_failed', 'timing_source_limit', 'timing_source_unsupported',
+  'timing_window_limit',
 ]);
 export const MODEL_PERFORMANCE_SPEED_MODES = Object.freeze(['standard', 'fast', 'ultrafast']);
 // Retain at most one roster's worth of exact windows across concurrent readers.

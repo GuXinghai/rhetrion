@@ -155,8 +155,8 @@ function parse(rows, saved = null) {
   return { result, parser };
 }
 
-function rowFor(rows) {
-  const result = parse(rows).result;
+function rowFor(rows, saved = null) {
+  const result = parse(rows, saved).result;
   assert.equal(result.length, 1);
   return result[0];
 }
@@ -549,6 +549,46 @@ test('per-turn mode override survives restart before task start and replay after
   const replayed = parse(reordered.slice(3), split.parser.state()).result[0];
   assert.equal(replayed.speed_mode, 'fast');
   assert.equal(replayed.speed_mode_source, 'turn_context_service_tier');
+});
+
+test('context-only speed and timing stay invariant across checkpoints on either side of task start', () => {
+  for (const reordered of [false, true]) {
+    for (const laterTier of [undefined, 'priority', 'standard']) {
+      const rows = performanceFixture({ includeSetting: false, contextServiceTier: 'priority' });
+      if (reordered) [rows[1], rows[2]] = [rows[2], rows[1]];
+      if (laterTier) rows.splice(3, 0, context(1, 'synthetic-turn', 'gpt-6-astra', laterTier));
+      const evidence = row => [row.speed_mode, row.speed_mode_source, row.sample_tokens, row.sample_duration, row.ttft];
+      const cold = evidence(rowFor(rows));
+      assert.equal(cold[0], laterTier === 'standard' ? 'mixed' : 'fast');
+      for (let split = 1; split < rows.length; split++) {
+        const before = parse(rows.slice(0, split));
+        const saved = JSON.parse(JSON.stringify(before.parser.state()));
+        assert.deepEqual(evidence(rowFor(rows.slice(split), saved)), cold, `boundary ${split}`);
+      }
+    }
+  }
+});
+
+test('empty thread history cannot promote a missing, corrupt or late context mode', () => {
+  const rows = performanceFixture({ includeSetting: false, contextServiceTier: 'priority' });
+  const original = parse(rows.slice(0, 3)).parser.state();
+  const [turnId] = Object.keys(original.turns);
+  const legacy = structuredClone(original);
+  delete legacy.turns[turnId].contextModeAt;
+  assert.equal(rowFor(rows.slice(3), legacy).speed_mode, 'fast', 'older state contains the exact boundary context');
+  for (const mutate of [
+    saved => { delete saved.contextHistory[turnId]; },
+    saved => { saved.turns[turnId].contextModeAt++; },
+    saved => { saved.contextHistory[turnId].modeInvalid = true; },
+    saved => { saved.contextHistory[turnId].at++; delete saved.turns[turnId].contextModeAt; },
+    saved => { delete saved.tier; },
+  ]) {
+    const saved = structuredClone(original);
+    mutate(saved);
+    const resumed = rowFor(rows.slice(3), saved);
+    assert.equal(resumed.speed_mode, 'unknown');
+    assert.equal(resumed.speed_mode_source, 'unobserved');
+  }
 });
 
 test('pre-extension saved turns resume old timing fields but cannot invent full-turn proof', () => {

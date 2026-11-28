@@ -511,6 +511,12 @@ async function ingestCompressedTimingFile(store, path, { sourceKey, old, maxByte
   }
 }
 
+export function readTimingProjectionState(store, supplement = null) {
+  const sources = sourceFacts(store.db).map(source => ({ ...source, role: 'primary' }));
+  if (supplement) sources.push(...sourceFacts(supplement.db).map(source => ({ ...source, role: 'supplement' })));
+  return { revision: revisionToken(store.db, supplement), sources };
+}
+
 function timingSupplementLookup(primary, supplement, samples) {
   const hex = key => Buffer.from(key).toString('hex');
   const active = [primary.db, supplement.db].filter(db => db.prepare('SELECT 1 FROM timing_turn_alias LIMIT 1').get());
@@ -545,7 +551,7 @@ function timingSupplementLookup(primary, supplement, samples) {
   };
 }
 
-export function readTimingRows(store, { supplement = null, withRevision = false, day } = {}) {
+export function readTimingRows(store, { supplement = null, withRevision = false, day, range = null } = {}) {
   // Bound daily sharing reads before materializing rows. The all-history
   // dashboard/export limit must not make a small day unavailable merely
   // because retained history outside that day exceeds the export ceiling.
@@ -556,6 +562,11 @@ export function readTimingRows(store, { supplement = null, withRevision = false,
     safe(Number.isSafeInteger(start) && start >= 0
       && new Date(start).toISOString().slice(0, 10) === day, 'invalid_day');
     window = [start, start + 86_400_000 - 1];
+  }
+  if (range !== null) {
+    safe(window === null && Array.isArray(range) && range.length === 2
+      && range.every(at => Number.isSafeInteger(at) && at >= 0) && range[0] <= range[1], 'invalid_window');
+    window = range;
   }
   // Correlation handles remain local. Only joined numeric observations leave
   // this owner; a supplemental scan cannot add turns or replace old metrics.
@@ -595,9 +606,7 @@ export function readTimingRows(store, { supplement = null, withRevision = false,
     return row;
   });
   if (!withRevision) return result;
-  const sources = sourceFacts(store.db).map(source => ({ ...source, role: 'primary' }));
-  if (supplement) sources.push(...sourceFacts(supplement.db).map(source => ({ ...source, role: 'supplement' })));
-  return { rows: result, revision: revisionToken(store.db, supplement), sources };
+  return { rows: result, ...readTimingProjectionState(store, supplement) };
 }
 
 export function timingReport(store) {

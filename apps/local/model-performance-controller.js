@@ -20,6 +20,8 @@ export function createModelPerformanceController({ directory, codexHome,
     throw new TypeError('snapshotWriteIntervalMs must be a positive integer');
   const notify = status => { try { Promise.resolve(onSettled(status)).catch(() => {}); } catch {} };
   const cache = new Map(), settled = new Map(), windows = new Map();
+  const limited = new Set();
+  const baseKeys = new Set(PERIODS.flatMap(period => SPEED_MODES.map(mode => modelPerformanceSnapshotKey(period, mode))));
   const diagnostics = new Set();
   const onDiagnostic = code => { if (MODEL_PERFORMANCE_DIAGNOSTICS.includes(code)) diagnostics.add(code); };
   const store = snapshotStoreFactory({ directory, codexHome, now: snapshotNow, onDiagnostic });
@@ -38,7 +40,7 @@ export function createModelPerformanceController({ directory, codexHome,
     // A replay can remove a previously emitted turn or invalidate its timing.
     // Do not serve the old settled projection while the worker rebuilds; the
     // next validated snapshot repopulates both caches.
-    settled.clear(); cache.clear(); revision++; savedRevision = -1;
+    settled.clear(); cache.clear(); limited.clear(); revision++; savedRevision = -1;
     return true;
   }
   const empty = (period, speedMode, status) => ({ schemaVersion: 6, method: 5, status, collecting: false, stale: false,
@@ -167,13 +169,28 @@ export function createModelPerformanceController({ directory, codexHome,
           const entries = message.values.map(readModelPerformanceSnapshotEntry);
           if (entries.some(value => value === null)
               || new Set(entries.map(value => value.key)).size !== entries.length) { fail('timing_projection_failed'); return; }
+          const windowLimits = message.limited ?? [];
+          if (!Array.isArray(windowLimits) || windowLimits.length + entries.length > MAX_WINDOWS + baseKeys.size
+              || windowLimits.some(key => typeof key !== 'string'
+                || !/^(?:1|7|30|all):(?:standard|fast|ultrafast)(?::\d{1,16})?$/u.test(key))
+              || new Set([...windowLimits, ...entries.map(value => value.key)]).size !== windowLimits.length + entries.length) {
+            fail('timing_projection_failed'); return;
+          }
           diagnostics.delete('timing_worker_failed');
           let changed = false;
           let visibleChanged = false;
+          for (const key of windowLimits) {
+            if (!baseKeys.has(key) && !windows.has(key)) continue;
+            if (!limited.has(key)) visibleChanged = true;
+            limited.add(key);
+            cache.delete(key);
+            if (settled.delete(key)) { changed = true; }
+          }
           for (const { key, snapshot: value } of entries) {
             // A late projection for an evicted window cannot resurrect it or
             // replace the requested period's independently keyed snapshot.
             if (key !== modelPerformanceSnapshotKey(value.period, value.speedMode) && !windows.has(key)) continue;
+            if (limited.delete(key)) visibleChanged = true;
             const priorVisible = cache.get(key);
             const previous = settled.get(key);
             const before = priorVisible && [priorVisible.status, priorVisible.collecting, priorVisible.stale, priorVisible.historyProgress];
@@ -205,7 +222,11 @@ export function createModelPerformanceController({ directory, codexHome,
     } catch { fail(); }
   }
   return {
-    diagnostics: () => [...diagnostics],
+    diagnostics: (period, { endAt, speedMode = 'standard' } = {}) => {
+      const key = modelPerformanceSnapshotKey(period, speedMode);
+      return [...diagnostics, ...(limited.has(endAt === undefined ? key : `${key}:${Date.parse(endAt)}`)
+        ? ['timing_window_limit'] : [])];
+    },
     sourceDiagnostics: () => sourceDiagnostics.map(row => ({ ...row })),
     async read(period, { endAt, speedMode = 'standard' } = {}) {
       if (!PERIODS.includes(period)) throw new Error('invalid_timing_period');
@@ -224,14 +245,14 @@ export function createModelPerformanceController({ directory, codexHome,
         windows.set(key, { period, speedMode, end, requestKey: key });
         while (windows.size > MAX_WINDOWS) {
           const oldest = windows.keys().next().value;
-          windows.delete(oldest); cache.delete(oldest);
+          windows.delete(oldest); cache.delete(oldest); limited.delete(oldest);
           if (settled.delete(oldest)) revision++;
         }
         worker?.postMessage({ type: 'window', period, speedMode, end, requestKey: key });
       }
       start();
       scheduleIdleStop();
-      return cache.get(key) ?? fallback(failedAt ? 'unavailable' : 'loading');
+      return cache.get(key) ?? fallback(failedAt || limited.has(key) ? 'unavailable' : 'loading');
     },
     async close() {
       closed = true;

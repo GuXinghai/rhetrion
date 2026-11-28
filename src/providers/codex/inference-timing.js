@@ -4,7 +4,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { isCodexApiSession } from './tier-normalization.js';
 
 export const METHOD = 2;
-export const INFERENCE_TIMING_PARSER_VERSION = 24;
+export const INFERENCE_TIMING_PARSER_VERSION = 25;
 export const MAX_STATE_BYTES = 128 * 1024;
 const MAX_TIER_EVENTS = 512;
 const MAX_CONTEXT_HISTORY = 512;
@@ -207,6 +207,16 @@ function modeForTurn(turn) {
   return { speed_mode: turn.mode, speed_mode_source: turn.modeSource };
 }
 
+function savedBoundaryMode(turn, context) {
+  if (!integer(turn.start) || turn.modeSource !== 'turn_context_service_tier' || !MODES.has(turn.mode)
+      || !context?.modeOverride || context.invalid || context.modeInvalid || context.at < turn.start) return false;
+  const repeatsBoundaryMode = context.mode === turn.mode && context.modeSource === turn.modeSource;
+  // New checkpoints retain the start timestamp even when later context
+  // records replace the most recent per-turn declaration.
+  return turn.contextModeAt === turn.start && (repeatsBoundaryMode || turn.modeMixed)
+    || turn.contextModeAt === undefined && context.at === turn.start && repeatsBoundaryMode;
+}
+
 export function createParser(key, saved, onTurn, {
   toolFree = false, boundSshSource = false, legacyLocalKeys = false,
 } = {}) {
@@ -251,13 +261,12 @@ export function createParser(key, saved, onTurn, {
     }
   }
   if (s.tier.timeline.length === 0) {
-    // An observed mode on an active turn requires its declaration timeline.
-    // Keep fresh and explicitly unobserved turns as unknown without turning
-    // an empty, valid initial state into a global failure.
-    for (const turn of Object.values(s.turns)) {
+    // A mode needs a thread declaration or same-turn context at task start.
+    for (const [turnId, turn] of Object.entries(s.turns)) {
       if (!turn || typeof turn !== 'object') continue;
       if ((turn.mode !== 'unknown' || turn.modeMixed
-          || turn.modeSource !== 'unobserved') && !turn.modeInvalid) {
+          || turn.modeSource !== 'unobserved') && !turn.modeInvalid
+          && (s.contextHistoryInvalid || !savedBoundaryMode(turn, s.contextHistory[turnId]))) {
         turn.modeInvalid = true;
       }
     }
@@ -317,6 +326,7 @@ export function createParser(key, saved, onTurn, {
     }
     turn.mode = evidence.mode;
     turn.modeSource = evidence.modeSource;
+    if (evidence.modeSource === 'turn_context_service_tier') turn.contextModeAt = at;
   }
   function recordTurnContext(payload, at, turnId) {
     const hasModel = Object.hasOwn(payload, 'model');
@@ -643,6 +653,7 @@ export function createParser(key, saved, onTurn, {
       s.turns[tid] = { start: at, model: startModel, effort: startEffort, mixed: false,
         modelObserved: modelKnownAtStart, stableModel: modelKnownAtStart ? startModel : null, modelStable: true,
         mode: mode.mode, modeSource: mode.source, modeMixed: false, modeInvalid: mode.invalid,
+        ...(mode.source === 'turn_context_service_tier' ? { contextModeAt: at } : {}),
         boundaryInvalid: false, turnDurationProof: true,
         forkContextObserved: s.ownedFork && modelKnownAtStart,
         attributionInvalid: !modelKnownAtStart && (s.contextHistoryInvalid || context?.invalid === true),

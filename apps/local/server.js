@@ -1708,7 +1708,7 @@ function createPreparedLocalCompanionServer({
         )) return;
         try {
           const snapshot = await readModelPerformance(period, { speedMode, ...(endAt === null ? {} : { endAt }) });
-          const diagnostics = modelPerformanceController?.diagnostics() ?? [];
+          const diagnostics = modelPerformanceController?.diagnostics(period, { endAt: endAt ?? undefined, speedMode }) ?? [];
           if (diagnostics.length) response.setHeader('X-Usage-Monitor-Performance-Diagnostics', diagnostics.join(','));
           const sourceDetails = modelPerformanceSourceDiagnosticHeader(modelPerformanceController?.sourceDiagnostics() ?? []);
           if (sourceDetails !== null) response.setHeader(MODEL_PERFORMANCE_SOURCE_DIAGNOSTIC_HEADER, sourceDetails);

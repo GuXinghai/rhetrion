@@ -4,10 +4,9 @@ import { basename, dirname, join, resolve, win32 } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { MODEL_PERFORMANCE_MAX_WINDOWS, MODEL_PERFORMANCE_SOURCE_DIAGNOSTICS } from './model-performance-snapshots.js';
-import { openTimingStore, ingestTimingFile, ingestSshTimingSource, readTimingRows, createCompressedTimingReader,
+import { openTimingStore, ingestTimingFile, ingestSshTimingSource, readTimingRows, readTimingProjectionState, createCompressedTimingReader,
   createSshCodexRolloutReader, timingLogicalSourcePath } from '../../src/platform/index.js';
 import { createModelPerformanceContext } from '../../src/application/index.js';
-import { sshRolloutThreadKey } from '../../src/local-index-ssh-identity.js';
 import { REVIEWED_CODEX_MODEL_IDS } from '@app-usagemonitor/codex-catalog';
 
 // The Windows native SQLite guard retains the two nearest parent-directory
@@ -25,7 +24,6 @@ export function modelPerformanceSupplementDirectory({ directory, timingRoot, pla
 
 const PERFORMANCE_DAY = /^\d{4}-\d{2}-\d{2}$/u;
 const PERFORMANCE_PROVIDER = 'openai_codex';
-const ROLLOUT_SESSION = /-(\p{ASCII_Hex_Digit}{8}(?:-\p{ASCII_Hex_Digit}{4}){3}-\p{ASCII_Hex_Digit}{12})(?:_\p{ASCII_Hex_Digit}{8}(?:-\p{ASCII_Hex_Digit}{4}){3}-\p{ASCII_Hex_Digit}{12})?\.jsonl(?:\.zst)?$/iu;
 
 export async function discoverModelPerformanceSources(codexHome, signal = null) {
   const result = new Map(); let entries = 0;
@@ -106,7 +104,6 @@ async function run() {
   let timer, store, supplement, files = null, cursor = 0, discoveryAt = 0, stopped = false, degraded = false, passFailed = false;
   let publishedRevision = null;
   let discoveredDigests = null;
-  let localThreadKeys = [];
   const sshAliases = typeof workerData.sshTargets === 'string'
     ? [...new Set(workerData.sshTargets.split(',').map(alias => alias.trim()))] : [];
   const sshTargets = sshAliases.length <= 2 && win32.isAbsolute(workerData.sshSystemRoot ?? '')
@@ -135,20 +132,16 @@ async function run() {
   });
   let lastPublished = 0, lastCollecting = null;
   function publish(collecting) {
-    let rows, revision, history, sourceFacts;
+    let projectionState;
     try {
-      const result = readTimingRows(store, { supplement, withRevision: true, localThreadKeys });
-      rows = result.rows; revision = result.revision;
-      sourceFacts = result.sources;
-      history = modelPerformanceHistoryState(result.sources, context.parserVersion, discoveredDigests);
+      projectionState = readTimingProjectionState(store, supplement);
     } catch {
       degraded = true; passFailed = true;
       diagnostics.add('timing_store_failed');
-      const result = readTimingRows(store, { withRevision: true, localThreadKeys });
-      rows = result.rows; revision = result.revision;
-      sourceFacts = result.sources;
-      history = modelPerformanceHistoryState(result.sources, context.parserVersion, discoveredDigests);
+      projectionState = readTimingProjectionState(store);
     }
+    const { revision, sources: sourceFacts } = projectionState;
+    const history = modelPerformanceHistoryState(sourceFacts, context.parserVersion, discoveredDigests);
     if (history.unavailable) diagnostics.add('timing_history_unavailable');
     else diagnostics.delete('timing_history_unavailable');
     recoveryDiagnostics = modelPerformanceRecoveryDiagnostics(sourceRecoveryReasons, sourceFacts, discoveredDigests);
@@ -167,16 +160,46 @@ async function run() {
     const now = Date.now();
     lastPublished = now; lastCollecting = collecting; windowsChanged = false;
     stage = 'timing_projection_failed';
-    parentPort.postMessage({ type: 'snapshots', revision,
-      cacheable: files !== null && !collecting && !degraded && history.pending === 0, values: [
-      ...['1', '7', '30', 'all'].flatMap(period => ['standard', 'fast', 'ultrafast'].map(speedMode => ({ period, speedMode, end: now }))), ...windows.values(),
-    ].map(({period, speedMode, end, requestKey}) => ({
-      ...(requestKey ? { requestKey } : {}),
-      ...context.project(rows, { period, speedMode, now: end, rolling: Boolean(requestKey), historyProgress: files === null ? null : {
-        checked: Math.min(cursor, files.length) + sshCursor, total: files.length + sshFiles.length,
-      } }), updatedAt: new Date(now).toISOString(), collecting,
-      stale: degraded || history.pending > 0 || history.unavailable > 0,
-    })) });
+    const groups = new Map();
+    for (const request of [
+      ...['1', '7', '30', 'all'].flatMap(period => ['standard', 'fast', 'ultrafast']
+        .map(speedMode => ({ period, speedMode, end: now }))), ...windows.values(),
+    ]) {
+      const start = context.windowStart(request.period, request.end, Boolean(request.requestKey));
+      const key = `${start}:${request.end}`;
+      if (!groups.has(key)) groups.set(key, { range: [start, request.end], requests: [] });
+      groups.get(key).requests.push(request);
+    }
+    const values = [], limited = [];
+    for (const { range, requests } of groups.values()) {
+      let rows;
+      try {
+        rows = readTimingRows(store, { range, supplement });
+      } catch (error) {
+        if (error.message !== 'export_limit' && !supplement) throw error;
+        try {
+          if (!supplement) throw error;
+          rows = readTimingRows(store, { range });
+          degraded = true; passFailed = true;
+          diagnostics.add('timing_store_failed');
+        } catch (fallbackError) {
+          if (fallbackError.message !== 'export_limit') throw fallbackError;
+          limited.push(...requests.map(({ requestKey, period, speedMode }) => requestKey ?? `${period}:${speedMode}`));
+          continue;
+        }
+      }
+      for (const { period, speedMode, end, requestKey } of requests) {
+        values.push({
+          ...(requestKey ? { requestKey } : {}),
+          ...context.project(rows, { period, speedMode, now: end, rolling: Boolean(requestKey), historyProgress: files === null ? null : {
+            checked: Math.min(cursor, files.length) + sshCursor, total: files.length + sshFiles.length,
+          } }), updatedAt: new Date(now).toISOString(), collecting,
+          stale: degraded || history.pending > 0 || history.unavailable > 0,
+        });
+      }
+    }
+    parentPort.postMessage({ type: 'snapshots', revision, values, limited,
+      cacheable: files !== null && !collecting && !degraded && history.pending === 0 });
     diagnostics.delete('timing_projection_failed');
     emitDiagnostics();
   }
@@ -210,10 +233,6 @@ async function run() {
         if (files === null || (cursor >= files.length && Date.now() - discoveryAt >= 60_000)) {
           stage = 'timing_scan_failed';
           files = await discoverModelPerformanceSources(workerData.codexHome, abort.signal); cursor = 0; discoveryAt = Date.now(); passFailed = !supplement;
-          localThreadKeys = [...new Set(files.flatMap(file => {
-            const id = ROLLOUT_SESSION.exec(basename(file.path))?.[1];
-            return id ? [sshRolloutThreadKey(id)] : [];
-          }))];
           discoveredDigests = new Set(files.map(file => store.digest(store.key, 'source-path', file.logicalPath)));
           diagnostics.delete('timing_scan_failed');
           if (supplement) diagnostics.delete('timing_store_failed');

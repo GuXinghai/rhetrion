@@ -285,6 +285,21 @@ class BlockedWorker extends EventEmitter {
     queueMicrotask(() => this.emit('exit', 0));
   }
 }
+
+test('a limited all-history worker result leaves a short period ready', async () => {
+  let worker;
+  const controller = createModelPerformanceController({ directory: 'unused', codexHome: 'unused',
+    workerFactory: () => worker = new BlockedWorker() });
+  try {
+    await controller.read('all');
+    const short = modelPerformanceProjection([row()], { period: '1', now: NOW });
+    worker.emit('message', {type:'snapshots', values:[short], limited:['all:standard']});
+    assert.equal((await controller.read('1')).models[0].turns, 1);
+    assert.equal((await controller.read('all')).status, 'unavailable');
+    assert.deepEqual(controller.diagnostics('1'), []);
+    assert.deepEqual(controller.diagnostics('all'), ['timing_window_limit']);
+  } finally { await controller.close(); }
+});
 function deferred() {
   let resolve, reject;
   const promise = new Promise((res, rej) => { resolve = res; reject = rej; });

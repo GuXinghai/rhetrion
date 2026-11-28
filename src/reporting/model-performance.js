@@ -40,21 +40,24 @@ function add(bins, at, value) {
   if (!bins.has(at)) bins.set(at, []);
   bins.get(at).push(value);
 }
+export function modelPerformanceWindowStart(period, now, rolling) {
+  if (period === 'all') return 0;
+  return Math.max(0, rolling || period === '1' ? now - Number(period) * DAY
+    : Math.floor(now / DAY) * DAY - (Number(period) - 1) * DAY);
+}
+
 export function modelPerformanceProjection(rows, { period = 'all', speedMode = 'standard', now = Date.now(), historyProgress = null, rolling = false } = {}) {
   if (!['1', '7', '30', 'all'].includes(period) || !SPEED_MODES.includes(speedMode) || !count(now) || !Array.isArray(rows) || rows.length > 100000
       || !progress(historyProgress) || typeof rolling !== 'boolean')
     throw new Error('invalid_timing_projection');
   const known = rows.filter(r => r && LABELS.has(r.model) && count(r.at) && r.at <= now);
   const selected = known.filter(r => r.speed_mode === speedMode);
-  const windowStart = period === 'all' ? 0
-    : rolling || period === '1' ? Math.max(0, now - Number(period) * DAY)
-    : Math.floor(now / DAY) * DAY - (Number(period) - 1) * DAY;
+  const windowStart = modelPerformanceWindowStart(period, now, rolling);
   const excludedUnknownTurns = known.filter(r => !SPEED_MODES.includes(r.speed_mode)
     && r.at >= windowStart).length;
   const end = now;
   const start = period === 'all' ? (selected.length ? selected.reduce((min, r) => Math.min(min, r.at), now) : null)
-    : rolling || period === '1' ? Math.max(0, now - Number(period) * DAY)
-    : Math.floor(now / DAY) * DAY - (Number(period) - 1) * DAY;
+    : windowStart;
   const interval = period === 'all' && start !== null && end - start > 366 * DAY ? 'week' : 'day';
   const size = interval === 'week' ? 7 * DAY : DAY;
   // Align weeks to Monday UTC; daily bins to midnight UTC.

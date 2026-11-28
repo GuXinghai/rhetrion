@@ -100,11 +100,12 @@ collection keeps its existing discovery and read budgets; recovery does not
 schedule an all-history replay.
 Timing uses physical schemas 14 and 15 with measurement methods 2 and 3. It
 retains separate source observations and publishes one result per logical turn.
-Parser version 24 uses verified local evidence to associate older turn keys.
+Parser version 25 preserves task-start speed mode across parser checkpoints.
+It associates earlier turn keys using verified local evidence.
 Existing 12 and 13 stores require the explicit [protected copy transition](../../docs/decisions/2026-11-29-timing-source-observations.md).
-The local timing schemas are now 10/11 (parser methods 2/3 and parser version 18
-are unchanged); prior 8/9 stores migrate forward without relabeling source
-parser provenance. Older candidates must not be used as writers after migration.
+Each reporting window reads only its own time range before applying the sample
+limit. An over-limit window reports its own failure while shorter windows remain
+available.
 
 ```bash
 USAGE_MONITOR_PORT=8791 node ./apps/local/server.js

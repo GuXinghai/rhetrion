@@ -772,6 +772,8 @@ test('daily reads bound primary and supplemental history before the retained exp
     assert.equal(readTimingRows(store, { day: '2026-09-02' }).length, 1,
       'the UTC upper endpoint belongs only to the next day');
     assert.equal(readTimingRows(store, { day: '2026-09-03' }).length, 0);
+    const recent = readTimingRows(store, { range: [initial.rows[0].at, initial.rows[0].at], supplement: store });
+    assert.deepEqual(recent, initial.rows);
     for (const day of ['2026-02-30', '2026-9-01', '', null, true]) {
       assert.throws(() => readTimingRows(store, { day }), /invalid_day/u);
     }

@@ -507,6 +507,26 @@ test('page preload warms all periods before first visit and remains idempotent',
   controller.destroy();
 });
 
+test('an inactive preload continues to short periods after the all-history window reaches its limit', async () => {
+  const dom = focusHarness();
+  const { calls, client } = performanceClient((period, { onDiagnostics }) => {
+    if (period !== 'all') return periodPayload(period);
+    onDiagnostics(['timing_window_limit', 'timing_history_unavailable']);
+    return periodPayload(period, { status: 'unavailable', models: [] });
+  });
+  const controller = mountModelPerformance({ ...dom, client, t: (key, values) => translate(key, values, 'en-US') });
+  try {
+    await controller.preload();
+    assert.deepEqual(calls.map(call => call.period), ['all', '7', '30']);
+    assert.equal(dom.root.all().some(node => node.id === 'performance-model-panel'), false);
+    dom.find('period-7').listeners.click();
+    assert.ok(dom.root.all().some(node => node.id === 'performance-model-panel'), 'inactive view retains the warmed window');
+    dom.show();
+    await controller.refresh();
+    assert.ok(dom.root.all().some(node => node.id === 'performance-model-panel'));
+  } finally { controller.destroy(); }
+});
+
 test('page preload retries a cold loading response with a bounded retry', async () => {
   const dom = focusHarness();
   let attempts = 0;
@@ -644,6 +664,72 @@ test('a sibling unavailable response fences a selected refresh already in flight
   await selectedRefresh; await settle();
   assert.equal(dom.root.all().some(node => node.id === 'performance-model-panel'), false, 'the selected view stays unavailable after the late response');
   controller.destroy();
+});
+
+test('a sibling window limit leaves a selected refresh and a different warmed window intact', async () => {
+  const dom = focusHarness(), sibling = Promise.withResolvers(), selected = Promise.withResolvers();
+  let allAttempts = 0, later = false, holdSelected = false;
+  const { calls, client } = performanceClient((period, { onDiagnostics }) => {
+    if (!later) return periodPayload(period);
+    if (period === 'all') {
+      if (++allAttempts === 1) return sibling.promise.then(() => {
+        onDiagnostics(['timing_window_limit']);
+        return periodPayload(period, { status: 'unavailable', models: [] });
+      });
+      onDiagnostics(['timing_window_limit']);
+      return periodPayload(period, { status: 'unavailable', models: [] });
+    }
+    if (period === '7' && holdSelected) return selected.promise;
+    return periodPayload(period);
+  });
+  const controller = mountModelPerformance({ ...dom, client, t: (key, values) => translate(key, values, 'en-US') });
+  const panel = () => dom.root.all().find(node => node.id === 'performance-model-panel');
+  const originalNow = Date.now;
+  try {
+    dom.show(); await controller.refresh(); await settle();
+    dom.find('period-7').listeners.click(); await settle();
+    assert.ok(panel());
+    const expiredAt = originalNow() + 301_000;
+    Date.now = () => expiredAt;
+    later = true;
+    await controller.refresh(); await settle();
+    assert.equal(allAttempts, 1, 'an expired all-history window has a warm request');
+    holdSelected = true;
+    const refreshing = controller.refresh();
+    await settle();
+    const selectedCall = calls.filter(call => call.period === '7').at(-1);
+    sibling.resolve();
+    await settle();
+    assert.equal(selectedCall.options.signal.aborted, false);
+    assert.ok(panel(), 'the selected short window stays visible while its update is pending');
+    selected.resolve(periodPayload('7'));
+    await refreshing;
+    dom.find('period-30').listeners.click();
+    assert.ok(panel(), 'a different short window keeps its cache');
+    dom.find('period-all').listeners.click();
+    assert.equal(panel(), undefined, 'the limited window does not reuse its own old measurements');
+    await settle();
+    assert.match(dom.root.all().find(node => node.className === 'performance-status').textContent,
+      /reporting window exceeds the timing sample limit/u);
+  } finally {
+    sibling.resolve(); selected.resolve(periodPayload('7'));
+    Date.now = originalNow;
+    controller.destroy();
+  }
+});
+
+test('a scope failure still stops warming when a window limit was also reported', async () => {
+  const dom = focusHarness();
+  const { calls, client } = performanceClient((period, { onDiagnostics }) => {
+    onDiagnostics(['timing_window_limit', 'timing_snapshot_scope_mismatch']);
+    return periodPayload(period, { status: 'unavailable', models: [] });
+  });
+  const controller = mountModelPerformance({ ...dom, client, t: (key, values) => translate(key, values, 'en-US') });
+  try {
+    await controller.preload();
+    assert.deepEqual(calls.map(call => call.period), ['all']);
+    assert.equal(dom.root.all().some(node => node.id === 'performance-model-panel'), false);
+  } finally { controller.destroy(); }
 });
 
 test('repeated polling coalesces while the selected period request is in flight', async () => {

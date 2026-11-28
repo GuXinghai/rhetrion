@@ -4260,7 +4260,7 @@ export class LocalCompanionClient {
       const raw = response.headers?.get('X-Usage-Monitor-Performance-Diagnostics') ?? '';
       const allowed = ['timing_worker_failed', 'timing_scan_failed', 'timing_store_failed',
         'timing_projection_failed', 'timing_snapshot_read_failed', 'timing_snapshot_invalid', 'timing_snapshot_write_failed', 'timing_snapshot_scope_mismatch', 'timing_history_unavailable', 'timing_source_recovery_failed',
-        'timing_source_decode_failed', 'timing_source_read_failed', 'timing_source_limit', 'timing_source_unsupported'];
+        'timing_source_decode_failed', 'timing_source_read_failed', 'timing_source_limit', 'timing_source_unsupported', 'timing_window_limit'];
       const codes = raw === '' ? [] : raw.split(',');
       if (raw.length > 512 || codes.length > allowed.length || new Set(codes).size !== codes.length
           || codes.some(code => !allowed.includes(code))) {

@@ -24,6 +24,9 @@ const PERIOD_CACHE_TTL_MS = 300_000;
 const SOURCE_RETRY_DELAYS = [5_000, 10_000, 20_000, 30_000];
 const RETRYABLE_SOURCE_CHANGES = ['source_grew_during_read',
   'source_metadata_changed_during_read', 'source_changed_unknown'];
+const SCOPE_FAILURES = new Set(['timing_worker_failed', 'timing_store_failed', 'timing_scan_failed',
+  'timing_projection_failed', 'timing_snapshot_scope_mismatch']);
+const isWindowLimit = codes => codes.includes('timing_window_limit') && !codes.some(code => SCOPE_FAILURES.has(code));
 const SPEED_METHOD = "speed";
 const SPEED_MODES = ["standard", "fast", "ultrafast"];
 const MODEL_NAMES = Object.freeze({
@@ -603,7 +606,9 @@ export function mountModelPerformance(options = {}) {
       : payload?.collecting || payload?.status === 'loading' ? 'updating' : sharedReporting && !reportingWindow ? 'waiting' : '';
     if (state) {
       const actions = element('div', 'performance-actions'), status = element('p', 'performance-status'); status.setAttribute('role', 'status'); status.dataset.state = state;
-      const code = failed ? failureCode : diagnostics.find(value => value !== 'timing_source_recovery_failed') ?? diagnostics[0];
+      const windowLimited = (payload?.status === 'unavailable' || retainedWindowUnavailable) && isWindowLimit(diagnostics);
+      const code = failed ? failureCode : windowLimited ? 'timing_window_limit'
+        : diagnostics.find(value => value !== 'timing_source_recovery_failed') ?? diagnostics[0];
       const sourceFailure = sourceDiagnostics.find(row => !RETRYABLE_SOURCE_CHANGES.includes(row.code));
       status.textContent = state === 'error' ? translate(`error.${code || 'timing_request_failed'}`)
         : state === 'waiting' ? reportTranslate('waiting') : translate(state === 'updating' ? 'collectingCompact' : `status.${state}`);
@@ -685,7 +690,7 @@ export function mountModelPerformance(options = {}) {
     preloadComplete = false;
     cancelPreloadWaits();
     readyPeriods.clear();
-    // An unavailable response describes the complete local scope. Abort
+    // Scope failure invalidates all measurements from that source. Abort
     // requests from the prior scope so they cannot spend work or repopulate
     // the cache after invalidation. Keep the response that established the
     // invalidation alive for its caller.
@@ -706,7 +711,6 @@ export function mountModelPerformance(options = {}) {
   };
   const presentResult = (value, result) => {
     if (!result || value !== selectedRequestPeriod() || result.speedMode !== speedMode) return false;
-    if (result.status === "unavailable") readyPeriods.clear();
     if (result.status === "unavailable" && retainedWindowKey === reportingKey() && payload?.status === "ready") {
       // An unavailable new window withdraws live caches, but the previous
       // window remains readable as dated historical evidence until retry.
@@ -776,8 +780,10 @@ export function mountModelPerformance(options = {}) {
         if (expectedMode === speedMode && value === selectedRequestPeriod()) {
           diagnostics = responseDiagnostics; sourceDiagnostics = responseSourceDiagnostics;
         }
-        if (result.status === "unavailable") invalidateScope(value, result, cacheKey);
-        else {
+        if (result.status === "unavailable") {
+          if (isWindowLimit(responseDiagnostics)) readyPeriods.delete(cacheKey);
+          else invalidateScope(value, result, cacheKey);
+        } else {
           scopeUnavailable = false;
           if (result.status === "ready") rememberReady(cacheKey, result, startedRevision);
         }
@@ -857,7 +863,7 @@ export function mountModelPerformance(options = {}) {
         Number(right.value === selectedRequestPeriod()) - Number(left.value === selectedRequestPeriod()));
       for (const target of targets) {
         const result = await preloadPeriod(target, runLifecycle, runScope);
-        if (!result || result.status === "unavailable" || !canPreload(runLifecycle, runScope)) return;
+        if (!result || !canPreload(runLifecycle, runScope)) return;
       }
       return;
     }
@@ -885,7 +891,7 @@ export function mountModelPerformance(options = {}) {
     return operation;
   }
   async function warmOtherPeriods() {
-    if (sharedReporting || !visible() || destroyed || scopeUnavailable || payload?.status === "unavailable") return;
+    if (sharedReporting || !visible() || destroyed || scopeUnavailable) return;
     const selectedPeriod = period;
     await Promise.all(PRELOAD_PERIODS.filter(value => value !== selectedPeriod).map(async value => {
       if (!visible() || destroyed) return;
@@ -929,7 +935,7 @@ export function mountModelPerformance(options = {}) {
     try {
       const result = await requestPeriod(targetPeriod, { force: true });
       if (request !== current || lifecycle !== startedLifecycle || destroyed || !result) return;
-      shouldWarm = !sharedReporting && result.status !== "unavailable";
+      shouldWarm = !sharedReporting && !scopeUnavailable;
       changed = presentResult(targetPeriod, result);
       if (revision !== reportRevision && !pendingResult()) {
         queueMicrotask(() => {

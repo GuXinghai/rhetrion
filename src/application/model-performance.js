@@ -1,5 +1,5 @@
 import { createParser, createToolFreeParser, digest, METHOD, TOOL_FREE_METHOD, MAX_STATE_BYTES, INFERENCE_TIMING_PARSER_VERSION } from '../providers/codex/logs.js';
-import { modelPerformanceProjection } from '../reporting/index.js';
+import { modelPerformanceProjection, modelPerformanceWindowStart } from '../reporting/index.js';
 
 // Composition contract: the application selects diagnostic semantics; the
 // companion supplies the private local storage adapter.
@@ -13,5 +13,6 @@ export function createModelPerformanceContext({ openStore, compressedReader = nu
       parserVersion: INFERENCE_TIMING_PARSER_VERSION, compressedReader,
     }),
     project: modelPerformanceProjection,
+    windowStart: modelPerformanceWindowStart,
   };
 }
