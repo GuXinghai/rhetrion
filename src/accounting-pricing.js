@@ -8,7 +8,6 @@ import {
   ACCOUNTING_SURFACES as SURFACES,
   accountingError as fixedError,
   accountingModel as safeModel,
-  accountingTokenTotal as tokenTotal,
   addAccountingComponents as addComponents,
   canonicalAccountingInstant as canonicalInstant,
   emptyAccountingComponents as emptyComponents,
@@ -18,6 +17,7 @@ import {
   codexModelApiPriceEquivalentApplicable,
   codexModelPricingStatus,
 } from "./export/index.js";
+import { projectRecordedTokenComponents } from "./reporting/index.js";
 import {
   APP_OFFICIAL_PRICE_CARDS,
   priceCodexUsageEvent,
@@ -39,6 +39,53 @@ const SCALED_TOTAL = Symbol("pricedUsdScaledTotals");
 
 function safeEnum(value, allowed) {
   return allowed.has(value) ? value : "unknown";
+}
+
+function recordedUsagePricingInputs(recorded, source = recorded.components, availability = {}) {
+  const components = { ...source };
+  const componentAvailability = { ...availability };
+  delete components.output_combined_tokens;
+  delete componentAvailability.output_combined_tokens;
+  const combined = recorded.components.output_combined_tokens;
+  const combinedOnly = combined !== null && availability.output_combined_tokens !== false;
+  if (combinedOnly) {
+    // The same rate covers text and reasoning output. Use the known total in
+    // the pricing ledger without inventing an observed split for the report.
+    components.output_text_tokens = combined;
+    components.output_reasoning_tokens = 0;
+    componentAvailability.output_text_tokens = true;
+    componentAvailability.output_reasoning_tokens = true;
+  }
+  return { components, componentAvailability, combinedOnly };
+}
+
+function priceWithEvidenceCoverage(priced, incomplete) {
+  if (!incomplete || priced.coverageStatus !== "fully_priced") return priced;
+  return {
+    ...priced,
+    coverageStatus: priced.components?.some(row => row.pricingStatus === "priced" && Number(row.quantity) > 0)
+      ? "partially_priced" : "unpriced",
+    warnings: {
+      ...priced.warnings,
+      coverage: [...(priced.warnings?.coverage ?? []), {
+        code: "component_observation_unavailable",
+        message: "Source component evidence was partial or contradictory; observed component estimates remain additive.",
+      }],
+    },
+  };
+}
+
+function projectRecordedUsagePrice(priced, combinedOnly, incomplete = false) {
+  const qualified = priceWithEvidenceCoverage(priced, incomplete);
+  if (!combinedOnly || !qualified.components?.some(row => row.name === "output_text_tokens")) {
+    return qualified;
+  }
+  return {
+    ...qualified,
+    components: qualified.components.map(row => row.name === "output_text_tokens"
+      ? { ...row, name: "output_combined_tokens", pricedAs: "output_text_tokens" }
+      : row),
+  };
 }
 
 // Exported for the unified-index companion read: one memoized unit-price plan
@@ -247,22 +294,9 @@ function createAccountingPricer({ apiServiceTier = "standard" } = {}) {
     });
     return priced;
   };
-  const price = (event, components) => {
-    const priced = priceObservedComponents(event, components);
-    if (!event.pricingEvidenceIncomplete || priced.coverageStatus !== "fully_priced") return priced;
-    return {
-      ...priced,
-      coverageStatus: priced.components.some(row => row.pricingStatus === "priced" && Number(row.quantity) > 0)
-        ? "partially_priced" : "unpriced",
-      warnings: {
-        ...priced.warnings,
-        coverage: [...(priced.warnings?.coverage ?? []), {
-          code: "component_observation_unavailable",
-          message: "Source component evidence was partial or contradictory; observed component estimates remain additive.",
-        }],
-      },
-    };
-  };
+  const price = (event, components) => priceWithEvidenceCoverage(
+    priceObservedComponents(event, components), event.pricingEvidenceIncomplete,
+  );
   const tierPricers = new Map();
   price.forApiTier = (tier, event, components) => {
     if (tier === apiServiceTier) return price(event, components);
@@ -279,52 +313,27 @@ function eventProjection(event, price) {
   if (!Number.isSafeInteger(eventCount) || eventCount < 1) {
     throw fixedError("accounting_usage_group_invalid");
   }
-  const components = emptyComponents();
-  addComponents(components, event.components);
-  const separatedOutput = components.output_text_tokens
-    + components.output_reasoning_tokens;
-  // Prefer the more informative non-overlapping split when both the split and
-  // a combined alias are present. A combined-only count is preserved for
-  // display, but normalized to ordinary output solely for API pricing.
-  if (components.output_combined_tokens > 0 && separatedOutput > 0) {
-    components.output_combined_tokens = 0;
-  }
-  const totalTokens = tokenTotal(components);
+  const supplied = event.components;
+  // Older replay inputs used two zero placeholders beside a positive combined
+  // count. Actual contradictory source observations carry an incomplete flag.
+  const legacyCombinedOnly = !event.pricingEvidenceIncomplete && supplied?.output_combined_tokens > 0
+    && supplied.output_text_tokens === 0 && supplied.output_reasoning_tokens === 0;
+  const source = legacyCombinedOnly
+    ? { ...supplied, output_text_tokens: null, output_reasoning_tokens: null }
+    : supplied;
+  const recorded = projectRecordedTokenComponents(source);
+  const totalTokens = recorded.totalTokens ?? 0;
   if (totalTokens === 0) return null;
+  const components = emptyComponents();
+  addComponents(components, recorded.components);
   const model = safeModel(event.model);
-  const combinedOnly = components.output_combined_tokens > 0;
-  const pricingComponents = { ...event.components };
-  const pricingAvailability = { ...event.componentAvailability };
-  // An unselected aggregate alias is not a missing independent quantity.
-  delete pricingComponents.output_combined_tokens;
-  delete pricingAvailability.output_combined_tokens;
-  if (combinedOnly) {
-    pricingComponents.output_text_tokens = components.output_combined_tokens;
-    pricingComponents.output_reasoning_tokens = 0;
-    pricingAvailability.output_text_tokens = true;
-    pricingAvailability.output_reasoning_tokens = true;
-  }
+  const { components: pricingComponents, componentAvailability, combinedOnly } =
+    recordedUsagePricingInputs(recorded, source, event.componentAvailability);
+  const pricingEvent = { ...event, model, componentAvailability };
   let priced;
   try {
-    priced = price({
-      ...event,
-      model,
-      componentAvailability: pricingAvailability,
-    }, pricingComponents);
-    if (combinedOnly) {
-      priced = {
-        ...priced,
-        components: priced.components.map((row) => (
-          row.name === "output_text_tokens"
-            ? {
-              ...row,
-              name: "output_combined_tokens",
-              pricedAs: "output_text_tokens",
-            }
-            : row
-        )),
-      };
-    }
+    priced = projectRecordedUsagePrice(price(pricingEvent, pricingComponents), combinedOnly,
+      pricingEvent.pricingEvidenceIncomplete);
   } catch {
     priced = {
       totalUsd: "0",
@@ -349,7 +358,7 @@ function eventProjection(event, price) {
     components,
     totalTokens,
     priced,
-    speedPricingEvent: { ...event, model, componentAvailability: pricingAvailability },
+    speedPricingEvent: pricingEvent,
     speedPricingComponents: pricingComponents,
     speedPricer: price.forApiTier,
     combinedOnly,
@@ -384,4 +393,6 @@ export {
   createAccountingPricer,
   eventProjection as projectAccountingUsageEvent,
   pricedAccountingScaledTotals,
+  projectRecordedUsagePrice,
+  recordedUsagePricingInputs,
 };

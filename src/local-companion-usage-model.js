@@ -1,4 +1,5 @@
 import { speedApiPrice, addSpeedApiCost, speedApiCostSummary } from "./speed-api-cost.js";
+import { projectRecordedUsagePrice, recordedUsagePricingInputs } from "./accounting-pricing.js";
 import { ExactUsdSum, projectRecordedTokenComponents } from "./reporting/index.js";
 import {
   emptySpeedWeightingCrossing,
@@ -241,20 +242,16 @@ export function usageProjection(record, declaredSpeed = "unknown", pricer = null
   const totalTokens = recorded.totalTokens ?? 0;
   if (totalTokens === 0) return null;
   const model = safeModel(record.model);
-  const pricingComponents = { ...recorded.components };
-  // The combined output alias is intentionally absent when the selected
-  // representation is the split. It is not a missing billable component.
-  if (pricingComponents.output_combined_tokens === null) {
-    delete pricingComponents.output_combined_tokens;
-  }
+  const { components: pricingComponents, componentAvailability, combinedOnly } =
+    recordedUsagePricingInputs(recorded);
   // Display totals sum the observed quantities. Pricing must retain missing
   // components as unavailable so they cannot establish a zero-input context
   // or turn an output-only observation into a complete price.
   const pricingEvent = {
     timestamp: record.observedAt,
     model,
-    componentAvailability: Object.fromEntries(Object.entries(pricingComponents)
-      .map(([key, value]) => [key, value !== null])),
+    componentAvailability,
+    pricingEvidenceIncomplete: recorded.conflict,
   };
   if (Number.isSafeInteger(record.totalInputContextTokens)
       && record.totalInputContextTokens >= 0) {
@@ -278,6 +275,7 @@ export function usageProjection(record, declaredSpeed = "unknown", pricer = null
         apiServiceTier: "standard",
         priceEpochBasis: "event_time",
       });
+    priced = projectRecordedUsagePrice(priced, combinedOnly, recorded.conflict);
   } catch {
     priced = { totalUsd: "0", coverageStatus: "unpriced" };
   }
@@ -343,7 +341,11 @@ export function usageProjection(record, declaredSpeed = "unknown", pricer = null
     priceCardIds,
     priceCardBreakdown,
     pricedComponents,
-    speedPriced: speedApiPrice({ ...pricingEvent, tierSemantics: record.tierSemantics }, pricingComponents, priced, declaredSpeed, pricer?.forApiTier),
+    speedPriced: projectRecordedUsagePrice(
+      speedApiPrice({ ...pricingEvent, tierSemantics: record.tierSemantics },
+        pricingComponents, priced, declaredSpeed, pricer?.forApiTier),
+      combinedOnly, recorded.conflict,
+    ),
     pricingCoverageStatus: ["fully_priced", "partially_priced"].includes(priced.coverageStatus)
       ? priced.coverageStatus
       : "unpriced",

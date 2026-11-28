@@ -19,7 +19,7 @@ import {
   isInformationalTerminalHistoryGap,
   projectAccountingFreshness,
 } from "../src/local-companion-data.js";
-import { createAccountingPricer } from "../src/accounting-pricing.js";
+import { createAccountingPricer, projectAccountingUsageEvent } from "../src/accounting-pricing.js";
 import { openLocalIndexStore } from "../src/local-index-store.js";
 import { refreshLocalIndex } from "../src/local-index-refresh.js";
 import {
@@ -260,6 +260,47 @@ test("usage projection prices selected split output once when its combined alias
     assert.equal(projection.components.output_combined_tokens, 0);
     assert.equal(projection.apiPriceEquivalentUsdExact, "0.0003");
     assert.equal(projection.pricingCoverageStatus, "fully_priced");
+  }
+});
+
+test("dashboard and detailed accounting price one observed output representation", () => {
+  const timestamp = "2026-11-25T15:00:01.000Z";
+  const pricer = createAccountingPricer();
+  const cases = [
+    { combined: 100, text: null, reasoning: null, output: 100, totalUsd: "0.0012", speedUsd: "0.0024", status: "fully_priced" },
+    { combined: 100, text: 60, reasoning: null, output: 100, totalUsd: "0.0012", speedUsd: "0.0024", status: "fully_priced" },
+    { combined: 0, text: null, reasoning: null, output: 0, totalUsd: "0.0002", speedUsd: "0.0004", status: "fully_priced" },
+    { combined: null, text: null, reasoning: null, output: 0, totalUsd: "0.0002", speedUsd: "0.0004", status: "partially_priced" },
+    { combined: 101, text: 60, reasoning: 40, output: 100, totalUsd: "0.0012", speedUsd: "0.0024", status: "partially_priced" },
+  ];
+  for (const { combined, text, reasoning, output, totalUsd, speedUsd, status } of cases) {
+    const event = {
+      timestamp, observedAt: timestamp, model: "gpt-6.2-sol", totalInputContextTokens: 100,
+      tierSemantics: { codexSpeedMode: "fast" },
+      components: {
+        input_uncached_tokens: 100, input_cache_read_tokens: 0, input_cache_write_tokens: 0,
+        output_combined_tokens: combined, output_text_tokens: text, output_reasoning_tokens: reasoning,
+      },
+    };
+    const ledger = projectAccountingUsageEvent({ ...event, pricingEvidenceIncomplete: combined === 101 }, pricer);
+    assert.equal(ledger.totalTokens, 100 + output);
+    assert.equal(ledger.priced.totalUsd, totalUsd);
+    assert.equal(ledger.pricingCoverageStatus, status);
+    for (const price of [null, pricer]) {
+      const dashboard = usageProjection(event, "unknown", price);
+      assert.deepEqual(dashboard.components, ledger.components);
+      assert.equal(dashboard.totalTokens, ledger.totalTokens);
+      assert.equal(dashboard.apiPriceEquivalentUsdExact, totalUsd);
+      assert.equal(dashboard.pricingCoverageStatus, status);
+      assert.equal(dashboard.speedPriced.totalUsd, speedUsd);
+      assert.equal(dashboard.speedPriced.coverageStatus, status);
+      if (combined === 100) {
+        assert.equal(dashboard.components.output_text_tokens, 0);
+        assert.equal(dashboard.components.output_combined_tokens, combined);
+        assert.equal(dashboard.pricedComponents.find(row => row.name === "output_combined_tokens")?.costUsd, "0.001");
+        assert.equal(dashboard.speedPriced.components.find(row => row.name === "output_combined_tokens")?.costUsd, "0.002");
+      }
+    }
   }
 });
 

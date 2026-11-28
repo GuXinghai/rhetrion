@@ -223,7 +223,9 @@ store with sources is opened for writing: `usage_event_observed`,
   `tokens_out_combined` and `total_input_context`. NULL means unavailable, and
   an unavailable component is never stored as zero. A combined output that
   contradicts its split is stored as extracted and is detectable through rollup
-  shape bit 12.
+  shape bit 12. When the split is unavailable, dashboard and detailed accounting
+  use a known combined output for API-price-equivalent cost and report that cost
+  under the combined output. A contradictory total leaves coverage incomplete.
 - `usage_event.flags` bits: `1` partial parse, `2` model inherited from a
   logical parent, `4` cache-write count assumed zero, `8` status-only quota
   report with no spend, `16` reconciled per-response usage. Response identities
