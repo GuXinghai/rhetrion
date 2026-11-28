@@ -127,7 +127,8 @@ test("unchanged Standard report fields remain frozen across reviewed catalog and
   const actual = await readViews();
   assert.equal(actual.corpus, golden.corpus, "the generator still produces the corpus the goldens were made from");
   for (const [name] of GOLDEN_CLOCKS) {
-    expectSame(`Standard report at ${name}`, standardReportView(golden.reports[name]), standardReportView(actual.reports[name]), 400);
+    expectSame(`Standard report at ${name}`, standardReportView(golden.reports[name]),
+      standardReportView(actual.historicalStandardReports[name]), 400);
   }
 });
 
@@ -141,13 +142,13 @@ test("the historical report projection rejects new fields, changed retained tota
     report => { report.cacheSwitchImpact.unexpectedField = true; },
     report => { report.usage[0].events += 1; },
   ]) {
-    const changed = structuredClone(actual.reports[name]);
+    const changed = structuredClone(actual.historicalStandardReports[name]);
     change(changed);
     const differences = [];
     compareProjections(expected, standardReportView(changed), "$", differences);
     assert.ok(differences.length > 0);
   }
-  const changed = structuredClone(actual.reports[name]);
+  const changed = structuredClone(actual.historicalStandardReports[name]);
   changed.usage[0].speedWeighting.standard["gpt-6.1-terra"].events = 1;
   assert.throws(() => standardReportView(changed), { code: "ERR_ASSERTION" });
 });

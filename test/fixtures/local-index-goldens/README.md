@@ -12,6 +12,14 @@ checked separately against a per-event public-ledger oracle. New Terra crossing
 entries must be exactly zero for this corpus before leaving the historical
 projection; nonzero evidence is never silently omitted.
 
+Current accounting prices three synthetic aggregate-only outputs at their
+event-time rates. The historical Standard comparison reverses only their
+pinned component, dollar and coverage deltas before checking the frozen report
+and timeline digest. The historical work oracle preserves the old pricing
+basis only for those three rows. The current work cells and speed-price
+breakdowns use the independent per-event ledger with the measured output
+total and still compare in full.
+
 Cache-analysis token normalization, context evidence, conditional repricing and
 basis identities changed after this fixture. Its explicitly enumerated pricing,
 evidence and breakdown fields leave only the historical comparison. Every

@@ -1,4 +1,5 @@
 import { writeInitialProtectedFixtureFile } from "./windows-owner-only-fixture.js";
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,7 +15,8 @@ import { readLocalIndexWorkUsage } from "../../src/local-index-work-usage.js";
 import { createWorkspace } from "./local-index-facts.js";
 import { deriveCodexTransitionSeriesCooperatively } from "../../src/codex-transition-miner.js";
 import { projectBoundedWeeklyCalibrationSummary } from "../../src/reporting/index.js";
-import { cacheImpactPricingOracle, readPricingOracleFacts, reportSpeedOracle, workPricingOracle } from "./local-index-pricing-oracle.js";
+import { cacheImpactPricingOracle, priceOracleEvent, readPricingOracleFacts,
+  reportSpeedOracle, workPricingOracle } from "./local-index-pricing-oracle.js";
 
 // Golden outputs of the shipping (v1) implementation at commit cf94e9a8, over
 // one committed synthetic corpus. They were generated once, while that
@@ -114,6 +116,107 @@ function moneySeries(rows, pick) {
 }
 
 const CONDENSE_BYTES = 1_500;
+
+// The only aggregate-only outputs in the pinned corpus. One atomic output
+// price changes each observation from partially priced to fully priced.
+const COMBINED_OUTPUTS = [
+  { at: "2026-07-18T08:47:45.511Z", model: "gpt-5.6-sol", tokens: 2121, usd: "0.06363",
+    card: "openai:gpt-5.6-sol:standard:short-through-2026-08-20:official-observed-2026-08-30",
+    speed: "unknown", surface: "cli_exec", agentScope: "root" },
+  { at: "2026-08-17T08:07:29.925Z", model: "gpt-5.5", tokens: 3322, usd: "0.09966",
+    card: "openai:gpt-5.5:standard:short:official-observed-2026-08-30",
+    speed: "unknown", declared: "standard", surface: "scheduled_task", agentScope: "automation" },
+  { at: "2026-08-28T05:11:47.084Z", model: "gpt-5.5", tokens: 1058, usd: "0.03174", fastUsd: "0.07935",
+    card: "openai:gpt-5.5:standard:short:official-observed-2026-08-30",
+    speed: "fast", surface: "subagent", agentScope: "subagent" },
+];
+
+function assertCombinedOutputBasis(facts) {
+  const rows = facts.filter(row => row.tokens_out_combined !== null
+    && (row.tokens_out_text === null || row.tokens_out_reasoning === null));
+  assert.deepEqual(rows.map(row => [new Date(row.observed_at_ms).toISOString(), row.model,
+    row.tokens_out_combined, row.speed]), COMBINED_OUTPUTS.map(({ at, model, tokens, speed }) => [at, model, tokens, speed]));
+  for (const [index, row] of rows.entries()) {
+    const change = COMBINED_OUTPUTS[index];
+    const { price } = priceOracleEvent(row, "standard");
+    const output = price.components.find(component => component.name === "output_combined_tokens");
+    assert.equal(price.coverageStatus, "fully_priced");
+    assert.equal(output?.priceCardId, change.card);
+    assert.equal(output?.costUsd, change.usd);
+    assert.equal(priceOracleEvent(row, "standard", { historicalCombinedOutput: true }).price.coverageStatus, "partially_priced");
+    if (change.fastUsd) {
+      const { price: fast } = priceOracleEvent(row, "fast");
+      assert.equal(fast.components.find(component => component.name === "output_combined_tokens")?.costUsd, change.fastUsd);
+    }
+  }
+  return new Set(rows);
+}
+
+function withoutExactUsd(value, delta) {
+  const nanos = (usd) => {
+    assert.match(usd, /^\d+(?:\.\d{1,9})?$/u);
+    const [whole, decimal = ""] = usd.split(".");
+    return BigInt(whole + decimal.padEnd(9, "0"));
+  };
+  const remainder = nanos(value) - nanos(delta);
+  assert.ok(remainder >= 0n);
+  const digits = String(remainder).padStart(10, "0");
+  const decimal = digits.slice(-9).replace(/0+$/u, "");
+  return decimal === "" ? digits.slice(0, -9) : `${digits.slice(0, -9)}.${decimal}`;
+}
+
+// Put the three measured deltas on the frozen Standard basis before the
+// historical projection hashes the timeline. All other fields stay in the
+// comparison, including every amount and coverage count in unaffected rows.
+function historicalCombinedOutputReport(report, nowMs) {
+  const usage = structuredClone(report.usage);
+  const timeline = { ...report.timeline, usage: structuredClone(report.timeline.usage) };
+  const periodSpans = { "24h": 86_400_000, "7d": 7 * 86_400_000, "30d": 30 * 86_400_000, all: Infinity };
+  for (const change of COMBINED_OUTPUTS) {
+    const at = Date.parse(change.at);
+    if (at > nowMs + 5 * 60_000) continue;
+    const cost = Number(change.usd);
+    const removeUsd = row => { row.apiPriceEquivalentUsd = Number((row.apiPriceEquivalentUsd - cost).toFixed(6)); };
+    const restoreCoverage = row => {
+      row.pricingCoverage.fullyPricedEvents -= 1;
+      row.pricingCoverage.partiallyPricedEvents += 1;
+    };
+    const restoreCrossing = row => {
+      removeUsd(row.speedWeighting[change.speed][change.model]);
+      if (change.declared) removeUsd(row.declaredSpeedWeighting[change.declared][change.model]);
+    };
+    const restoreComponent = row => {
+      const output = row.componentCosts.output_combined_tokens;
+      output.pricedTokens -= change.tokens;
+      output.unpricedTokens += change.tokens;
+      output.costUsd = Number((output.costUsd - cost).toFixed(6));
+    };
+    for (const period of usage) {
+      if (at < nowMs - periodSpans[period.id]) continue;
+      removeUsd(period);
+      period.apiPriceEquivalentUsdExact = withoutExactUsd(period.apiPriceEquivalentUsdExact, change.usd);
+      const card = period.priceCardBreakdown.find(row => row.priceCardId === change.card);
+      card.costUsd = withoutExactUsd(card.costUsd, change.usd);
+      restoreComponent(period);
+      restoreCoverage(period);
+      restoreCrossing(period);
+      for (const dimension of [period.bySpeed[change.speed], period.byApiServiceTier.unknown,
+        period.bySurface[change.surface], period.byAgentScope[change.agentScope],
+        period.byLineage.standalone, period.byReasoningEffort.unknown]) removeUsd(dimension);
+      const models = new Set([...period.byModel, ...period.modelUsage]);
+      for (const row of models) {
+        if (row.model !== change.model) continue;
+        removeUsd(row);
+        restoreComponent(row);
+      }
+    }
+    const bucket = timeline.usage.find(row => Date.parse(row.startAt) <= at && at < Date.parse(row.endAt));
+    removeUsd(bucket);
+    restoreCoverage(bucket);
+    restoreCrossing(bucket);
+  }
+  return { ...report, usage, timeline };
+}
 
 /**
  * Cache impacts are derived by one shared analyzer over the same rows, so their
@@ -218,15 +321,17 @@ export async function readGoldenViewsFromStore() {
       const views = {
         corpus: workspace.receipt.digest,
         syntheticSalt: readFileSync(workspace.secretFile).toString("hex"),
-        reports: {}, cacheImpactOracles: {}, layers: {}, standardCalibration: {}, historicalFastCalibration: {}, calibrationEvidence: {},
+        reports: {}, historicalStandardReports: {}, cacheImpactOracles: {}, layers: {}, standardCalibration: {}, historicalFastCalibration: {}, calibrationEvidence: {},
         work: {}, standardWork: {}, speedWork: {}, speedReports: {},
       };
       const facts = readPricingOracleFacts(database);
+      const historicalCombinedOutputs = assertCombinedOutputBasis(facts);
       for (const [name, nowMs] of GOLDEN_CLOCKS) {
         const report = withReadSnapshot(database, () => readLocalIndexReport(
           database, { nowMs, declaredSpeedBaselines: GOLDEN_LEDGER },
         ));
         views.reports[name] = goldenReportView(report);
+        views.historicalStandardReports[name] = goldenReportView(historicalCombinedOutputReport(report, nowMs));
         const oracle = goldenReportView({ ...report, ...cacheImpactPricingOracle(database, nowMs, GOLDEN_LEDGER) });
         views.cacheImpactOracles[name] = {
           cacheSwitchImpact: oracle.cacheSwitchImpact,
@@ -238,7 +343,7 @@ export async function readGoldenViewsFromStore() {
         }));
         const oracleOptions = { nowMs, codexHome: workspace.codexHome, secretFile: workspace.secretFile };
         views.standardWork[name] = goldenWorkView(await workPricingOracle(database, facts, {
-          ...oracleOptions, standard: true, historicalProjectGrouping: true,
+          ...oracleOptions, standard: true, historicalProjectGrouping: true, historicalCombinedOutputs,
         }));
         views.speedWork[name] = goldenWorkView(await workPricingOracle(database, facts, oracleOptions));
         views.speedReports[name] = reportSpeedOracle(facts, nowMs, GOLDEN_LEDGER);

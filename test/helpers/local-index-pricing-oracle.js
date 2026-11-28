@@ -38,12 +38,20 @@ export function readPricingOracleFacts(database) {
   }));
 }
 
-export function priceOracleEvent(row, mode) {
+export function priceOracleEvent(row, mode, { historicalCombinedOutput = false } = {}) {
   const recorded = projectRecordedTokenComponents(row.components);
   const components = { ...recorded.components };
-  if (components.output_combined_tokens === null) delete components.output_combined_tokens;
   if (!["standard", "fast", "ultrafast"].includes(mode)) {
     return { recorded, price: { coverageStatus: "unpriced", components: [] } };
+  }
+  const combined = components.output_combined_tokens;
+  const priceCombined = combined !== null && !historicalCombinedOutput;
+  if (combined === null || priceCombined) delete components.output_combined_tokens;
+  if (priceCombined) {
+    // The official text and reasoning rate is identical for these fixtures.
+    // Use the ordinary output rate and keep the cost on the observed total.
+    components.output_text_tokens = combined;
+    components.output_reasoning_tokens = 0;
   }
   const event = {
     timestamp: new Date(Number(row.observed_at_ms)).toISOString(),
@@ -52,10 +60,19 @@ export function priceOracleEvent(row, mode) {
     componentAvailability: Object.fromEntries(Object.entries(components).map(([key, value]) => [key, value !== null])),
     ...(row.total_input_context === null ? {} : { totalInputContextTokens: Number(row.total_input_context) }),
   };
-  return { recorded, price: priceCodexUsageEvent(event, {
+  const price = priceCodexUsageEvent(event, {
     apiServiceTier: { standard: "standard", fast: "priority", ultrafast: "ultrafast" }[mode],
     priceEpochBasis: "event_time",
-  }) };
+  });
+  if (priceCombined) {
+    const output = price.components.find(component => component.name === "output_text_tokens");
+    if (output) output.name = "output_combined_tokens";
+  }
+  if (recorded.conflict && price.coverageStatus === "fully_priced") {
+    price.coverageStatus = price.components.some(component => component.pricingStatus === "priced")
+      ? "partially_priced" : "unpriced";
+  }
+  return { recorded, price };
 }
 
 const usable = (price) => ["fully_priced", "partially_priced"].includes(price.coverageStatus);
@@ -142,7 +159,7 @@ export function cacheImpactPricingOracle(database, nowMs, ledger) {
 // Reuse only identity/family assembly and exact cell accumulation. Fact reading,
 // period membership, pricing and per-event coverage bypass the grouped reader.
 export async function workPricingOracle(database, facts, { nowMs, codexHome, secretFile, standard = false,
-  historicalProjectGrouping = false, ledger = [] }) {
+  historicalProjectGrouping = false, historicalCombinedOutputs = new Set(), ledger = [] }) {
   const salt = await readExistingDeviceSalt(secretFile);
   const memberships = await readCodexLocalProjectMemberships(codexHome);
   const sourcePaths = new Map();
@@ -185,7 +202,9 @@ export async function workPricingOracle(database, facts, { nowMs, codexHome, sec
   });
   for (const row of facts) {
     const statusOnly = (Number(row.flags) & 8) !== 0 && Object.values(row.components).every((value) => value === null);
-    const { price } = priceOracleEvent(row, standard ? "standard" : effectiveMode(row, ledger).mode);
+    const { price } = priceOracleEvent(row, standard ? "standard" : effectiveMode(row, ledger).mode, {
+      historicalCombinedOutput: historicalCombinedOutputs.has(row),
+    });
     core.add({
       observedAtMs: Number(row.observed_at_ms), accountScopeId: Number(row.account_scope_id),
       sessionLocal: row.session_local, sessionUuid: row.session_uuid,
