@@ -54,6 +54,34 @@ export function normalizeWeeklyApiIntervals(value) {
   try{return validateWeeklyApiIntervals(value);}catch(error){return {status:'unavailable',reason:error.code,rows:[]};}
 }
 
+function quantile(sorted, fraction) {
+  const index = (sorted.length - 1) * fraction;
+  const lower = Math.floor(index);
+  return sorted[lower] + (sorted[Math.ceil(index)] - sorted[lower]) * (index - lower);
+}
+
+export function quotaIntervalCostAverage(rows) {
+  const priced = rows.filter(row => row.reason === null);
+  if (priced.length < 4) return null;
+
+  // Compare normalized rates so a wider interval is not an outlier solely
+  // because it consumed more quota. Average the original bar heights.
+  const rates = priced.map(row => row.weeklyUsd).sort((a, b) => a - b);
+  const lowerQuartile = quantile(rates, 0.25);
+  const upperQuartile = quantile(rates, 0.75);
+  const margin = 1.5 * (upperQuartile - lowerQuartile);
+  const lower = lowerQuartile - margin;
+  const upper = upperQuartile + margin;
+  let average = 0;
+  let count = 0;
+  for (const row of priced) {
+    if (row.weeklyUsd < lower || row.weeklyUsd > upper) continue;
+    count += 1;
+    average += (Number(row.apiUsd) - average) / count;
+  }
+  return average;
+}
+
 // Integrate the CDF difference directly: subtracting two approximate CDFs
 // loses short intervals, especially across zero. Eight-point Gauss-Legendre
 // panels of at most 0.5 sigma retain positive weights without cancellation.

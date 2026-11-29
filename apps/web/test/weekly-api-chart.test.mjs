@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mountWeeklyApiChart} from '../public/weekly-api-chart.js';
 import {translate,SUPPORTED_LOCALES} from '../public/localization.js';
-import {normalizeWeeklyApiIntervals} from '../public/weekly-api-intervals.js';
+import {normalizeWeeklyApiIntervals,quotaIntervalCostAverage} from '../public/weekly-api-intervals.js';
 
 class Element {
  constructor(tag){this.tagName=tag;this.children=[];this.attributes=new Map();this.style={};this.dataset={};this.listeners={};this.clientWidth=900;this.value='';this.textContent='';this.isConnected=true;}
@@ -10,6 +10,7 @@ class Element {
  replaceChildren(...values){this.children=[...values];}
  setAttribute(k,v){this.attributes.set(k,String(v));}
  getAttribute(k){return this.attributes.get(k)??null;}
+ removeAttribute(k){this.attributes.delete(k);}
  addEventListener(k,f){this.listeners[k]=f;}
  querySelector(tag){return this.children.find(e=>e.tagName===tag)??null;}
  getBoundingClientRect(){return {left:0,width:900};}
@@ -30,6 +31,9 @@ const rows=[{startMs:start,endMs:start+hour,weeklyUsd:100,segment:1,reason:null}
  {startMs:start+3*hour,endMs:start+4*hour,weeklyUsd:null,segment:2,reason:'awaiting_change'}];
 const data=(extra={})=>({period:'24h',planType:'plus',projection:{status:'available',rows},
  generatedAt:new Date(start+4*hour).toISOString(),startMs:start,endMs:start+4*hour,...extra});
+const positioned=(index,cycle,from,to,apiUsd,reason=null)=>({startMs:start+index*hour,endMs:start+(index+1)*hour,
+ segment:index,weeklyUsd:reason?null:Number(apiUsd)*100/(to-from),apiUsd,reason,
+ quotaPosition:{cycleOrdinal:cycle,fromUsedPp:from,toUsedPp:to}});
 test('chart publishes latest valid time, exact pixel-aligned selection and explicit gaps without a timer',()=>{
  const {chart,find,events,calls}=fixture();chart.update(data());
  assert.equal(chart.reading().sigma,30);assert.ok(chart.reading().selected<rows[2].startMs);
@@ -51,9 +55,6 @@ test('sigma is display-only, remembered by period, and explicit off survives swi
 });
 test('quota draws exact positioned interval costs and keeps selection within one cycle',()=>{
  const {chart,find,calls}=fixture();
- const positioned=(index,cycle,from,to,apiUsd,reason=null)=>({startMs:start+index*hour,endMs:start+(index+1)*hour,
-  segment:index,weeklyUsd:reason?null:Number(apiUsd)*100/(to-from),apiUsd,reason,
-  quotaPosition:{cycleOrdinal:cycle,fromUsedPp:from,toUsedPp:to}});
  const first=positioned(0,1,8,11,'4.5'),gap=positioned(1,1,11,12,'1','unpriced'),
   next=positioned(2,2,8,9,'0');
  chart.update(data({projection:{status:'available',rows:[first,gap,next]}}));
@@ -76,6 +77,37 @@ test('quota draws exact positioned interval costs and keeps selection within one
  assert.equal(chart.root.children[1].children[0].textContent,'0');
  assert.equal(svg.children.filter(el=>el.tagName==='rect').length,1);
 });
+test('quota average omits outlier rates and gaps within the shown cycle while preserving the bars',()=>{
+ const {chart,find,documentRef}=fixture();
+ const positionedRows=[positioned(0,1,0,1,'2'),positioned(1,2,0,1,'9'),positioned(2,2,1,5,'40'),
+  positioned(3,2,5,6,'11'),positioned(4,2,6,7,'12'),positioned(5,2,7,8,'150'),
+  positioned(6,2,8,9,'999','unpriced')];
+ documentRef.documentElement.lang='zh-Hans';
+ chart.update(data({projection:{status:'available',rows:positionedRows},endMs:start+7*hour}));
+ const svg=chart.root.children.at(-1).children[0];
+ const average=()=>svg.children.find(e=>e.getAttribute('class')==='weekly-api-quota-average');
+ assert.equal(average(),undefined,'the time view retains its existing chart');
+ find('weekly-api-view-quota').onclick();
+ assert.equal(average().children.at(-1).textContent,'平均 18');
+ assert.equal(svg.getAttribute('aria-describedby'),'weekly-api-quota-average');
+ const bars=svg.children.filter(e=>e.tagName==='rect');
+ assert.equal(bars.length,6);
+ assert.equal(bars.at(-2).children[0].textContent,'7% → 8% · 150');
+ assert.equal(bars.at(-1).getAttribute('class'),'weekly-api-quota-gap');
+ assert.ok(Number(bars.at(-2).getAttribute('y'))<Number(average().children[1].getAttribute('y1')));
+ const slider=find('weekly-api-time');slider.value='5';slider.oninput();
+ assert.equal(chart.root.children[1].children[0].textContent,'150');
+ assert.equal(average().children.at(-1).textContent,'平均 18');
+ find('weekly-api-view-time').onclick();
+ assert.equal(average(),undefined);
+ assert.equal(svg.getAttribute('aria-describedby'),null);
+});
+
+test('quota average requires four priced intervals and accepts a genuine zero',()=>{
+ const flat=[0,1,2,3].map(i=>positioned(i,1,i,i+1,'0'));
+ assert.equal(quotaIntervalCostAverage(flat),0);
+ assert.equal(quotaIntervalCostAverage([...flat.slice(0,3),positioned(3,1,3,4,'8','unpriced')]),null);
+});
 test('regressed responses preserve previous plot; invalid smoothing and unavailable data stay visible',()=>{
  const {chart,find}=fixture();chart.update(data());const canvas=chart.root.children.at(-1),svg=canvas.children[0];
  const before=svg.children;chart.update(data({generatedAt:new Date(start).toISOString()}));
@@ -89,7 +121,7 @@ test('regressed responses preserve previous plot; invalid smoothing and unavaila
 test('the closed browser contract rejects malformed evidence and every new status is translated',()=>{
  assert.equal(normalizeWeeklyApiIntervals(undefined).reason,'weekly_api_intervals_unavailable');
  assert.equal(normalizeWeeklyApiIntervals({rows:[],privatePath:'synthetic'}).reason,'weekly_api_validation_failed');
- for(const locale of SUPPORTED_LOCALES)for(const name of ['title','details','off','smoothing','reason.review_origin_unresolved',
+ for(const locale of SUPPORTED_LOCALES)for(const name of ['title','details','off','smoothing','quotaAverage','reason.review_origin_unresolved',
   'loading','recalculating','updating','readFailed','failure.smoothing','failure.validation','failure.sourceUnavailable','failure.sourceMismatch','failure.stale','failure.resource','failure.pending','failure.projection']){
   const key=`allowance.interval.${name}`;assert.notEqual(translate(key,{code:'synthetic',value:30},locale),key);
  }

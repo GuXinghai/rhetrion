@@ -35,6 +35,9 @@ to see each observed interval as a bar. Its width shows the quota used in
 percentage points and its height shows the interval's API-price-equivalent
 cost. Select a bar to read its amount and quota range. Hatching marks an
 interval whose quota positions are known and whose full amount is unavailable.
+With at least four priced intervals in view, the dashed line averages their
+bar heights for the selected quota cycle after excluding unusual costs per
+quota percentage point. The bars retain their recorded amounts.
 The Time and Quota views share the selected interval when it can be located.
 
 Codex `sessions`, `archived_sessions`, bounded thread metadata in `state_5.sqlite`,

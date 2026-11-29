@@ -1,4 +1,4 @@
-import { SIGMAS, createWeeklyApiSmoother, intervalAt, weeklyApiDomain } from './weekly-api-intervals.js';
+import { SIGMAS, createWeeklyApiSmoother, intervalAt, quotaIntervalCostAverage, weeklyApiDomain } from './weekly-api-intervals.js';
 
 export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onDetails,onRetry}){
   const make=(tag,cls,text)=>{const el=documentRef.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el;};
@@ -146,6 +146,19 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
       rect.append(ns('title',{},`${quotaRange(row)} · ${row.reason?t(`allowance.interval.reason.${row.reason}`):formatMoney(Number(row.apiUsd))}`));
       svg.append(rect);return [row,rect];
     });
+    const average = quotaIntervalCostAverage(quotaRows);
+    if (average !== null) {
+      const yy = y(average);
+      const labelId = 'weekly-api-quota-average';
+      const line = {x1:62,x2:width-14,y1:yy,y2:yy};
+      const reference = ns('g', {class:'weekly-api-quota-average'});
+      reference.append(ns('line', {...line,class:'weekly-api-quota-average-halo'}),
+        ns('line', {...line,class:'weekly-api-quota-average-line'}),
+        ns('text', {id:labelId,x:width-18,y:yy-7,'text-anchor':'end',class:'weekly-api-quota-average-label'},
+          t('allowance.interval.quotaAverage',{value:formatMoney(average)})));
+      svg.append(reference);
+      svg.setAttribute('aria-describedby',labelId);
+    }
     read(selected??domain.end);
     readQuota(quotaRow);
   }
@@ -162,7 +175,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
       transition?.remove();transition=past;
       past.setAttribute('aria-hidden','true');past.classList.add('weekly-api-outgoing');
       // The axes and grid belong to the new mode immediately. Fade only the old marks.
-      past.querySelectorAll(':scope > defs, :scope > text, :scope > .weekly-api-grid').forEach(node=>node.remove());
+      past.querySelectorAll(':scope > defs, :scope > text, :scope > .weekly-api-grid, :scope > .weekly-api-quota-average').forEach(node=>node.remove());
       canvas.append(past);
       past.animate([{opacity:1},{opacity:0}],{duration:180,easing:'ease-out'})
         .onfinish=()=>{past.remove();if(transition===past)transition=null;};
@@ -171,7 +184,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
   function draw(){
     width=Math.max(244,canvas.clientWidth||900);svg.setAttribute('viewBox',`0 0 ${width} 300`);
     transition?.remove();transition=null;
-    svg.replaceChildren();guide=null;quotaMarks=[];
+    svg.replaceChildren();svg.removeAttribute('aria-describedby');guide=null;quotaMarks=[];
     const visible=domain?rows.filter(r=>r.endMs>domain.start&&r.startMs<domain.end):[],valid=visible.filter(r=>r.reason===null);
     const positioned=visible.filter(r=>r.quotaPosition);
     const cycle=quotaRow?.quotaPosition.cycleOrdinal??positioned.at(-1)?.quotaPosition.cycleOrdinal;

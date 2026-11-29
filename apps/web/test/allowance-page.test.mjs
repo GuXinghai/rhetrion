@@ -111,6 +111,7 @@ test('a prior calibration annotation follows its estimate into details instead o
     contains(node) { return this === node || this.children.some(child => child.contains(node)); }
     setAttribute(key, value) { this.attributes.set(key, String(value)); }
     getAttribute(key) { return this.attributes.get(key) ?? null; }
+    removeAttribute(key) { this.attributes.delete(key); }
     addEventListener() {}
     querySelector(selector) {
       return this.children.find(child => selector.startsWith('.') ? child.className.split(/\s+/).includes(selector.slice(1)) : child.tagName === selector)
