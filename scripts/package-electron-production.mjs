@@ -3,14 +3,13 @@
 /**
  * Prepare one reviewable production Electron source candidate.
  *
- * This entrypoint stages the exact app and updater dependency closure only.
- * It intentionally never invokes electron-builder, signing, notarization, or
- * publishing. The returned plan names the later builder invocation, whose
- * config requires the same source revision and explicit build number.
+ * The source preparation command stages the exact app and updater dependency
+ * closure. The local build command also creates an unsigned unpacked app.
  */
 
 import { spawn } from "node:child_process";
-import { lstat, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, unlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -28,6 +27,7 @@ import {
 } from "../apps/electron/desktop-updater.js";
 import distribution from "../config/electron-production-distribution.cjs";
 import { RELEASE_VERSION } from "../config/release-manifest.js";
+import { developmentBuildEnvironment } from "./package-electron-development.mjs";
 
 const SCRIPT_FILE = fileURLToPath(import.meta.url);
 const REPOSITORY_ROOT = resolve(dirname(SCRIPT_FILE), "..");
@@ -309,10 +309,84 @@ export async function prepareProductionElectronCandidate(options = {}) {
   return receipt;
 }
 
+async function buildLocalCandidate(argv) {
+  const dryRun = argv[0] === "--dry-run";
+  const candidateArgs = dryRun ? argv.slice(1) : argv;
+  const sourceRevision = dryRun
+    ? await run("git", ["rev-parse", "HEAD"])
+    : await cleanSourceRevision();
+  const options = parseProductionCandidateArguments([
+    "--target", "win32-x64", "--source-revision", sourceRevision,
+    ...candidateArgs,
+    ...(candidateArgs.includes("--build-number")
+      ? []
+      : ["--build-number", String(Math.floor(Date.now() / 1000))]),
+  ]);
+  const plan = productionElectronCandidatePlan(options);
+  const outputDirectory = `${plan.artifactDirectory}/local-${sourceRevision.slice(0, 12)}-${plan.buildNumber}`;
+  const builderArguments = [
+    "--win", "dir", "--x64", "--publish", "never",
+    "--config.forceCodeSigning=false", "--config.win.signExecutable=false",
+    `--config.directories.output=${outputDirectory}`,
+  ];
+  const result = {
+    sourceRevision, buildNumber: plan.buildNumber, version: plan.version,
+    target: plan.target, profile: "stable", signed: false, outputDirectory, builderArguments,
+  };
+  if (dryRun) return { ...result, status: "local_candidate_planned" };
+  if (process.platform !== "win32" || process.arch !== "x64") fail("LOCAL_HOST_REQUIRED");
+  if (process.version !== "v26.2.0") fail("NODE_VERSION_REQUIRED");
+  const builder = createRequire(import.meta.url).resolve("electron-builder/cli.js");
+  const artifactRoot = resolve(REPOSITORY_ROOT, plan.artifactDirectory);
+  await assertNoSymbolicLinkPathComponents(artifactRoot, "LOCAL_OUTPUT_UNSAFE");
+  await mkdir(artifactRoot, { recursive: true });
+  const lockPath = join(dirname(artifactRoot), ".local-build.lock");
+  const lock = await open(lockPath, "wx", 0o600);
+  try {
+    const output = resolve(REPOSITORY_ROOT, outputDirectory);
+    try {
+      await lstat(output);
+      fail("LOCAL_OUTPUT_EXISTS");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    await prepareProductionElectronCandidate(options);
+    await mkdir(output);
+    const log = await open(join(output, "local-builder.log"), "wx", 0o600);
+    try {
+      await new Promise((resolveBuild, rejectBuild) => {
+        const child = spawn(process.execPath, [
+          builder, "--config", plan.builderConfiguration, ...builderArguments,
+        ], {
+          cwd: REPOSITORY_ROOT,
+          env: { ...developmentBuildEnvironment(process.env, plan.target), ...plan.builderEnvironment },
+          stdio: ["ignore", log.fd, log.fd],
+          windowsHide: true,
+        });
+        child.once("error", () => rejectBuild(failure("LOCAL_BUILDER_UNAVAILABLE")));
+        child.once("close", (code) => {
+          if (code === 0) resolveBuild();
+          else rejectBuild(failure("LOCAL_BUILDER_FAILED"));
+        });
+      });
+    } finally {
+      await log.close();
+    }
+    if (await cleanSourceRevision() !== sourceRevision) fail("SOURCE_CHANGED");
+    return { ...result, status: "local_candidate_built" };
+  } finally {
+    await lock.close();
+    await unlink(lockPath);
+  }
+}
+
 if (resolve(process.argv[1] ?? "") === SCRIPT_FILE) {
   try {
-    const options = parseProductionCandidateArguments(process.argv.slice(2));
-    process.stdout.write(`${JSON.stringify(await prepareProductionElectronCandidate(options), null, 2)}\n`);
+    const args = process.argv.slice(2);
+    const result = args[0] === "--local-build"
+      ? await buildLocalCandidate(args.slice(1))
+      : await prepareProductionElectronCandidate(parseProductionCandidateArguments(args));
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } catch (error) {
     // The staging layers use fixed error codes. Surface those codes so a
     // protected CI candidate can be diagnosed without printing paths or

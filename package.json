@@ -10,6 +10,7 @@
   },
   "scripts": {
     "architecture:check": "node ./scripts/check-architecture-boundaries.mjs",
+    "build": "node ./scripts/package-electron-production.mjs --local-build",
     "build:prospective-transitions": "node ./tools/reports/build-prospective-collector-transitions.js",
     "build:quality-report-data": "node ./src/build-monitoring-quality-report.js",
     "build:report-data": "node ./src/build-multi-surface-report.js",

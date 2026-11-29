@@ -35,6 +35,19 @@ const PRODUCTION_SOURCE_WORKFLOW_PATH = resolve(
 const SOURCE_REVISION = "a".repeat(40);
 const BUILD_NUMBER = "20260906";
 
+test("default build plans an unsigned unpacked candidate with the stable profile", () => {
+  const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(packageJson.scripts.build, "node ./scripts/package-electron-production.mjs --local-build");
+  const plan = JSON.parse(execFileSync(process.execPath, [
+    "scripts/package-electron-production.mjs", "--local-build", "--dry-run",
+    "--build-number", BUILD_NUMBER,
+  ], { encoding: "utf8" }));
+  assert.equal(plan.status, "local_candidate_planned");
+  assert.equal(plan.profile, "stable");
+  assert.equal(plan.signed, false);
+  assert.deepEqual(plan.builderArguments.slice(0, 5), ["--win", "dir", "--x64", "--publish", "never"]);
+  assert.match(plan.outputDirectory, /artifacts\/local-[a-f0-9]{12}-20260906$/);
+});
 
 
 

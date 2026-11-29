@@ -68,6 +68,15 @@ pnpm install --frozen-lockfile
 pnpm run product:local
 ```
 
+The default desktop build is the normal Windows x64 app. From a clean checkout
+with Node.js 26.2.0, run `pnpm build` to produce an
+unsigned unpacked candidate. The command reports its output directory. Open
+`win-unpacked/usage-monitor.exe` there to use the normal `stable` profile.
+The build number defaults to the current Unix timestamp in seconds. Override it
+with `--build-number <number>`. Pass `--replace-staging` to replace existing
+generated staging. Use `pnpm build --dry-run` to inspect the plan, or
+`pnpm run package:electron:development` for the isolated development package.
+
 Use a backed-up copy of application data for candidate testing. Existing profiles
 use `%APPDATA%/UsageMonitor/profiles/<profile>`; data cutover follows the
 [controlled migration workflow](docs/decisions/2026-10-27-pre-release-state-migration.md).

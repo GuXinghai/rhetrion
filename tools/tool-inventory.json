@@ -1298,6 +1298,7 @@
       "additionalAliases": [],
       "callers": [
         ".github/workflows/electron-development-packages.yml",
+        "scripts/package-electron-production.mjs",
         "test/electron-development-package.test.js"
       ],
       "decision": "retain_as_release_qualification_entrypoint",
@@ -1359,7 +1360,7 @@
       "canonicalPath": "scripts/package-electron-production.mjs",
       "stableAlias": "package:electron:production:prepare",
       "stableAliasReason": null,
-      "additionalAliases": [],
+      "additionalAliases": ["build"],
       "callers": [
         ".github/workflows/electron-production-source-preparation.yml",
         "test/electron-production-distribution.test.js",
