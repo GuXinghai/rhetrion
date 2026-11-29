@@ -43,7 +43,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
   const latestValid=()=>rows.findLast(r=>r.reason===null);
   const atX=at=>62+(at-domain.start)/(domain.end-domain.start)*(width-76);
   const positionX=pp=>62+pp/quotaMaximum()*(width-76);
-  const quotaMaximum=()=>Math.min(100,Math.max(10,Math.ceil((quotaRows.at(-1)?.quotaPosition.toUsedPp??0)/10)*10));
+  const quotaMaximum=()=>Math.min(100,Math.max(4,Math.ceil((quotaRows.at(-1)?.quotaPosition.toUsedPp??0)/4)*4));
   const chartBottom=252;
   const pending=code=>/^weekly_api_(source_pending|intervals_unavailable)$/.test(code??'');
   const canSmooth=()=>!renderError||pending(renderError);
@@ -161,8 +161,9 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
         && typeof past.animate==='function'&&svg.getAttribute('aria-hidden')==='false'){
       transition?.remove();transition=past;
       past.setAttribute('aria-hidden','true');past.classList.add('weekly-api-outgoing');
-      // Use the current SVG's definitions and avoid duplicate IDs during the transition.
-      past.querySelector('defs')?.remove();canvas.append(past);
+      // The axes and grid belong to the new mode immediately. Fade only the old marks.
+      past.querySelectorAll(':scope > defs, :scope > text, :scope > .weekly-api-grid').forEach(node=>node.remove());
+      canvas.append(past);
       past.animate([{opacity:1},{opacity:0}],{duration:180,easing:'ease-out'})
         .onfinish=()=>{past.remove();if(transition===past)transition=null;};
     }

@@ -4172,7 +4172,7 @@ body[data-dashboard-page="allowance"] > .topbar { grid-template-columns:auto aut
 .weekly-api-line { stroke:var(--neutral-ink); stroke-width:1.8; stroke-linejoin:round; }
 .weekly-api-raw { stroke:var(--neutral-muted); stroke-width:1; opacity:.35; }
 .weekly-api-guide { stroke:var(--neutral-muted); stroke-width:1; stroke-dasharray:3 4; }
-.weekly-api-quota-bar { fill:var(--neutral-ink); opacity:.45; }
+.weekly-api-quota-bar { fill:var(--neutral-ink); opacity:.45; clip-path:inset(0 min(1px, 8%)) fill-box; }
 .weekly-api-quota-bar.is-selected { opacity:1; }
 .weekly-api-quota-gap { fill:url(#weekly-api-quota-hatch); }
 .weekly-api-quota-gap.is-selected { stroke:var(--neutral-muted); stroke-dasharray:3 4; }
