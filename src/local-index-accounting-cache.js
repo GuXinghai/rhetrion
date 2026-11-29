@@ -497,6 +497,18 @@ export function localIndexCalibrationSource({ indexFile, stateFile, sshQuotaBind
 }
 
 function weeklyChartHasNewEvidence(database, previous, endMs, staleFromMs, revisionChanged, signal) {
+  const calculatedAt = Date.parse(previous.generatedAt);
+  // A source recovery can change spend inside already priced intervals without
+  // changing quota readings. Keep looking from the actual calculation time if
+  // an intervening refresh relabelled the retained report to a newer generation.
+  const repaired = database.prepare(`SELECT 1 FROM publication p
+    JOIN source_change c ON c.commit_seq=p.commit_seq
+    JOIN change_fact_count f ON f.change_id=c.change_id AND f.fact_kind='usage'
+    WHERE (p.commit_seq>? OR p.committed_at_ms>=?)
+      AND c.reason='model_attribution_recovery' AND (f.old_count>0 OR f.new_count>0)
+    LIMIT 1`).get(previous.sourceGeneration, calculatedAt);
+  if (repaired) return true;
+
   const ends = new Map();
   const lastClosed = new Map();
   for (const row of previous.rows) {
@@ -508,7 +520,6 @@ function weeklyChartHasNewEvidence(database, previous, endMs, staleFromMs, revis
   if (revisionChanged && [...lastClosed.values()].some(row => row.reason !== null
       && (staleFromMs === null || staleFromMs <= row.endMs))) return true;
 
-  const calculatedAt = Date.parse(previous.generatedAt);
   const since = [...ends.values()].reduce((from, at) => Math.min(from, at), calculatedAt);
   const cutoffs = JSON.stringify(Object.fromEntries(ends));
   const eligibility = `q.provider='openai_codex' AND q.limit_id='codex'

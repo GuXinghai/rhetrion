@@ -292,7 +292,9 @@ fail visibly. Legacy quota
 observations and legacy-only turns remain. Identical
 Token vectors with distinct response identities are distinct calls. Compaction
 checkpoint copies and ancestor responses in forked physical history are not
-new calls; cumulative thread/turn snapshots are never summed as spend.
+new calls; cumulative thread/turn snapshots are never summed as spend. The first
+valid thread identity in a physical rollout owns its response stream. A copied
+ancestor header cannot change that identity or supply its API exclusion.
 
 The [2026-10-22 ledger audit](../reviews/2026-10-22-main-ledger-accuracy-audit.md)
 identified reproducible overlap and attribution defects. The
@@ -310,6 +312,10 @@ Foreign-thread response copies alone do not switch a source into own-response
 accounting. If append reconciliation requires a full replay, the transaction
 rolls back and retries that exact source once with replacement segments; it
 does not publish a partial append or loop indefinitely on the same failure.
+The scoped response recovery pass also rechecks older sources with a positive
+foreign-response diagnostic. It records the new evaluation on a successful
+replay. An accounting refresh revisits weekly intervals affected by that
+recovery even when quota readings have not moved.
 
 This continuation exception only admits previously rejected sources. It does
 not change facts, identities or attribution for previously accepted inputs, so
@@ -353,8 +359,8 @@ future-dated setting leaves speed unknown instead of borrowing an older value.
 Compactor speed recovery requires independent prior-settings evidence agreeing
 with the replacement context; the replacement alone proves no earlier speed.
 
-The provider scanner is `codex-log-scan-v15` and the checkpoint scanner is
-`codex-export-checkpoint-scan-v0.10`. Both use the same cumulative-delta check
+The provider scanner is `codex-log-scan-v16` and the checkpoint scanner is
+`codex-export-checkpoint-scan-v0.11`. Both use the same cumulative-delta check
 and reuse the provider's closed task
 lifecycle normalizer and treat completion and cancellation as terminal within
 the source's own task scope. Malformed terminals remain diagnostic, not closures;

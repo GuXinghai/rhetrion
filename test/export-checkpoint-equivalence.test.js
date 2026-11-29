@@ -346,13 +346,15 @@ test('owned response chains include missing ordinary and compaction usage across
   const vector=n=>usage({input:100*n,cached:80*n,output:20*n,reasoning:8*n});
   const response=(n,id,total)=>({timestamp:stamp(n),type:'token_usage_record',payload:{thread_id:'synthetic-owned',turn_id:'synthetic-turn',response_id:id,usage:vector(1),turn_token_usage:vector(total),thread_token_usage:vector(total)}});
   const cp=response(3,'synthetic-compaction',2);
-  const records=[{timestamp:stamp(0),type:'session_meta',payload:{id:'synthetic-owned'}},
+  const records=[{timestamp:stamp(0),type:'session_meta',payload:{id:'synthetic-owned',forked_from_id:'synthetic-ancestor'}},
+    {timestamp:stamp(0),type:'session_meta',payload:{id:'synthetic-ancestor',auth_mode:'apikey'}},
     {timestamp:stamp(0),type:'turn_context',payload:{turn_id:'synthetic-turn',model:'gpt-5.6-sol',service_tier:'default'}},
     JSON.parse(tokenCount(stamp(1),vector(1),vector(1),1)),response(2,'synthetic-first',1),cp,
     {timestamp:stamp(4),type:'compacted',payload:{compaction_response_id:cp.payload.response_id,latest_token_usage_record:cp.payload}},
     response(5,'synthetic-missing-ordinary',3),cp];
+  await writeFile(join(home,'sessions','rollout-2026-07-24T11-59-00-ancestor.jsonl'),JSON.stringify(records[1])+'\n');
   await writeFile(join(home,'sessions','rollout-2026-07-24T12-00-00-owned.jsonl'),records.map(r=>JSON.stringify(r)).join('\n')+'\n');
-  try{const normal=await legacyResult(home),saved=await checkpointResult({root,home,label:'owned',maximumLinesPerBatch:1,interruptAfterBatch:4});
+  try{const normal=await legacyResult(home),saved=await checkpointResult({root,home,label:'owned',maximumLinesPerBatch:1,interruptAfterBatch:5});
     assert.deepEqual(saved.records,normal.records);const events=saved.records.filter(r=>r.recordType==='usageEvent');assert.equal(events.length,3);assert.equal(events.reduce((n,r)=>n+r.record.totalInputContextTokens,0),300);
   }finally{await rm(root,{recursive:true});}
 });

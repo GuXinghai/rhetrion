@@ -6,12 +6,12 @@
     "transportReady": false
   },
   "fieldContract": {
-    "sha256": "5266173013fd1e7cc37d3fbbc6e67e7bb78c7b55cda5cd65cfd7e53881359754",
+    "sha256": "dc84785feaafbfc6d5aed81888d838e9216f56f5168fc5e1aafa966dd364bf76",
     "version": "local-export-field-dictionary-v1"
   },
   "implementation": {
     "checkpointParserVersion": "codex-checkpoint-state-v0.3",
-    "checkpointScanVersion": "codex-export-checkpoint-scan-v0.10",
+    "checkpointScanVersion": "codex-export-checkpoint-scan-v0.11",
     "exporterVersion": "0.3.0-draft.3",
     "packageName": "app-usagemonitor",
     "packageVersion": "0.1.27",
@@ -35,7 +35,7 @@
         },
         "rollout": {
           "adapterVersion": "codex-metadata-export-v6",
-          "parserVersion": "codex-log-scan-v15",
+          "parserVersion": "codex-log-scan-v16",
           "sourceFormat": "codex-rollout-jsonl",
           "status": "implemented"
         }
@@ -62,7 +62,7 @@
       {
         "id": "https://app-usagemonitor.local/schemas/local-export-v1/compatibility.schema.json",
         "name": "compatibility.schema.json",
-        "sha256": "d767ee294fc29a7328187fa4f50a126aa0af1230b24163400fc69f6706a68696"
+        "sha256": "8086b697a0fa0a7aac19838641ecd7139d2f23a0252d018926bbf82890e5921b"
       },
       {
         "id": "https://app-usagemonitor.local/schemas/local-export-v1/privacy-receipt.schema.json",
@@ -80,7 +80,7 @@
         "sha256": "6ea7eb7563357d792328604c41697becfdfa0d658cda64ee8c4e8fbbc1fff272"
       }
     ],
-    "setSha256": "ef8adacf16085a036592dd1ba6da6b20730e7e5b6f28ca8c9b593e9bd94cbaf9"
+    "setSha256": "5000d0e98b9407f93e2d768274a17cc6fa90ef0c6213a061279724c1e2ac65d3"
   },
   "tupleVersion": "local-export-compatibility-v1"
 }

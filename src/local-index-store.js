@@ -961,9 +961,10 @@ export function withReadSnapshot(database, work) {
 
 export function readPendingResponseModelRecoverySources(database, version) {
   if (!Number.isSafeInteger(version) || version < 1) throw new TypeError('Invalid response model recovery version');
-  return new Set(database.prepare(`SELECT d.source_id FROM source_diagnostic d
+  return new Set(database.prepare(`SELECT DISTINCT d.source_id FROM source_diagnostic d
     LEFT JOIN source_diagnostic v ON v.source_id=d.source_id AND v.code='responseModelRecoveryVersion'
-    WHERE d.code='responseModelUnattributed' AND d.count>0 AND COALESCE(v.count,0)<?`)
+    WHERE d.code IN ('responseModelUnattributed', 'responseForeignThreadRecords')
+      AND d.count>0 AND COALESCE(v.count,0)<?`)
     .all(version).map(row => Number(row.source_id)));
 }
 

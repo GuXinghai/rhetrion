@@ -11,7 +11,7 @@ const same = (a, b) => KEYS.every(k => a[k] === b[k]);
 const LEGACY_MATCH_KEYS = KEYS.filter(k => k !== 'cache_write_input_tokens');
 const rawKey = value => JSON.stringify(KEYS.map(k => value[k]));
 const zero = () => Object.fromEntries(KEYS.map(k => [k, 0]));
-export const RESPONSE_MODEL_RECOVERY_VERSION = 1;
+export const RESPONSE_MODEL_RECOVERY_VERSION = 2;
 function fail(code) { const error = new Error(code); error.code = code; throw error; }
 function usage(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail('codex_response_usage_invalid');
@@ -60,8 +60,11 @@ export function createResponseUsagePlan({ identityKey, maximumResponses = 100_00
       if (++records > maximumRecords) fail('codex_response_usage_resource_limit');
       const p = record?.payload;
       if (record?.type === 'session_meta') {
-        own = id(p?.id) ? p.id : null;
-        excludedApiSession ||= isCodexApiSession(p);
+        const thread = id(p?.id) ? p.id : null;
+        // An inline fork can copy its ancestor's header immediately after
+        // its own. Only the owning thread's metadata describes this source.
+        own ??= thread;
+        if (thread === own) excludedApiSession ||= isCodexApiSession(p);
         return;
       }
       if(record?.type==='compacted'){

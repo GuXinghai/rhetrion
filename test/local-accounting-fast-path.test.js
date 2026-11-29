@@ -225,6 +225,38 @@ test("a committed weekly deduction updates the chart on the fast path without fi
   });
   assert.equal(completed.rows.at(-1).reason, null);
   assert.ok(completed.rows.at(-1).weeklyUsd > 0);
+
+  const recoveredAt = T0 - 4 * 60_000;
+  writer.begin();
+  usage(recoveredAt);
+  writer.recordSourceChange({
+    sourceId, mode: "source_replace", reason: "model_attribution_recovery", confidence: "exact",
+    oldEventCount: 3, newEventCount: 4,
+    factCounts: [{ factKind: "usage", oldCount: 3, newCount: 4,
+      oldMinAtMs: T0 - 5 * 60_000, oldMaxAtMs: T0 + 14 * 60_000,
+      newMinAtMs: T0 - 5 * 60_000, newMaxAtMs: T0 + 14 * 60_000 }],
+  });
+  publish();
+  const repairedGeneration = readLocalIndexGenerationIdentity({ indexFile });
+  const repairedAt = Date.now() + 1;
+  const repair = {
+    previous: completed, expectedGeneration: repairedGeneration, endMs: repairedAt,
+    calculationRevision: repairedGeneration.calculationRevision,
+    previousCalculationRevision: completeGeneration.calculationRevision, staleFromMs: recoveredAt,
+  };
+  const corrected = await project(repair);
+  assert.deepEqual(corrected.rows[0].quotaPosition, completed.rows[0].quotaPosition);
+  assert.equal(corrected.rows[0].reason, null);
+  assert.equal(corrected.rows[0].usageEvents, completed.rows[0].usageEvents + 1);
+  assert.equal(corrected.rows[0].weeklyUsd, completed.rows[0].weeklyUsd * 2);
+  assert.equal(corrected.rows.at(-1).weeklyUsd, completed.rows.at(-1).weeklyUsd);
+
+  const retained = { ...completed, sourceGeneration: String(repairedGeneration.id),
+    sourceFingerprint: repairedGeneration.fingerprint };
+  assert.deepEqual(await project({ ...repair, previous: retained,
+    previousCalculationRevision: repairedGeneration.calculationRevision }), corrected);
+  assert.equal(await project({ ...repair, previous: corrected, endMs: repairedAt + 1,
+    previousCalculationRevision: repairedGeneration.calculationRevision }), null);
 });
 
 test("fast path composes exact windows and timeline after a late fact", async t => {

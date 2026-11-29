@@ -5,11 +5,14 @@ import { createHash } from 'node:crypto';
 import { readFile, appendFile, copyFile, rename, stat, rm } from "node:fs/promises";
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createResponseUsagePlan } from '../src/providers/codex/logs.js';
+import { createResponseUsagePlan, RESPONSE_MODEL_RECOVERY_VERSION } from '../src/providers/codex/logs.js';
 import { extractRolloutUsage } from '../src/local-index-extract.js';
 import { localCodexLogScanner } from '../src/local-codex-runtime.js';
 import { refreshCodexHome, withReadOnlyStore } from './helpers/local-index-rollout-store.js';
-import { openLocalIndexStore, createLocalIndexWriter, LOCAL_INDEX_PARSER_VERSION } from '../src/local-index-store.js';
+import {
+  openLocalIndexStore, createLocalIndexWriter, EVENT_FLAG_RESPONSE_USAGE,
+  LOCAL_INDEX_PARSER_VERSION, reasoningEffortOrdinal,
+} from '../src/local-index-store.js';
 import { assertSameFacts, v2Facts } from './helpers/local-index-facts.js';
 
 const at = n => new Date(Date.UTC(2026, 8, 3, 12, 0, n)).toISOString();
@@ -44,6 +47,90 @@ test('response identities distinguish identical calls and suppress both legacy s
   assert.notEqual(r.responseAt(3).key, r.responseAt(5).key);
   assert.equal(r.responseAt(6), null);
   assert(!JSON.stringify(r.responseAt(3)).includes('synthetic-'));
+});
+
+test('a copied parent header cannot replace the child that owns the source', () => {
+  const parentId = '20000000-0000-4000-8000-000000000002';
+  const child = { ...meta, payload: { ...meta.payload, forked_from_id: parentId } };
+  const copiedParent = rec(0, 'session_meta', { id: parentId, auth_mode: 'apikey' });
+  const parentContext = rec(0, 'turn_context', { turn_id: 'synthetic-parent-turn', model: 'gpt-6.1-terra' });
+  const parentResponse = response(1, 'synthetic-parent-response', 1);
+  parentResponse.payload.thread_id = parentId;
+  parentResponse.payload.turn_id = parentContext.payload.turn_id;
+  const childContext = { ...context, payload: { ...context.payload, model: 'gpt-6.2-sol', effort: 'ultra' } };
+  const childResponse = response(3, 'synthetic-child-response', 1);
+  const selection = plan([child, copiedParent, parentContext, parentResponse, legacy(1, 1),
+    childContext, childResponse, legacy(3, 2), childResponse]);
+
+  assert.equal(selection.excludedApiSession, false);
+  assert.equal(selection.diagnostics.foreignResponses, 1);
+  assert.equal(selection.diagnostics.responses, 1);
+  assert.equal(selection.diagnostics.duplicateResponses, 1);
+  assert.equal(selection.responseAt(3), null);
+  assert.equal(selection.responseAt(6).model, 'gpt-6.2-sol');
+  assert.equal(selection.responseAt(8), null);
+  assert.equal(selection.suppressLegacyAt(4), true);
+  assert.equal(selection.suppressLegacyAt(7), true);
+});
+
+test('an ordinary index refresh recovers copied-header child usage once from unchanged bytes', async () => {
+  const parentId = '20000000-0000-4000-8000-000000000002';
+  const child = { ...meta, payload: { ...meta.payload, forked_from_id: parentId,
+    source: { subagent: { thread_spawn: { parent_thread_id: parentId } } } } };
+  const copiedParent = rec(0, 'session_meta', { id: parentId, source: 'cli' });
+  const childContext = { ...context, payload: { ...context.payload, model: 'gpt-6.2-sol', effort: 'ultra' } };
+  const childResponse = response(2, 'synthetic-child-response', 1);
+  const oldLegacy = legacy(2, 1);
+  oldLegacy.payload.rate_limits = { plan_type: 'plus', secondary: {
+    used_percent: 10, window_minutes: 10080, resets_at: Math.floor(Date.parse(at(0)) / 1000) + 604800,
+  } };
+  const f = await fixture([child, copiedParent, childContext, childResponse, oldLegacy]);
+  const indexFile = join(f.root, 'index.sqlite');
+  const refresh = () => refreshCodexHome(f.root, { indexFile });
+  try {
+    // Establish a version-1 retained index with the same zero-spend quota row
+    // and diagnostic that the former parser published for this byte range.
+    await refresh();
+    const db = openLocalIndexStore(indexFile);
+    try {
+      const writer = createLocalIndexWriter(db);
+      writer.begin();
+      db.prepare('DELETE FROM usage_event WHERE (flags & ?) <> 0').run(EVENT_FLAG_RESPONSE_USAGE);
+      db.prepare("UPDATE source_diagnostic SET count=0 WHERE code='responseUsageEvents'").run();
+      db.prepare("UPDATE source_diagnostic SET count=1 WHERE code='responseModelRecoveryVersion'").run();
+      db.prepare("INSERT INTO source_diagnostic(source_id,code,count) SELECT id,'responseForeignThreadRecords',1 FROM source WHERE 1 ON CONFLICT(source_id,code) DO UPDATE SET count=1").run();
+      writer.commit({ kind: 'refresh' });
+    } finally { db.close(); }
+
+    const quotaRows = () => withReadOnlyStore(indexFile, store => store.prepare(
+      'SELECT observed_at_ms,used_percent,resets_at_ms FROM quota_occurrence ORDER BY observed_at_ms',
+    ).all());
+    const quotaBefore = quotaRows();
+    const sourceBytes = await readFile(f.path);
+    assert.equal(quotaBefore.length, 1);
+    assert.equal(withReadOnlyStore(indexFile, store => store.prepare(
+      'SELECT COUNT(*) AS n FROM usage_event WHERE (flags & ?) <> 0',
+    ).get(EVENT_FLAG_RESPONSE_USAGE).n), 0);
+    const repaired = await refresh();
+    assert.equal(repaired.sourcesRescanned, 1);
+    assert.deepEqual(quotaRows(), quotaBefore);
+    assert.deepEqual(await readFile(f.path), sourceBytes);
+    withReadOnlyStore(indexFile, store => {
+      const usage = store.prepare(`SELECT m.model_id AS model, u.reasoning_effort AS effort,
+          u.tokens_in_uncached + u.tokens_in_cache_read + u.tokens_out_combined AS tokens
+        FROM usage_event u JOIN model m ON m.id=u.model_id WHERE (u.flags & ?) <> 0`).all(EVENT_FLAG_RESPONSE_USAGE);
+      assert.deepEqual(usage.map(row => ({ ...row })), [
+        { model: 'gpt-6.2-sol', effort: reasoningEffortOrdinal('ultra'), tokens: 110 },
+      ]);
+      assert.equal(store.prepare("SELECT count FROM source_diagnostic WHERE code='responseModelRecoveryVersion'").get().count,
+        RESPONSE_MODEL_RECOVERY_VERSION);
+    });
+    const afterRepair = v2Facts(indexFile);
+    const unchanged = await refresh();
+    assert.equal(unchanged.sourcesRescanned, 0);
+    assert.equal(unchanged.bytesScanned, 0);
+    assertSameFacts(v2Facts(indexFile), afterRepair);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
 });
 
 test('API exclusion uses explicit session declarations and keeps unknown subscription history', () => {

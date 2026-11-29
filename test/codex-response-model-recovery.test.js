@@ -163,7 +163,7 @@ test('recovery batches are bounded, drain in the backend, retain lane markers an
   const timeouts={existingTimeoutMs:300000,freshTimeoutMs:14400000};assert.equal(backend.refreshTimeoutMs(timeouts),14400000);
   const result=await backend.refreshUnifiedIndex({codexHome:f.root});assert.equal(result.status,'ingested');assert.equal(result.sourcesRescanned,9);
   assert.equal(passes.length,2);assert.equal(passes[0].sourcesRescanned,8);assert.equal(passes[0].deferred.pendingSources,1);assert.equal(passes[1].sourcesRescanned,1);
-  assert.equal(withReadOnlyStore(indexFile,db=>db.prepare("SELECT COUNT(*) n FROM source_diagnostic WHERE code='responseModelRecoveryVersion' AND count=1").get().n),9);
+  assert.equal(withReadOnlyStore(indexFile,db=>db.prepare("SELECT COUNT(*) n FROM source_diagnostic WHERE code='responseModelRecoveryVersion' AND count=?").get(RESPONSE_MODEL_RECOVERY_VERSION).n),9);
   assert.equal(backend.refreshTimeoutMs(timeouts),300000);
   const idle=await backend.refreshUnifiedIndex({codexHome:f.root});assert.equal(idle.unchanged,true);assert.equal(idle.bytesScanned,0);assert.equal(idle.sourcesRescanned,0);
  }finally{await rm(f.root,{recursive:true});}
