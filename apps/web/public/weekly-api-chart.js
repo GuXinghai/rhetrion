@@ -1,4 +1,4 @@
-import { SIGMAS, createWeeklyApiSmoother, intervalAt, quotaIntervalCostAverage, weeklyApiDomain } from './weekly-api-intervals.js';
+import { SIGMAS, createWeeklyApiSmoother, intervalAt, quotaWeeklyUsdAverage, weeklyApiDomain } from './weekly-api-intervals.js';
 
 export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onDetails,onRetry}){
   const make=(tag,cls,text)=>{const el=documentRef.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el;};
@@ -99,7 +99,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
   function readQuota(row, setTime=false){
     quotaRow=row;
     if(setTime&&row)read(row.startMs+(row.endMs-row.startMs)/2);
-    value.textContent=row?.reason===null?formatMoney(Number(row.apiUsd)):'—';
+    value.textContent=row?.reason===null?formatMoney(row.weeklyUsd):'—';
     const description=setQuotaQualifier(row);
     for(const [interval, mark]of quotaMarks){
       mark.setAttribute('class',`${interval.reason?'weekly-api-quota-gap':'weekly-api-quota-bar'}${interval===row?' is-selected':''}`);
@@ -113,7 +113,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     quotaQualifier.replaceChildren();
     if(!row)return '';
     const range=quotaRange(row);
-    const amount=row.reason===null?formatMoney(Number(row.apiUsd)):t(`allowance.interval.reason.${row.reason}`);
+    const amount=row.reason===null?formatMoney(row.weeklyUsd):t(`allowance.interval.reason.${row.reason}`);
     quotaQualifier.append(make('span','',range));
     if(row.reason)quotaQualifier.append(make('span','',amount));
     return `${range} · ${amount}`;
@@ -121,7 +121,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
 
   function drawQuota(){
     let maximum=1;
-    for(const row of quotaRows)if(row.reason===null)maximum=Math.max(maximum,Number(row.apiUsd));
+    for(const row of quotaRows)if(row.reason===null)maximum=Math.max(maximum,row.weeklyUsd);
     const magnitude=10**Math.floor(Math.log10(maximum/4));
     const step=Math.ceil(maximum/4/magnitude)*magnitude;
     const y=value=>chartBottom-value/(step*4)*218;
@@ -141,12 +141,12 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     pattern.append(ns('line',{x1:0,x2:0,y1:0,y2:7,class:'weekly-api-grid','stroke-width':3}));defs.append(pattern);svg.append(defs);
     quotaMarks=quotaRows.map(row=>{
       const left=positionX(row.quotaPosition.fromUsedPp),right=positionX(row.quotaPosition.toUsedPp);
-      const top=row.reason?34:Math.min(y(Number(row.apiUsd)),chartBottom-1);
+      const top=row.reason?34:Math.min(y(row.weeklyUsd),chartBottom-1);
       const rect=ns('rect',{x:left,y:top,width:right-left,height:chartBottom-top});
-      rect.append(ns('title',{},`${quotaRange(row)} · ${row.reason?t(`allowance.interval.reason.${row.reason}`):formatMoney(Number(row.apiUsd))}`));
+      rect.append(ns('title',{},`${quotaRange(row)} · ${row.reason?t(`allowance.interval.reason.${row.reason}`):formatMoney(row.weeklyUsd)}`));
       svg.append(rect);return [row,rect];
     });
-    const average = quotaIntervalCostAverage(quotaRows);
+    const average = quotaWeeklyUsdAverage(quotaRows);
     if (average !== null) {
       const yy = y(average);
       const labelId = 'weekly-api-quota-average';

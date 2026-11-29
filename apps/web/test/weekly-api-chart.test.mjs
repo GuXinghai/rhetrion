@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mountWeeklyApiChart} from '../public/weekly-api-chart.js';
 import {translate,SUPPORTED_LOCALES} from '../public/localization.js';
-import {normalizeWeeklyApiIntervals,quotaIntervalCostAverage} from '../public/weekly-api-intervals.js';
+import {normalizeWeeklyApiIntervals,quotaWeeklyUsdAverage} from '../public/weekly-api-intervals.js';
 
 class Element {
  constructor(tag){this.tagName=tag;this.children=[];this.attributes=new Map();this.style={};this.dataset={};this.listeners={};this.clientWidth=900;this.value='';this.textContent='';this.isConnected=true;}
@@ -53,26 +53,29 @@ test('sigma is display-only, remembered by period, and explicit off survives swi
  chart.update(data({projection:{status:'available',rows:[...rows]},generatedAt:new Date(start+5*hour).toISOString(),endMs:start+5*hour}));
  assert.equal(chart.reading().sigma,0);
 });
-test('quota draws exact positioned interval costs and keeps selection within one cycle',()=>{
+test('quota uses the actual quota fraction for weekly equivalents and keeps selection within one cycle',()=>{
  const {chart,find,calls}=fixture();
- const first=positioned(0,1,8,11,'4.5'),gap=positioned(1,1,11,12,'1','unpriced'),
-  next=positioned(2,2,8,9,'0');
- chart.update(data({projection:{status:'available',rows:[first,gap,next]}}));
+ const first=positioned(0,1,8,11,'4.5'),half=positioned(1,1,11,11.5,'0.75'),
+  gap=positioned(2,1,11.5,12.5,'1','unpriced'),next=positioned(3,2,8,9,'0');
+ chart.update(data({projection:{status:'available',rows:[first,half,gap,next]}}));
  const svg=chart.root.children.at(-1).children[0],slider=find('weekly-api-time');
  slider.value='854167';slider.oninput();
  find('weekly-api-view-quota').onclick();
- assert.equal(chart.root.children[1].children[0].textContent,'4.5');
+ assert.equal(chart.root.children[1].children[0].textContent,'150');
  assert.equal(chart.root.children[1].children[2].children[0].textContent,'8% → 11%');
+ assert.equal(slider.getAttribute('aria-valuetext'),'8% → 11% · 150');
  const bars=svg.children.filter(el=>el.tagName==='rect');
- assert.equal(bars.length,2,'the other cycle does not share the same x-axis');
- assert.ok(Math.abs(Number(bars[0].getAttribute('width'))/Number(bars[1].getAttribute('width'))-3)<1e-12);
- assert.equal(bars[1].getAttribute('class'),'weekly-api-quota-gap');
- slider.value='2';slider.oninput();
+ assert.equal(bars.length,3,'the other cycle does not share the same x-axis');
+ assert.ok(Math.abs(Number(bars[0].getAttribute('width'))/Number(bars[1].getAttribute('width'))-6)<1e-12);
+ assert.equal(bars[0].getAttribute('height'),bars[1].getAttribute('height'));
+ assert.equal(bars[1].children[0].textContent,'11% → 11.5% · 150');
+ assert.equal(bars[2].getAttribute('class'),'weekly-api-quota-gap');
+ slider.value='3';slider.oninput();
  assert.equal(chart.root.children[1].children[0].textContent,'—');
  find('weekly-api-details').onclick();assert.deepEqual(calls,['details']);
  find('weekly-api-view-time').onclick();
- assert.equal(chart.reading().selected,start+1.5*hour);
- slider.value='937500';slider.oninput();
+ assert.equal(chart.reading().selected,start+2.5*hour);
+ slider.value='979167';slider.oninput();
  find('weekly-api-view-quota').onclick();
  assert.equal(chart.root.children[1].children[0].textContent,'0');
  assert.equal(svg.children.filter(el=>el.tagName==='rect').length,1);
@@ -88,16 +91,16 @@ test('quota average omits outlier rates and gaps within the shown cycle while pr
  const average=()=>svg.children.find(e=>e.getAttribute('class')==='weekly-api-quota-average');
  assert.equal(average(),undefined,'the time view retains its existing chart');
  find('weekly-api-view-quota').onclick();
- assert.equal(average().children.at(-1).textContent,'平均 18');
+ assert.equal(average().children.at(-1).textContent,'平均 1050');
  assert.equal(svg.getAttribute('aria-describedby'),'weekly-api-quota-average');
  const bars=svg.children.filter(e=>e.tagName==='rect');
  assert.equal(bars.length,6);
- assert.equal(bars.at(-2).children[0].textContent,'7% → 8% · 150');
+ assert.equal(bars.at(-2).children[0].textContent,'7% → 8% · 15000');
  assert.equal(bars.at(-1).getAttribute('class'),'weekly-api-quota-gap');
  assert.ok(Number(bars.at(-2).getAttribute('y'))<Number(average().children[1].getAttribute('y1')));
  const slider=find('weekly-api-time');slider.value='5';slider.oninput();
- assert.equal(chart.root.children[1].children[0].textContent,'150');
- assert.equal(average().children.at(-1).textContent,'平均 18');
+ assert.equal(chart.root.children[1].children[0].textContent,'15000');
+ assert.equal(average().children.at(-1).textContent,'平均 1050');
  find('weekly-api-view-time').onclick();
  assert.equal(average(),undefined);
  assert.equal(svg.getAttribute('aria-describedby'),null);
@@ -105,8 +108,8 @@ test('quota average omits outlier rates and gaps within the shown cycle while pr
 
 test('quota average requires four priced intervals and accepts a genuine zero',()=>{
  const flat=[0,1,2,3].map(i=>positioned(i,1,i,i+1,'0'));
- assert.equal(quotaIntervalCostAverage(flat),0);
- assert.equal(quotaIntervalCostAverage([...flat.slice(0,3),positioned(3,1,3,4,'8','unpriced')]),null);
+ assert.equal(quotaWeeklyUsdAverage(flat),0);
+ assert.equal(quotaWeeklyUsdAverage([...flat.slice(0,3),positioned(3,1,3,4,'8','unpriced')]),null);
 });
 test('regressed responses preserve previous plot; invalid smoothing and unavailable data stay visible',()=>{
  const {chart,find}=fixture();chart.update(data());const canvas=chart.root.children.at(-1),svg=canvas.children[0];

@@ -60,13 +60,10 @@ function quantile(sorted, fraction) {
   return sorted[lower] + (sorted[Math.ceil(index)] - sorted[lower]) * (index - lower);
 }
 
-export function quotaIntervalCostAverage(rows) {
-  const priced = rows.filter(row => row.reason === null);
-  if (priced.length < 4) return null;
-
-  // Compare normalized rates so a wider interval is not an outlier solely
-  // because it consumed more quota. Average the original bar heights.
-  const rates = priced.map(row => row.weeklyUsd).sort((a, b) => a - b);
+export function quotaWeeklyUsdAverage(rows) {
+  const rates = rows.filter(row => row.reason === null).map(row => row.weeklyUsd);
+  if (rates.length < 4) return null;
+  rates.sort((a, b) => a - b);
   const lowerQuartile = quantile(rates, 0.25);
   const upperQuartile = quantile(rates, 0.75);
   const margin = 1.5 * (upperQuartile - lowerQuartile);
@@ -74,10 +71,10 @@ export function quotaIntervalCostAverage(rows) {
   const upper = upperQuartile + margin;
   let average = 0;
   let count = 0;
-  for (const row of priced) {
-    if (row.weeklyUsd < lower || row.weeklyUsd > upper) continue;
+  for (const rate of rates) {
+    if (rate < lower || rate > upper) continue;
     count += 1;
-    average += (Number(row.apiUsd) - average) / count;
+    average += (rate - average) / count;
   }
   return average;
 }
