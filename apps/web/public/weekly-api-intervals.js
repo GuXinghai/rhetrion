@@ -1,13 +1,14 @@
 // Closed derived contract. No provider parsing or independent accounting here.
 const REASONS = new Set([null,'reset_boundary','quota_conflict','plan_conflict','missing_usage',
   'unpriced','usage_attribution_unresolved','review_origin_unresolved','pricing_change','awaiting_change']);
-const KEYS = ['startMs','endMs','planType','segment','quotaPp','apiUsd','weeklyUsd','reason',
+const MAX_ROWS = 100_000;
+const KEYS = ['startMs','endMs','planType','segment','quotaPp','quotaPosition','apiUsd','weeklyUsd','reason',
   'usageEvents','unknownSpeedEvents','excludedReviewEvents','excludedReviewUsd','priceCardIds'];
 export const SIGMAS = Object.freeze([0,15,30,60,120,240]);
 const failure = code => Object.assign(new Error(code),{code});
 export function validateWeeklyApiIntervals(value) {
   if(!value || Object.keys(value).sort().join()!==['schemaVersion','status','reason','generatedAt','sourceGeneration','sourceFingerprint','rows'].sort().join()
-    ||value.schemaVersion!=='weekly-api-interval-v1'||!Array.isArray(value.rows)||value.rows.length>100_000)throw failure('weekly_api_validation_failed');
+    ||value.schemaVersion!=='weekly-api-interval-v2'||!Array.isArray(value.rows)||value.rows.length>MAX_ROWS)throw failure('weekly_api_validation_failed');
   if(value.status==='unavailable'){
     if(typeof value.reason!=='string'||!/^weekly_api_[a-z_]{1,64}$/.test(value.reason)||value.generatedAt!==null
       ||value.sourceGeneration!==null||value.sourceFingerprint!==null||value.rows.length)throw failure('weekly_api_validation_failed');
@@ -17,7 +18,7 @@ export function validateWeeklyApiIntervals(value) {
     ||!Number.isFinite(Date.parse(value.generatedAt))||new Date(value.generatedAt).toISOString()!==value.generatedAt
     ||typeof value.sourceGeneration!=='string'||!/^[1-9][0-9]{0,19}$/.test(value.sourceGeneration)
     ||typeof value.sourceFingerprint!=='string'||!/^generation-v2-[a-f0-9]{64}$/.test(value.sourceFingerprint))throw failure('weekly_api_validation_failed');
-  let last=-Infinity;const ends=new Map();
+  let last=-Infinity;const ends=new Map(), positions=new Map();
   for(const r of value.rows){
     if(!r||Object.keys(r).sort().join()!==[...KEYS].sort().join()||!Number.isSafeInteger(r.startMs)||!Number.isSafeInteger(r.endMs)
       ||r.startMs<last||r.endMs<=r.startMs||r.endMs>Date.parse(value.generatedAt)
@@ -31,6 +32,19 @@ export function validateWeeklyApiIntervals(value) {
       ||!Array.isArray(r.priceCardIds)||r.priceCardIds.length>256||!r.priceCardIds.every(s=>typeof s==='string'&&/^[A-Za-z0-9_.:-]{1,128}$/.test(s))
       ||(r.reason===null?!(Number.isFinite(r.quotaPp)&&r.quotaPp>0&&r.quotaPp<=100&&Number.isFinite(r.weeklyUsd)&&r.weeklyUsd>=0
         &&Math.abs(r.weeklyUsd-Number(r.apiUsd)/(r.quotaPp/100))<=1e-10*Math.max(1,r.weeklyUsd)):r.weeklyUsd!==null))throw failure('weekly_api_validation_failed');
+    const position = r.quotaPosition;
+    if (position !== null) {
+      if (!position || Object.keys(position).sort().join() !== 'cycleOrdinal,fromUsedPp,toUsedPp'
+          || !Number.isSafeInteger(position.cycleOrdinal) || position.cycleOrdinal < 1 || position.cycleOrdinal > MAX_ROWS
+          || !Number.isFinite(position.fromUsedPp) || !Number.isFinite(position.toUsedPp)
+          || position.fromUsedPp < 0 || position.toUsedPp > 100 || position.toUsedPp <= position.fromUsedPp
+          || position.toUsedPp - position.fromUsedPp !== r.quotaPp
+          || ['reset_boundary','quota_conflict','plan_conflict','awaiting_change'].includes(r.reason)) throw failure('weekly_api_validation_failed');
+      const prior = positions.get(r.planType);
+      if (prior && (position.cycleOrdinal < prior.cycleOrdinal
+          || (position.cycleOrdinal === prior.cycleOrdinal && position.fromUsedPp < prior.toUsedPp))) throw failure('weekly_api_validation_failed');
+      positions.set(r.planType, position);
+    }
     ends.set(r.planType,r.endMs);last=r.startMs;
   }
   return value;

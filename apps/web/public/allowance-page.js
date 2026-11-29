@@ -127,7 +127,7 @@ export function mountAllowancePage({ documentRef, t, formatMoney, formatPp,
     .forEach(key=>action(nav,key));
   const projectionStatus=make('p','allowance-simple-muted');hub.append(projectionStatus);
   const chart = mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,
-    onDetails:button=>open('complete',button),onRetry:retry});
+    onDetails:(button, row)=>row?inspect('quotaInterval',row,button):open('complete',button),onRetry:retry});
   root.prepend(chart.root);
   const planControl=$('#weekly-plan-control');
   if(planControl){$('.topbar').prepend(planControl);planControl.dataset.dashboardPage='allowance';}
@@ -183,12 +183,22 @@ export function mountAllowancePage({ documentRef, t, formatMoney, formatPp,
     }
     dialog.scrollTop = savedScroll;
   }
-  function inspect(key, row) {
+  function inspect(key, row, button) {
     const childKey = 'inspect'; let host = detailHosts.get(childKey);
     if (!host) host = detail(childKey, []); host.replaceChildren();
-    const back = make('button', 'button button-quiet compact', t('allowance.simple.back')); back.type = 'button';
-    back.onclick = () => open(key); host.append(back);
-    const pairs = key === 'intervals'
+    if (key !== 'quotaInterval') {
+      const back = make('button', 'button button-quiet compact', t('allowance.simple.back')); back.type = 'button';
+      back.onclick = () => open(key); host.append(back);
+    }
+    const pairs = key === 'quotaInterval'
+      ? [[t('allowance.interval.viewQuota'),t('allowance.interval.quotaRange',{
+        from:formatPercent(row.quotaPosition.fromUsedPp, 6),to:formatPercent(row.quotaPosition.toUsedPp, 6),
+      })],
+        [t('allowance.interval.api'),row.reason===null?formatMoney(Number(row.apiUsd)):'—'],
+        [t('allowance.interval.title'),row.weeklyUsd===null?'—':formatMoney(row.weeklyUsd)],
+        [t('allowance.simple.status'),row.reason?t(`allowance.interval.reason.${row.reason}`):t('allowance.interval.valid')],
+        [t('allowance.interval.unknownSpeed'),String(row.unknownSpeedEvents)]]
+      : key === 'intervals'
       ? [[t('allowance.interval.bounds'),`${formatDetailInstant(row.startMs)} — ${formatDetailInstant(row.endMs)}`],
         [t('weekly.plan.label'),row.planType],
         [t('allowance.interval.duration'),`${((row.endMs-row.startMs)/60_000).toFixed(2)} ${t('allowance.interval.minuteUnit')}`],
@@ -211,8 +221,8 @@ export function mountAllowancePage({ documentRef, t, formatMoney, formatPp,
       : [[t('format.localTime'), formatInstant(row.timestampMs)], [t('allowance.simple.status'), row.caption],
         [t('allowance.simple.interval'), row.intervalStartedAt ? `${formatInstant(row.intervalStartedAt)} — ${formatInstant(row.observedAt)}` : '—']];
     for (const [label, value] of pairs) {const p = make('p', 'allowance-simple-kv'); p.append(make('span','',label), make('strong','',value)); host.append(p);}
-    open(childKey);
-    inspected={key,startMs:row.startMs,observedAt:row.observedAt,timestampMs:row.timestampMs};
+    open(childKey, button);
+    inspected={key,startMs:row.startMs,endMs:row.endMs,observedAt:row.observedAt,timestampMs:row.timestampMs};
   }
   function apiRows(value) {
     const span={'24h':86_400_000,'7d':7*86_400_000,'30d':30*86_400_000}[value.period];
@@ -312,9 +322,12 @@ export function mountAllowancePage({ documentRef, t, formatMoney, formatPp,
       renderTables();
       if(changedReport&&modal==='inspect'&&inspected){
         const state=inspected;
-        const source=state.key==='intervals'?next.weeklyApi?.rows:state.key==='records'?next.observations:next.events;
-        const row=source?.find(row=>state.key==='intervals'?row.startMs===state.startMs:state.key==='records'?row.observedAt===state.observedAt:row.timestampMs===state.timestampMs);
+        const interval=state.key==='intervals'||state.key==='quotaInterval';
+        const source=interval?next.weeklyApi?.rows:state.key==='records'?next.observations:next.events;
+        const row=source?.find(row=>interval?row.startMs===state.startMs&&row.endMs===state.endMs
+          &&(state.key!=='quotaInterval'||row.quotaPosition):state.key==='records'?row.observedAt===state.observedAt:row.timestampMs===state.timestampMs);
         if(row){const scroll=dialog.scrollTop;inspect(state.key,row);dialog.scrollTop=scroll;}
+        else if(state.key==='quotaInterval')dialog.close();
         else open(state.key);
       }
       select(selectedAt ?? points.at(-1)?.timestampMs ?? (Number.isFinite(lastObservation) ? lastObservation : next.endMs));

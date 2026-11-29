@@ -30,6 +30,13 @@ observations and estimates. They are not provider-authoritative billing or quota
 formulas. Changing the display period does not delete accumulated evidence.
 Local analysis works offline and the HTTP service binds only to loopback.
 
+In Allowance, the Weekly API equivalent chart opens on Time. Switch to Quota
+to see each observed interval as a bar. Its width shows the quota used in
+percentage points and its height shows the interval's API-price-equivalent
+cost. Select a bar to read its amount and quota range. Hatching marks an
+interval whose quota positions are known and whose full amount is unavailable.
+The Time and Quota views share the selected interval when it can be located.
+
 Codex `sessions`, `archived_sessions`, bounded thread metadata in `state_5.sqlite`,
 local `config.toml` and the app-server methods `account/read`,
 `account/rateLimits/read` and `account/usage/read` have distinct coverage and

@@ -101,6 +101,7 @@ test("process-local semantic reuse recomposes metadata and preserves the evaluat
     expectedGeneration: generation, now: () => october });
   uncertain.weeklyApiIntervals.rows = [{ startMs: october - 120_000, endMs: october - 60_000,
     planType: "plus", segment: 1, quotaPp: 1, apiUsd: "1", weeklyUsd: null,
+    quotaPosition: { cycleOrdinal: 1, fromUsedPp: 8, toUsedPp: 9 },
     reason: "review_origin_unresolved", usageEvents: 1, unknownSpeedEvents: 0,
     excludedReviewEvents: 0, excludedReviewUsd: "0", priceCardIds: [] }];
   assertReplaySafeAccountingCache(uncertain);

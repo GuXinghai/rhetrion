@@ -28,6 +28,7 @@ import {
 } from "../src/local-companion-data.js";
 import { createProtectedFixtureDirectory } from "./helpers/windows-owner-only-fixture.js";
 import { analyzeWorkload } from "@app-usagemonitor/quota-analysis";
+import { normalizeDashboardPayload } from "../apps/web/public/data-client.js";
 
 const TOOL_WARNING =
   "Usage accounting is complete, but typed tool history is partial. Tool totals are withheld rather than reported as zero.";
@@ -135,14 +136,29 @@ test("authoritative snapshot keys match the production companion projection", ()
   assert.equal(isAuthoritativeDashboardSnapshot(snapshot), true);
 });
 
-test('weekly API snapshot extension is closed, generation isolated and never from the future',()=>{
+test('weekly API positions survive authoritative serialization and browser validation',async t=>{
   const snapshot=authoritativeSnapshot(),fingerprint=`generation-v2-${'a'.repeat(64)}`;
   snapshot.overview.accounting.generationFingerprint=fingerprint;
-  snapshot.overview.timeline.weeklyApiIntervals={schemaVersion:'weekly-api-interval-v1',status:'available',reason:null,
-    generatedAt:snapshot.generatedAt,sourceGeneration:'17',sourceFingerprint:fingerprint,rows:[]};
+  const quotaPosition={cycleOrdinal:1,fromUsedPp:8,toUsedPp:11};
+  snapshot.overview.timeline.weeklyApiIntervals={schemaVersion:'weekly-api-interval-v2',status:'available',reason:null,
+    generatedAt:snapshot.generatedAt,sourceGeneration:'17',sourceFingerprint:fingerprint,rows:[{
+      startMs:Date.parse(snapshot.generatedAt)-60_000,endMs:Date.parse(snapshot.generatedAt),planType:'plus',segment:1,
+      quotaPp:3,quotaPosition,apiUsd:'4.5',weeklyUsd:150,reason:null,usageEvents:1,unknownSpeedEvents:0,
+      excludedReviewEvents:0,excludedReviewUsd:'0',priceCardIds:['synthetic-card'],
+    }]};
   assert.equal(isAuthoritativeDashboardSnapshot(snapshot),true);
+  const directory=await mkdtemp(join(tmpdir(),'weekly-api-snapshot-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const protectedRoot=join(directory,'state');createProtectedFixtureDirectory(protectedRoot);
+  const snapshotFile=join(protectedRoot,'dashboard.json');
+  await writeAuthoritativeDashboardSnapshot({snapshotFile,snapshot});
+  const {snapshot:restored}=await readAuthoritativeDashboardSnapshot({snapshotFile});
+  const projection=normalizeDashboardPayload(restored).timeline.weeklyApiIntervals;
+  assert.equal(projection.status,'available');
+  assert.deepEqual(projection.rows[0].quotaPosition,quotaPosition);
   for(const mutate of [v=>v.sourceGeneration='18',v=>v.sourceFingerprint=`generation-v2-${'b'.repeat(64)}`,
-    v=>v.generatedAt='2026-09-01T00:00:00.000Z',v=>v.privatePath='synthetic']){
+    v=>v.generatedAt='2026-09-01T00:00:00.000Z',v=>v.privatePath='synthetic',
+    v=>v.rows[0].quotaPosition.privatePath='synthetic']){
     const copy=structuredClone(snapshot);mutate(copy.overview.timeline.weeklyApiIntervals);
     assert.equal(isAuthoritativeDashboardSnapshot(copy),false);
   }

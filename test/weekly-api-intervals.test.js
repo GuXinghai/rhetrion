@@ -42,6 +42,40 @@ test('plateaus carry every exact event once; equal endpoints use (a,b] and money
  assert.equal(result.rows[0].segment,result.rows[1].segment);
 });
 
+test('quota positions retain nonzero anchors and known gaps and restart only at a supported boundary', async () => {
+  const result = await build([[0,8,'plus',50],[10,11,'plus',50],[20,13,'plus',50],
+    [51,4,'plus',10080],[60,7,'plus',10080]], [usage(5,'4.5'),usage(58,'3')]);
+  const [priced, missing, reset, next] = result.rows;
+  assert.deepEqual(priced.quotaPosition, {cycleOrdinal:1,fromUsedPp:8,toUsedPp:11});
+  assert.equal(priced.quotaPp, 3);
+  assert.equal(priced.apiUsd, '4.5');
+  assert.equal(priced.weeklyUsd, 150);
+  assert.equal(missing.reason, 'missing_usage');
+  assert.deepEqual(missing.quotaPosition, {cycleOrdinal:1,fromUsedPp:11,toUsedPp:13});
+  assert.notEqual(priced.segment, missing.segment);
+  assert.equal(reset.reason, 'reset_boundary');
+  assert.equal(reset.quotaPosition, null);
+  assert.deepEqual(next.quotaPosition, {cycleOrdinal:2,fromUsedPp:4,toUsedPp:7});
+  for (const change of [
+    v => { v.schemaVersion = 'weekly-api-interval-v1'; },
+    v => { delete v.rows[0].quotaPosition; },
+    v => { v.rows[0].quotaPosition.toUsedPp++; },
+    v => { v.rows[1].quotaPosition = {cycleOrdinal:1,fromUsedPp:10,toUsedPp:12}; },
+    v => { v.rows[0].quotaPosition.fromUsedPp = -1; },
+    v => { v.rows[0].quotaPosition.privatePath = 'synthetic'; },
+    v => { v.rows[3].quotaPosition.cycleOrdinal = 1; },
+  ]) {
+    const malformed = structuredClone(result);
+    change(malformed);
+    assert.equal(validWeeklyApiIntervals(malformed), false);
+    assert.throws(() => validateWeeklyApiIntervals(malformed));
+  }
+  const reusedDeadline = await build([[0,70],[5,3],[10,4],[15,5],[20,71],[25,72]], [usage(22,'1')]);
+  assert.equal(reusedDeadline.rows[0].reason, 'quota_conflict');
+  assert.equal(reusedDeadline.rows.at(-1).weeklyUsd, 100);
+  assert.equal(reusedDeadline.rows.at(-1).quotaPosition, null);
+});
+
 test("cumulative usage that cannot be split invalidates every intersected quota interval", async () => {
   const cumulative = (end, actualStart, contextStart, cost = "9") => {
     const row = usage(end, cost);

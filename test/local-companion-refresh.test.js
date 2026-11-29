@@ -76,11 +76,13 @@ import {
 import {
   REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION,
 } from "../src/replay-safe-accounting-cache.js";
-import { buildLocalIndexAccountingCache } from "../src/local-index-accounting-cache.js";
-import { readLocalIndexGenerationIdentity } from "../src/local-index-companion-source.js";
+import { buildLocalIndexAccountingCache, refreshLocalIndexAccountingCache } from "../src/local-index-accounting-cache.js";
+import { readLocalIndexCompanionProjection, readLocalIndexGenerationIdentity } from "../src/local-index-companion-source.js";
 import { refreshLocalIndex } from "../src/local-index-refresh.js";
+import { openLocalIndexStore } from "../src/local-index-store.js";
 import { createWorkspace } from "./helpers/local-index-facts.js";
 import { createProtectedFixtureDirectory } from "./helpers/windows-owner-only-fixture.js";
+import { sourceFixtureFile } from "./helpers/windows-source-fixture.js";
 
 const COMPLETE_INDEX = Object.freeze({
   mode: "recent_7d",
@@ -484,7 +486,7 @@ const UNIFIED_SOURCE_DESCRIPTOR = Object.freeze({
 });
 
 const REUSABLE_ACCOUNTING_CACHE = Object.freeze({
-  weeklyApiIntervals: Object.freeze({schemaVersion:'weekly-api-interval-v1',status:'available',rows:[]}),
+  weeklyApiIntervals: Object.freeze({schemaVersion:'weekly-api-interval-v2',status:'available',rows:[]}),
   schemaVersion: REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION,
   pricingMethodVersion: LOCAL_API_PRICING_METHOD_VERSION,
   generatedAt: "2026-07-23T10:00:00.000Z",
@@ -2469,6 +2471,60 @@ test("budget backoff serves a real prior-generation cache only as deferred", asy
   assert.equal(rebuilds, 1);
   const stored = await readLocalCollectorAccountingCache({ stateFile });
   assert.deepEqual(stored.cache, cache, "backoff never republishes old calculations as a new generation");
+});
+
+test("ordinary zero-write refresh replaces the obsolete weekly projection once", async t => {
+  const workspace = createWorkspace({ files: 2, events: 12, days: 2 });
+  t.after(() => workspace.cleanup());
+  const indexFile = join(workspace.state, "index.sqlite");
+  const stateFile = join(workspace.state, "collector.sqlite");
+  const now = () => Date.parse("2026-09-01T01:00:00.000Z");
+  await refreshLocalIndex({ codexHome: workspace.codexHome, indexFile,
+    secretFile: workspace.secretFile, workerCount: 1 });
+  const index = openLocalIndexStore(indexFile, { readOnly: true });
+  let sessions;
+  try { sessions = index.prepare("SELECT session_uuid FROM session WHERE session_uuid IS NOT NULL").all(); }
+  finally { index.close(); }
+  const metadata = new DatabaseSync(sourceFixtureFile(join(workspace.codexHome, "state_5.sqlite")));
+  try {
+    metadata.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT, thread_source TEXT, rollout_path TEXT)");
+    const insert = metadata.prepare("INSERT INTO threads VALUES (?,NULL,'cli',NULL)");
+    for (const session of sessions) insert.run(session.session_uuid);
+  } finally { metadata.close(); }
+  const generation = readLocalIndexGenerationIdentity({ indexFile });
+  const authority = (await readLocalIndexCompanionProjection({ indexFile, nowMs: now() })).generation;
+  const current = await buildLocalIndexAccountingCache({ indexFile,
+    codexHome: workspace.codexHome, expectedGeneration: generation, now });
+  assert.ok(current.weeklyApiIntervals.rows.some(row => row.quotaPosition));
+  const legacy = structuredClone(current);
+  legacy.weeklyApiIntervals.schemaVersion = "weekly-api-interval-v1";
+  for (const row of legacy.weeklyApiIntervals.rows) delete row.quotaPosition;
+  await writeLocalCollectorAccountingCache({ stateFile, cache: legacy });
+  assert.equal((await readLocalCollectorAccountingCache({ stateFile })).cache.weeklyApiIntervals.schemaVersion,
+    "weekly-api-interval-v1");
+
+  let rebuilds = 0;
+  const createRunner = () => createLocalCollectorRefreshRunner({
+    stateFile, unifiedIndexFile: indexFile, unifiedIndexSecretFile: workspace.secretFile,
+    codexHome: workspace.codexHome, clock: now,
+    selectAccountObservationSecret: () => ({ loadAccountObservationSecret: null }),
+    runCollector: async () => ({ rolloutRecordsWritten: 0, filesDiscovered: 0,
+      refresh: { attempted: false, recordWritten: false, errorCode: null } }),
+    refreshUnifiedIndex: ingestedUnifiedIndex(authority),
+    refreshAccounting: async options => { rebuilds++; return refreshLocalIndexAccountingCache(options); },
+  });
+  const first = await createRunner()({ mode: "overview" });
+  assert.equal(first.accounting.refreshStatus, "rebuilt");
+  assert.equal(first.accounting.generationMatched, true);
+  const migrated = (await readLocalCollectorAccountingCache({ stateFile })).cache;
+  assert.equal(migrated.weeklyApiIntervals.schemaVersion, "weekly-api-interval-v2");
+  assert.deepEqual(migrated.weeklyApiIntervals, current.weeklyApiIntervals);
+  assert.equal(migrated.periods.find(period => period.id === "7d").totalTokens,
+    current.periods.find(period => period.id === "7d").totalTokens);
+  assert.deepEqual(readLocalIndexGenerationIdentity({ indexFile }), generation);
+  const second = await createRunner()({ mode: "overview" });
+  assert.ok(["fast_path", "reused"].includes(second.accounting.refreshStatus), second.accounting.refreshStatus);
+  assert.equal(rebuilds, 1);
 });
 
 test("a budget miss with no retained cache defers without fabricating an accounting block", async (t) => {

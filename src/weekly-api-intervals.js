@@ -2,7 +2,7 @@ import { addUsdStrings, APP_OFFICIAL_PRICE_CARDS } from "@app-usagemonitor/accou
 import { classifyUsageAttribution, planEraForInterval,
   planAttributionContextKey, QUOTA_RESET_CLASSIFICATION_POLICY } from "@app-usagemonitor/quota-analysis";
 
-export const WEEKLY_API_INTERVAL_VERSION = "weekly-api-interval-v1";
+export const WEEKLY_API_INTERVAL_VERSION = "weekly-api-interval-v2";
 const contextKey = planAttributionContextKey("openai_codex", "codex");
 const MAX_ROWS = 100_000;
 const officialTariffFamilies = new Map(APP_OFFICIAL_PRICE_CARDS.map(card => [card.id, JSON.stringify([
@@ -13,7 +13,7 @@ const officialTariffFamilies = new Map(APP_OFFICIAL_PRICE_CARDS.map(card => [car
 const FREE_APPROVAL_REVIEW_FROM_MS = Date.parse("2026-10-06T20:56:00.000Z");
 const REASONS = new Set([null, "reset_boundary", "quota_conflict", "plan_conflict", "missing_usage",
   "unpriced", "usage_attribution_unresolved", "review_origin_unresolved", "pricing_change", "awaiting_change"]);
-const KEYS = ["startMs", "endMs", "planType", "segment", "quotaPp", "apiUsd", "weeklyUsd", "reason",
+const KEYS = ["startMs", "endMs", "planType", "segment", "quotaPp", "quotaPosition", "apiUsd", "weeklyUsd", "reason",
   "usageEvents", "unknownSpeedEvents", "excludedReviewEvents", "excludedReviewUsd", "priceCardIds"];
 const fail = code => Object.assign(new Error(code), { code });
 export function unavailableWeeklyApiIntervals(reason = "weekly_api_intervals_unavailable") {
@@ -43,7 +43,7 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
   for (const q of ordered) {
     signal?.throwIfAborted();
     const a = anchors.get(q.plan);
-    if (!a) { anchors.set(q.plan, q); continue; }
+    if (!a) { q.cycleOrdinal = 1; anchors.set(q.plan, q); continue; }
     const era = planEraForInterval(index, { contextKey, intervalStartMs: a.at, observedAtMs: q.at });
     const scheduleChanged = Math.abs(q.reset-a.reset) > QUOTA_RESET_CLASSIFICATION_POLICY.resetScheduleJitterMs;
     // These historical readings have no account scope for reset classification.
@@ -62,8 +62,16 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
       if(q.conflict)a.tainted=true;
       continue;
     }
+    // A schedule change fences off the old window. Only a forward schedule
+    // with expiry or a material drop can establish another window position.
+    const newCycle = !changedEra && !q.conflict && scheduleChanged && q.reset > a.reset && q.reset > q.at
+      && (q.at >= a.reset || a.used - q.used >= QUOTA_RESET_CLASSIFICATION_POLICY.materialDropPercentagePoints);
+    q.cycleOrdinal = a.cycleOrdinal + Number(newCycle);
+    q.positionUncertain = !newCycle && (a.positionUncertain || reason !== null);
+    const quotaPosition = !reason && !q.positionUncertain && a.at < a.reset && q.at < q.reset
+      ? { cycleOrdinal: q.cycleOrdinal, fromUsedPp: a.used, toUsedPp: q.used } : null;
     const row = { startMs:a.at, endMs:q.at, planType:q.plan, segment,
-      quotaPp:reason ? null : q.used-a.used, apiUsd:"0", weeklyUsd:null, reason,
+      quotaPp:reason ? null : q.used-a.used, quotaPosition, apiUsd:"0", weeklyUsd:null, reason,
       usageEvents:0, unknownSpeedEvents:0, excludedReviewEvents:0, excludedReviewUsd:"0", priceCardIds:[] };
     resets.set(row, q.reset);
     rows.push(row);
@@ -76,7 +84,7 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
     const last = ordered.filter(q => q.plan === plan).at(-1);
     if (last?.at > a.at) {
       const row={startMs:a.at,endMs:last.at,planType:plan,segment:++segment,
-        quotaPp:null,apiUsd:"0",weeklyUsd:null,reason:a.tainted||last.used<a.used?"quota_conflict":"awaiting_change",usageEvents:0,
+        quotaPp:null,quotaPosition:null,apiUsd:"0",weeklyUsd:null,reason:a.tainted||last.used<a.used?"quota_conflict":"awaiting_change",usageEvents:0,
         unknownSpeedEvents:0,excludedReviewEvents:0,excludedReviewUsd:"0",priceCardIds:[]};
       resets.set(row, last.reset);
       rows.push(row);
@@ -85,6 +93,7 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
   rows.sort((a,b)=>a.startMs-b.startMs || a.planType.localeCompare(b.planType));
   const byPlan = new Map();
   const accounts=new Map();
+  const accountConflicts = new Set();
   const priceBases=new Map();
   for (const row of rows) { const list=byPlan.get(row.planType) ?? []; list.push(row); byPlan.set(row.planType,list); }
   const firstMatching = (list, matches) => {
@@ -161,7 +170,8 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
           || info?.accountConflicted) row.reason ??= "usage_attribution_unresolved";
       row.usageEvents++;
       const account=info?.accountScope;
-      if(account!=null){const prior=accounts.get(row);if(prior!==undefined&&prior!==account)row.reason??="usage_attribution_unresolved";accounts.set(row,account);}
+      if (info?.accountConflicted) accountConflicts.add(row);
+      if(account!=null){const prior=accounts.get(row);if(prior!==undefined&&prior!==account){row.reason??="usage_attribution_unresolved";accountConflicts.add(row);}accounts.set(row,account);}
       // Pro 200 includes Ultrafast only for GPT-6.2 Sol. Ineligible speed evidence
       // leaves the speed unconfirmed and uses the existing Standard estimate.
       const pro200SpeedConflict = plan === "pro" && event[1] !== "gpt-6.2-sol"
@@ -196,7 +206,9 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
       if (active > 0) row.reason ??= "usage_attribution_unresolved";
     });
   }
-  let previous = new Map(); segment=0;
+  const previous = new Map();
+  const positionedAccounts = new Map();
+  segment=0;
   for(const row of rows){
     if(!row.reason && row.usageEvents===0)row.reason="missing_usage";
     row.priceCardIds.sort();
@@ -208,6 +220,17 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
     if(!p || p.endMs!==row.startMs || p.reason || row.reason || !sameAccount || !samePricing)segment++;
     row.segment=p&&p.endMs===row.startMs&&!p.reason&&!row.reason&&sameAccount&&samePricing?p.segment:segment;
     if(!row.reason)row.weeklyUsd=Number(row.apiUsd)/(row.quotaPp/100);
+    if (row.quotaPosition) {
+      const { cycleOrdinal } = row.quotaPosition;
+      const prior = positionedAccounts.get(row.planType);
+      const withinCycle = prior?.cycleOrdinal === cycleOrdinal ? prior : { cycleOrdinal, account: null, conflicted: false };
+      const account = accounts.get(row);
+      withinCycle.conflicted ||= accountConflicts.has(row)
+        || (withinCycle.account != null && account != null && withinCycle.account !== account);
+      withinCycle.account ??= account;
+      positionedAccounts.set(row.planType, withinCycle);
+      if (withinCycle.conflicted) row.quotaPosition = null;
+    }
     previous.set(row.planType,row);
   }
   const result={schemaVersion:WEEKLY_API_INTERVAL_VERSION,status:"available",reason:null,
@@ -226,9 +249,9 @@ export function validWeeklyApiIntervals(value) {
     || !Number.isFinite(Date.parse(value.generatedAt))||new Date(value.generatedAt).toISOString()!==value.generatedAt
     || typeof value.sourceGeneration!=="string"|| !/^[1-9][0-9]{0,19}$/.test(value.sourceGeneration)
     || typeof value.sourceFingerprint!=="string"|| !/^generation-v2-[a-f0-9]{64}$/.test(value.sourceFingerprint))return false;
-  const ends=new Map();let last=-Infinity;
+  const ends=new Map(), positions=new Map();let last=-Infinity;
   for(const r of value.rows){
-    if(Object.keys(r).sort().join()!==[...KEYS].sort().join() || !Number.isSafeInteger(r.startMs)||!Number.isSafeInteger(r.endMs)
+    if(!r || Object.keys(r).sort().join()!==[...KEYS].sort().join() || !Number.isSafeInteger(r.startMs)||!Number.isSafeInteger(r.endMs)
       || r.startMs<last||r.endMs<=r.startMs||r.endMs>Date.parse(value.generatedAt)
       || !Number.isFinite(new Date(r.startMs).getTime())||!Number.isFinite(new Date(r.endMs).getTime())
       || !(r.quotaPp===null||(Number.isFinite(r.quotaPp)&&r.quotaPp>=0&&r.quotaPp<=100))
@@ -240,6 +263,19 @@ export function validWeeklyApiIntervals(value) {
       || !Array.isArray(r.priceCardIds)||r.priceCardIds.length>256||!r.priceCardIds.every(s=>typeof s==="string"&&/^[A-Za-z0-9_.:-]{1,128}$/.test(s))
       || (r.reason===null ? !(Number.isFinite(r.quotaPp)&&r.quotaPp>0&&r.quotaPp<=100&&Number.isFinite(r.weeklyUsd)&&r.weeklyUsd>=0
         && Math.abs(r.weeklyUsd-Number(r.apiUsd)/(r.quotaPp/100))<=1e-10*Math.max(1,r.weeklyUsd)) : r.weeklyUsd!==null))return false;
+    const position = r.quotaPosition;
+    if (position !== null) {
+      if (!position || Object.keys(position).sort().join() !== "cycleOrdinal,fromUsedPp,toUsedPp"
+          || !Number.isSafeInteger(position.cycleOrdinal) || position.cycleOrdinal < 1 || position.cycleOrdinal > MAX_ROWS
+          || !Number.isFinite(position.fromUsedPp) || !Number.isFinite(position.toUsedPp)
+          || position.fromUsedPp < 0 || position.toUsedPp > 100 || position.toUsedPp <= position.fromUsedPp
+          || position.toUsedPp - position.fromUsedPp !== r.quotaPp
+          || ["reset_boundary", "quota_conflict", "plan_conflict", "awaiting_change"].includes(r.reason)) return false;
+      const prior = positions.get(r.planType);
+      if (prior && (position.cycleOrdinal < prior.cycleOrdinal
+          || (position.cycleOrdinal === prior.cycleOrdinal && position.fromUsedPp < prior.toUsedPp))) return false;
+      positions.set(r.planType, position);
+    }
     ends.set(r.planType,r.endMs);last=r.startMs;
   }
   return true;

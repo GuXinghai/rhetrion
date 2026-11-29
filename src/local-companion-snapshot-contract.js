@@ -416,7 +416,9 @@ const snapshotContract = fields("schemaVersion mode generatedAt", {
       allowanceCapacity, planScoped,
       historicalPlanComparisons: list(fields("planType failure", { allowanceCapacity, planScoped })),
       weeklyApiIntervals: fields("schemaVersion status reason generatedAt sourceGeneration sourceFingerprint", {
-        rows: list(fields("startMs endMs planType segment quotaPp apiUsd weeklyUsd reason usageEvents unknownSpeedEvents excludedReviewEvents excludedReviewUsd", { priceCardIds: list(SCALAR) })),
+        rows: list(fields("startMs endMs planType segment quotaPp apiUsd weeklyUsd reason usageEvents unknownSpeedEvents excludedReviewEvents excludedReviewUsd", {
+          quotaPosition: fields("cycleOrdinal fromUsedPp toUsedPp"), priceCardIds: list(SCALAR),
+        })),
       }),
       quota: list(quotaWindow), sparkQuota: list(quotaWindow),
       history: fields("status reason usageEvents generatedAt sourceCount indexBytes source boundedDays", { coveredAt }),

@@ -9,6 +9,7 @@ function fixture() {
   const row = (planType, offset, weeklyUsd, reason = null) => ({
     planType, startMs: start + offset * hour, endMs: start + (offset + 1) * hour,
     segment: offset, quotaPp: reason ? null : 1, apiUsd: '1',
+    quotaPosition: reason ? null : { cycleOrdinal: 1, fromUsedPp: offset, toUsedPp: offset + 1 },
     weeklyUsd: reason ? null : weeklyUsd, reason,
     usageEvents: 1, unknownSpeedEvents: 0, excludedReviewEvents: 0,
     excludedReviewUsd: '0', priceCardIds: ['synthetic-card'],
@@ -28,7 +29,7 @@ function fixture() {
         // partial collector timeline carries no accounting-generation metadata.
         history: { status: 'partial' },
         weeklyApiIntervals: {
-          schemaVersion: 'weekly-api-interval-v1', status: 'available', reason: null,
+          schemaVersion: 'weekly-api-interval-v2', status: 'available', reason: null,
           generatedAt: new Date(start + 4 * hour).toISOString(),
           sourceGeneration: '17', sourceFingerprint: fingerprint,
           rows: [row('prolite', 0, 100), row('prolite', 1, null, 'plan_conflict'), row('pro', 2, 100)],

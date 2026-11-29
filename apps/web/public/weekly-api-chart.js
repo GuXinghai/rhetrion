@@ -9,9 +9,14 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
   const label=make('label'),labelText=make('span'),sigma=make('select');sigma.id='weekly-api-sigma';
   label.htmlFor=sigma.id;label.append(labelText,sigma);
   const details=make('button','allowance-simple-link');details.type='button';details.id='weekly-api-details';
-  details.onclick=()=>onDetails(details);controls.append(label,details);head.append(title,controls);
+  const modes=make('div','weekly-api-modes'),timeMode=make('button'),quotaMode=make('button');
+  modes.setAttribute('role','group');timeMode.type=quotaMode.type='button';
+  timeMode.id='weekly-api-view-time';quotaMode.id='weekly-api-view-quota';modes.append(timeMode,quotaMode);
+  details.onclick=()=>onDetails(details,mode==='quota'?quotaRow:undefined);controls.append(modes,label,details);head.append(title,controls);
   const value=make('strong','weekly-api-value'),qualifier=make('span','weekly-api-qualifier');
-  const summary=make('div','weekly-api-summary');summary.append(value,qualifier);
+  const quotaQualifier=make('span','weekly-api-qualifier');
+  qualifier.className+=' weekly-api-time-qualifier';quotaQualifier.className+=' weekly-api-quota-qualifier';
+  const summary=make('div','weekly-api-summary');summary.append(value,qualifier,quotaQualifier);
   const notice=make('p','weekly-api-notice');notice.setAttribute('role','status');
   const retry=make('button','allowance-simple-link');retry.type='button';retry.onclick=()=>onRetry();
   const error=make('div','weekly-api-error');error.setAttribute('role','status');error.append(notice,retry);error.hidden=true;
@@ -27,6 +32,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
   const ns=(tag,attrs,text)=>{const el=documentRef.createElementNS('http://www.w3.org/2000/svg',tag);
     for(const [k,v]of Object.entries(attrs))el.setAttribute(k,String(v));if(text!==undefined)el.textContent=text;return el;};
   let data=null,rows=[],domain=null,selected=null,selectionScope=null,smoother=null,renderError=null;
+  let mode='time',quotaRows=[],quotaRow=null,quotaMarks=[],transition=null;
   let width=900,guide=null,publishedAt=null,locale=null,labelLocale=null,loadState='loading';const preferences=new Map();
   const preferenceKey='usagemonitor.weekly-api-sigma';
   try{
@@ -36,6 +42,9 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
   const currentSigma=()=>Number(sigma.value);
   const latestValid=()=>rows.findLast(r=>r.reason===null);
   const atX=at=>62+(at-domain.start)/(domain.end-domain.start)*(width-76);
+  const positionX=pp=>62+pp/quotaMaximum()*(width-76);
+  const quotaMaximum=()=>Math.min(100,Math.max(10,Math.ceil((quotaRows.at(-1)?.quotaPosition.toUsedPp??0)/10)*10));
+  const chartBottom=252;
   const pending=code=>/^weekly_api_(source_pending|intervals_unavailable)$/.test(code??'');
   const canSmooth=()=>!renderError||pending(renderError);
   function showError(code){
@@ -50,6 +59,8 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
   }
   function labels(){
     title.textContent=t('allowance.interval.title');labelText.textContent=t('allowance.interval.smoothing');details.textContent=t('allowance.interval.details');
+    modes.setAttribute('aria-label',t('allowance.interval.view'));
+    timeMode.textContent=t('allowance.interval.viewTime');quotaMode.textContent=t('allowance.interval.viewQuota');
     slider.setAttribute('aria-label',t('trends.explore'));stateRetry.textContent=t('allowance.interval.retry');
     const selectedSigma=sigma.value;
     sigma.replaceChildren(...SIGMAS.map(n=>{const option=make('option','',n?t('allowance.interval.minutes',{value:n}):t('allowance.interval.off'));option.value=n;return option;}));
@@ -62,9 +73,8 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     let smooth=raw;
     try{if(canSmooth()&&smoother)smooth=smoother(selected,currentSigma());}
     catch(e){showError(e.code??'weekly_api_smoothing_failed');}
-    value.textContent=smooth===null?'—':formatMoney(smooth);
+    if(mode==='time')value.textContent=smooth===null?'—':formatMoney(smooth);
     qualifier.replaceChildren();
-    if(currentSigma()&&canSmooth())qualifier.append(make('span','',t('allowance.interval.smoothed')));
     if(row){
       const text=row.reason?t(`allowance.interval.reason.${row.reason}`)
         :currentSigma()?`${t('allowance.interval.raw')}: ${formatMoney(raw)}`:'';
@@ -73,15 +83,106 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
       if(row.unknownSpeedEvents)qualifier.append(make('span','',t('allowance.interval.speedUnknown',{count:row.unknownSpeedEvents})));
     }
     if(guide){guide.setAttribute('x1',atX(selected));guide.setAttribute('x2',atX(selected));}
-    slider.value=String(Math.round((selected-domain.start)/(domain.end-domain.start)*1e6));
-    slider.setAttribute('aria-valuetext',`${formatInstant(selected)} · ${value.textContent}`);
+    if(mode==='time'){
+      setQuotaQualifier(row?.quotaPosition?row:null);
+      slider.value=String(Math.round((selected-domain.start)/(domain.end-domain.start)*1e6));
+      slider.setAttribute('aria-valuetext',`${formatInstant(selected)} · ${value.textContent}`);
+    }
+  }
+
+  function quotaRange(row){
+    const {fromUsedPp,toUsedPp}=row.quotaPosition;
+    const percent=new Intl.NumberFormat(documentRef.documentElement.lang||'en',{style:'percent',maximumFractionDigits:6});
+    return t('allowance.interval.quotaRange',{from:percent.format(fromUsedPp/100),to:percent.format(toUsedPp/100)});
+  }
+
+  function readQuota(row, setTime=false){
+    quotaRow=row;
+    if(setTime&&row)read(row.startMs+(row.endMs-row.startMs)/2);
+    value.textContent=row?.reason===null?formatMoney(Number(row.apiUsd)):'—';
+    const description=setQuotaQualifier(row);
+    for(const [interval, mark]of quotaMarks){
+      mark.setAttribute('class',`${interval.reason?'weekly-api-quota-gap':'weekly-api-quota-bar'}${interval===row?' is-selected':''}`);
+    }
+    slider.value=String(quotaRows.indexOf(row)+1);
+    slider.setAttribute('aria-valuetext',description||value.textContent);
+    details.disabled=!row;
+  }
+
+  function setQuotaQualifier(row){
+    quotaQualifier.replaceChildren();
+    if(!row)return '';
+    const range=quotaRange(row);
+    const amount=row.reason===null?formatMoney(Number(row.apiUsd)):t(`allowance.interval.reason.${row.reason}`);
+    quotaQualifier.append(make('span','',range));
+    if(row.reason)quotaQualifier.append(make('span','',amount));
+    return `${range} · ${amount}`;
+  }
+
+  function drawQuota(){
+    let maximum=1;
+    for(const row of quotaRows)if(row.reason===null)maximum=Math.max(maximum,Number(row.apiUsd));
+    const magnitude=10**Math.floor(Math.log10(maximum/4));
+    const step=Math.ceil(maximum/4/magnitude)*magnitude;
+    const y=value=>chartBottom-value/(step*4)*218;
+    const money=new Intl.NumberFormat(documentRef.documentElement.lang||'en',{notation:'compact',maximumFractionDigits:2});
+    for(let i=0;i<=4;i++){
+      const amount=i*step,yy=y(amount);
+      svg.append(ns('line',{x1:62,x2:width-14,y1:yy,y2:yy,class:'weekly-api-grid'}),
+        ns('text',{x:54,y:yy+4,'text-anchor':'end'},`$${money.format(amount)}`));
+    }
+    const divisions=width<500?2:4;
+    const percent=new Intl.NumberFormat(documentRef.documentElement.lang||'en',{style:'percent',maximumFractionDigits:1});
+    for(let i=0;i<=divisions;i++){
+      const pp=quotaMaximum()*i/divisions;
+      svg.append(ns('text',{x:positionX(pp),y:281,'text-anchor':i===0?'start':i===divisions?'end':'middle'},percent.format(pp/100)));
+    }
+    const defs=ns('defs',{}),pattern=ns('pattern',{id:'weekly-api-quota-hatch',width:7,height:7,patternUnits:'userSpaceOnUse',patternTransform:'rotate(40)'});
+    pattern.append(ns('line',{x1:0,x2:0,y1:0,y2:7,class:'weekly-api-grid','stroke-width':3}));defs.append(pattern);svg.append(defs);
+    quotaMarks=quotaRows.map(row=>{
+      const left=positionX(row.quotaPosition.fromUsedPp),right=positionX(row.quotaPosition.toUsedPp);
+      const top=row.reason?34:Math.min(y(Number(row.apiUsd)),chartBottom-1);
+      const rect=ns('rect',{x:left,y:top,width:right-left,height:chartBottom-top});
+      rect.append(ns('title',{},`${quotaRange(row)} · ${row.reason?t(`allowance.interval.reason.${row.reason}`):formatMoney(Number(row.apiUsd))}`));
+      svg.append(rect);return [row,rect];
+    });
+    read(selected??domain.end);
+    readQuota(quotaRow);
+  }
+
+  function setMode(next){
+    if(next===mode||!domain)return;
+    const past=svg.cloneNode?.(true);
+    mode=next;
+    const row=intervalAt(rows,selected);
+    quotaRow=row?.quotaPosition?row:null;
+    draw();
+    if(past&&documentRef.defaultView.matchMedia?.('(prefers-reduced-motion: no-preference)').matches
+        && typeof past.animate==='function'&&svg.getAttribute('aria-hidden')==='false'){
+      transition?.remove();transition=past;
+      past.setAttribute('aria-hidden','true');past.classList.add('weekly-api-outgoing');
+      // Use the current SVG's definitions and avoid duplicate IDs during the transition.
+      past.querySelector('defs')?.remove();canvas.append(past);
+      past.animate([{opacity:1},{opacity:0}],{duration:180,easing:'ease-out'})
+        .onfinish=()=>{past.remove();if(transition===past)transition=null;};
+    }
   }
   function draw(){
     width=Math.max(244,canvas.clientWidth||900);svg.setAttribute('viewBox',`0 0 ${width} 300`);
-    svg.replaceChildren();guide=null;
+    transition?.remove();transition=null;
+    svg.replaceChildren();guide=null;quotaMarks=[];
     const visible=domain?rows.filter(r=>r.endMs>domain.start&&r.startMs<domain.end):[],valid=visible.filter(r=>r.reason===null);
+    const positioned=visible.filter(r=>r.quotaPosition);
+    const cycle=quotaRow?.quotaPosition.cycleOrdinal??positioned.at(-1)?.quotaPosition.cycleOrdinal;
+    quotaRows=positioned.filter(r=>r.quotaPosition.cycleOrdinal===cycle);
+    const isQuota=mode==='quota';
+    if(!quotaRows.includes(quotaRow))quotaRow=null;
+    root.dataset.mode=mode;
+    timeMode.setAttribute('aria-pressed',String(!isQuota));quotaMode.setAttribute('aria-pressed',String(isQuota));
+    slider.max=String(isQuota?quotaRows.length:1e6);
+    slider.setAttribute('aria-label',t(isQuota?'allowance.interval.viewQuota':'trends.explore'));
     const unavailable=data?.projection?.status!=='available';
-    const noPlot=unavailable||!valid.length;
+    const noPlot=unavailable||!(isQuota?quotaRows.length:valid.length);
     const loading=(pending(renderError)||!data)&&loadState==='loading';
     // Keep the plot's viewBox and summary space, but never draw a fabricated
     // zero axis, selection thumb or empty-data verdict for unavailable evidence.
@@ -95,7 +196,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     root.setAttribute('aria-busy',String(loading));
     summary.style.visibility=noPlot?'hidden':'';summary.setAttribute('aria-hidden',String(noPlot));
     statePanel.hidden=!noPlot;svg.setAttribute('aria-hidden',String(noPlot));
-    slider.hidden=noPlot;slider.disabled=noPlot;sigma.disabled=noPlot;details.disabled=!data;
+    slider.hidden=noPlot;slider.disabled=noPlot;sigma.disabled=noPlot;details.disabled=!data||isQuota&&noPlot;
     error.hidden=noPlot||!renderError;
     retry.hidden=loadState==='loading'&&pending(renderError);
     if(!unavailable&&pending(renderError))notice.textContent=t(loadState==='loading'
@@ -103,14 +204,15 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     if(noPlot){
       stateText.textContent=t(state==='loading'?(data&&pending(renderError)
         ?'allowance.interval.recalculating':'allowance.interval.loading')
-        :state==='empty'?'allowance.interval.empty'
+        :state==='empty'?(isQuota?'allowance.interval.quotaEmpty':'allowance.interval.empty')
         :state==='error'&&(!renderError||pending(renderError))?'allowance.interval.readFailed'
         :'allowance.interval.failure.pending');
       if(state==='error'&&renderError&&!pending(renderError))stateText.textContent=notice.textContent;
       stateRetry.hidden=!['error','unavailable'].includes(state)||loadState==='loading';
       stateRetry.disabled=loadState==='loading';
-      value.textContent='—';qualifier.replaceChildren();return;
+      value.textContent='—';qualifier.replaceChildren();quotaQualifier.replaceChildren();return;
     }
+    if(isQuota){drawQuota();return;}
     const maximum=valid.reduce((v,r)=>Math.max(v,r.weeklyUsd),1)*1.08;
     const y=v=>252-v/maximum*218;
     for(let i=0;i<=4;i++){
@@ -153,10 +255,21 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     guide=ns('line',{x1:atX(selected??domain.end),x2:atX(selected??domain.end),y1:24,y2:252,class:'weekly-api-guide'});svg.append(guide);
     read(selected??domain.end);
   }
-  slider.oninput=()=>{if(!slider.disabled)read(domain.start+Number(slider.value)/1e6*(domain.end-domain.start));};
+  timeMode.onclick=()=>setMode('time');quotaMode.onclick=()=>setMode('quota');
+  slider.oninput=()=>{
+    if(slider.disabled)return;
+    if(mode==='quota')readQuota(quotaRows[Number(slider.value)-1]??null,true);
+    else read(domain.start+Number(slider.value)/1e6*(domain.end-domain.start));
+  };
   svg.addEventListener('pointerdown',event=>{
     if(!domain||slider.disabled)return;const rect=svg.getBoundingClientRect();
-    read(domain.start+Math.max(0,Math.min(1,((event.clientX-rect.left)*width/rect.width-62)/(width-76)))*(domain.end-domain.start));
+    const fraction=Math.max(0,Math.min(1,((event.clientX-rect.left)*width/rect.width-62)/(width-76)));
+    if(mode==='quota'){
+      const pp=fraction*quotaMaximum();
+      const row=quotaRows.find(r=>pp>=r.quotaPosition.fromUsedPp&&pp<r.quotaPosition.toUsedPp)
+        ??(pp===quotaRows.at(-1)?.quotaPosition.toUsedPp?quotaRows.at(-1):null);
+      readQuota(row,true);
+    }else read(domain.start+fraction*(domain.end-domain.start));
   });
   sigma.onchange=()=>{
     if(!data||sigma.disabled)return;
@@ -179,6 +292,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     if(data&&data.projection===next.projection&&selectionScope===scope&&data.endMs===next.endMs
       &&data.startMs===next.startMs&&data.failure===next.failure&&locale===documentRef.documentElement.lang)return;
     const follow=selected===null||domain&&selected>=Math.min(domain.end,latestValid()?.endMs??domain.end)-.01;
+    const priorQuotaRow=selectionScope===scope?quotaRow:null;
     if(selectionScope!==scope)selected=null;
     data=next;selectionScope=scope;publishedAt=next.generatedAt;locale=documentRef.documentElement.lang;
     rows=next.projection?.rows??[];
@@ -189,6 +303,8 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     showError(next.failure??(next.projection?.status==='unavailable'?next.projection.reason:null));
     try{smoother=createWeeklyApiSmoother(rows);}catch(e){smoother=null;showError(e.code??'weekly_api_smoothing_failed');}
     if(selected===null||follow)selected=Math.min(domain.end,(latestValid()?.endMs??domain.end)-.001);
+    if(priorQuotaRow)quotaRow=rows.find(r=>r.quotaPosition&&r.startMs===priorQuotaRow.startMs&&r.endMs===priorQuotaRow.endMs)??null;
+    else quotaRow=mode==='quota'&&follow?(latestValid()?.quotaPosition?latestValid():null):null;
     draw();
   },reading:()=>({selected,sigma:currentSigma(),failure:renderError})};
 }

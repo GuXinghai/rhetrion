@@ -49,6 +49,33 @@ test('sigma is display-only, remembered by period, and explicit off survives swi
  chart.update(data({projection:{status:'available',rows:[...rows]},generatedAt:new Date(start+5*hour).toISOString(),endMs:start+5*hour}));
  assert.equal(chart.reading().sigma,0);
 });
+test('quota draws exact positioned interval costs and keeps selection within one cycle',()=>{
+ const {chart,find,calls}=fixture();
+ const positioned=(index,cycle,from,to,apiUsd,reason=null)=>({startMs:start+index*hour,endMs:start+(index+1)*hour,
+  segment:index,weeklyUsd:reason?null:Number(apiUsd)*100/(to-from),apiUsd,reason,
+  quotaPosition:{cycleOrdinal:cycle,fromUsedPp:from,toUsedPp:to}});
+ const first=positioned(0,1,8,11,'4.5'),gap=positioned(1,1,11,12,'1','unpriced'),
+  next=positioned(2,2,8,9,'0');
+ chart.update(data({projection:{status:'available',rows:[first,gap,next]}}));
+ const svg=chart.root.children.at(-1).children[0],slider=find('weekly-api-time');
+ slider.value='854167';slider.oninput();
+ find('weekly-api-view-quota').onclick();
+ assert.equal(chart.root.children[1].children[0].textContent,'4.5');
+ assert.equal(chart.root.children[1].children[2].children[0].textContent,'8% → 11%');
+ const bars=svg.children.filter(el=>el.tagName==='rect');
+ assert.equal(bars.length,2,'the other cycle does not share the same x-axis');
+ assert.ok(Math.abs(Number(bars[0].getAttribute('width'))/Number(bars[1].getAttribute('width'))-3)<1e-12);
+ assert.equal(bars[1].getAttribute('class'),'weekly-api-quota-gap');
+ slider.value='2';slider.oninput();
+ assert.equal(chart.root.children[1].children[0].textContent,'—');
+ find('weekly-api-details').onclick();assert.deepEqual(calls,['details']);
+ find('weekly-api-view-time').onclick();
+ assert.equal(chart.reading().selected,start+1.5*hour);
+ slider.value='937500';slider.oninput();
+ find('weekly-api-view-quota').onclick();
+ assert.equal(chart.root.children[1].children[0].textContent,'0');
+ assert.equal(svg.children.filter(el=>el.tagName==='rect').length,1);
+});
 test('regressed responses preserve previous plot; invalid smoothing and unavailable data stay visible',()=>{
  const {chart,find}=fixture();chart.update(data());const canvas=chart.root.children.at(-1),svg=canvas.children[0];
  const before=svg.children;chart.update(data({generatedAt:new Date(start).toISOString()}));

@@ -74,6 +74,7 @@ import { validAccountingFreshness } from "./local-accounting-freshness.js";
 import {
   buildWeeklyApiIntervals,
   validWeeklyApiIntervals,
+  WEEKLY_API_INTERVAL_VERSION,
   unavailableWeeklyApiIntervals,
 } from "./weekly-api-intervals.js";
 import { PARSER_VERSION } from "./codex-transition-miner.js";
@@ -4639,6 +4640,8 @@ export async function readReplaySafeAccountingCache({
       : parsed?.pricingMethodVersion !== LOCAL_API_PRICING_METHOD_VERSION
         || parsed?.priceEpochBasis !== HISTORICAL_PRICE_EPOCH_BASIS
         || parsed?.weeklyCalibrationInput?.analysisMethodVersion !== ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION
+        || (parsed?.weeklyApiIntervals !== undefined
+          && parsed.weeklyApiIntervals?.schemaVersion !== WEEKLY_API_INTERVAL_VERSION)
         ? "cache_accounting_semantics_outdated"
         : "cache_invalid";
     parsed = null;

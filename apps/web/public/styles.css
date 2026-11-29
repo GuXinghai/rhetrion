@@ -4151,11 +4151,19 @@ body[data-dashboard-page="allowance"] > .topbar { grid-template-columns:auto aut
 .weekly-api-heading h2 { font:600 20px var(--sans); margin:0; }
 .weekly-api-controls label { display:flex; align-items:center; gap:10px; color:var(--neutral-muted); font-size:13px; }
 .weekly-api-controls select { min-height:34px; padding:4px 10px; border:1px solid var(--neutral-line); border-radius:6px; }
-.weekly-api-summary { display:flex; flex-wrap:wrap; align-items:baseline; gap:12px 20px; margin:26px 0 10px; }
+.weekly-api-summary { display:grid; grid-template-columns: minmax(0, 13rem) minmax(0, 1fr); align-items:baseline; gap:12px 20px; margin:26px 0 10px; }
 .weekly-api-value { font:600 32px var(--sans); font-variant-numeric:tabular-nums; }
 .weekly-api-qualifier { display:flex; flex-wrap:wrap; gap:6px 16px; font-size:12px; color:var(--neutral-muted); }
+.weekly-api-qualifier { grid-area:1 / 2; }
+.weekly-api-primary[data-mode="time"] .weekly-api-quota-qualifier,
+.weekly-api-primary[data-mode="quota"] .weekly-api-time-qualifier,
+.weekly-api-primary[data-mode="quota"] .weekly-api-controls label { visibility:hidden; }
+.weekly-api-modes { display:inline-flex; gap:2px; padding:3px; border:1px solid var(--neutral-line); border-radius:9px; }
+.weekly-api-modes button { min-height:30px; padding:4px 8px; border:0; border-radius:6px; background:transparent; color:var(--neutral-muted); font:inherit; white-space:nowrap; cursor:pointer; }
+.weekly-api-modes button[aria-pressed="true"] { background:var(--neutral-ink); color:var(--neutral-surface); }
 .weekly-api-canvas { position:relative; min-width:0; }
-.weekly-api-canvas svg { width:100%; height:auto; display:block; touch-action:pan-y; }
+.weekly-api-canvas svg { width:100%; height:300px; display:block; touch-action:pan-y; }
+.weekly-api-canvas .weekly-api-outgoing { position:absolute; inset:0; pointer-events:none; }
 .weekly-api-canvas svg text { fill:var(--neutral-muted); font:11px var(--sans); }
 .weekly-api-state { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; text-align:center; padding:20px; }
 .weekly-api-state p { margin:0; }
@@ -4164,6 +4172,13 @@ body[data-dashboard-page="allowance"] > .topbar { grid-template-columns:auto aut
 .weekly-api-line { stroke:var(--neutral-ink); stroke-width:1.8; stroke-linejoin:round; }
 .weekly-api-raw { stroke:var(--neutral-muted); stroke-width:1; opacity:.35; }
 .weekly-api-guide { stroke:var(--neutral-muted); stroke-width:1; stroke-dasharray:3 4; }
+.weekly-api-quota-bar { fill:var(--neutral-ink); opacity:.45; }
+.weekly-api-quota-bar.is-selected { opacity:1; }
+.weekly-api-quota-gap { fill:url(#weekly-api-quota-hatch); }
+.weekly-api-quota-gap.is-selected { stroke:var(--neutral-muted); stroke-dasharray:3 4; }
+.weekly-api-primary[data-mode="quota"] .weekly-api-canvas svg { cursor:pointer; }
+.weekly-api-primary[data-mode="quota"] .weekly-api-time { opacity:0; pointer-events:none; }
+.weekly-api-primary[data-mode="quota"] .weekly-api-canvas:has(.weekly-api-time:focus-visible) > svg:first-child { outline:2px solid var(--neutral-ink); outline-offset:3px; }
 .weekly-api-time { position:absolute; left:56px; top:240px; width:calc(100% - 64px); height:24px; margin:0; padding:0; appearance:none; -webkit-appearance:none; background:transparent; cursor:pointer; }
 .weekly-api-time::-webkit-slider-runnable-track { height:2px; background:var(--neutral-line); }
 .weekly-api-time::-webkit-slider-thumb { appearance:none; -webkit-appearance:none; width:12px; height:12px; border:0; border-radius:50%; margin-top:-5px; background:var(--neutral-ink); }
@@ -4177,8 +4192,8 @@ body[data-dashboard-page="allowance"] > .topbar { grid-template-columns:auto aut
 @media(max-width:640px) {
  .weekly-api-heading { align-items:flex-start; }
  .weekly-api-controls { width:100%; gap:10px; }
- .weekly-api-summary { margin-top:18px; }
- .weekly-api-qualifier { display:grid; }
+ .weekly-api-summary { grid-template-columns:minmax(0, 1fr); margin-top:18px; }
+ .weekly-api-qualifier { grid-area:2 / 1; }
  .weekly-api-controls label { min-width:0; }
 }
 @media(max-width:760px) {

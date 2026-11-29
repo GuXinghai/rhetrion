@@ -203,6 +203,18 @@ while the fitted calibration remains retained. If the chart projection is
 unavailable, the previous curve keeps its own calculation time and evidence
 cutoff in the freshness envelope.
 
+`weekly-api-interval-v2` records observed quota-axis endpoints and a
+report-local cycle ordinal in each row's `quotaPosition`. Explicit `null`
+means the endpoints or cycle cannot be established. A known quota position
+can coexist with an unavailable cost. `apiUsd` is the interval amount and
+`weeklyUsd` is the interval's full-week equivalent. The chart uses the same
+validated accounting generation in both views. A cached v1 projection is an
+outdated derived result. The first ordinary refresh rebuilds and replaces the
+accounting cache from the committed index, including when ingestion adds no
+facts. The persisted index and historical preservation envelopes retain their
+existing formats. The runtime validators accept only the current interval
+format.
+
 Generic reset evidence assigns distinct cycle identities when a provider
 reuses a scheduled deadline. Exact duplicate observations retain coverage
 from each contributing dataset. A rolling forecast uses only distinct cycles
