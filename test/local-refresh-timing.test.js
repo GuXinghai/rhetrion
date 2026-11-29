@@ -3,6 +3,16 @@ import assert from "node:assert/strict";
 import { createLocalRefreshTimer, createLocalRefreshTimingRecorder, reportLocalRefreshReuseDiagnostic, reportLocalRefreshOriginDiagnostic, LOCAL_REFRESH_TIMING_STAGES } from "../src/local-refresh-timing.js";
 import { LocalCompanionRefreshController } from "../src/local-companion-refresh.js";
 
+test("the fast-path weekly chart timing stage admits and records projection work", async () => {
+  const recorder = createLocalRefreshTimingRecorder();
+  const timer = createLocalRefreshTimer({ onTiming: recorder.record });
+  const chart = { status: "available" };
+  assert.equal(await timer.measure("accounting_weekly_refresh", async () => chart), chart);
+  assert.deepEqual(recorder.snapshot().stages.map(({ stage, calls, failed }) => ({ stage, calls, failed })), [
+    { stage: "accounting_weekly_refresh", calls: 1, failed: 0 },
+  ]);
+});
+
 test("monotonic timing keeps inclusive spans, isolates snapshots and freezes settlement", async () => {
   let ms = 0;
   const clock = () => ms;
