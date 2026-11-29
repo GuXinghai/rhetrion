@@ -72,6 +72,25 @@ test("an append requests the committed byte and accepts only bounded response ev
   assert.throws(() => reader.read({ key: sourceKey, offset: 6000, previous: before }), /Invalid SSH rollout cursor/u);
 });
 
+test("quota trajectory receipts require an observed percentage and retain legacy byte cursors", async () => {
+  const receipt = { plan: "pro", usedPercent: 0, resetAt: 1800000000, at: 1780000000000, end: after.size, turnKey: "e".repeat(64) };
+  const page = { status: "page", stat: after, offset: after.size, anchor: "f".repeat(64),
+    bytesRead: 200, verificationBytes: 10096, rows: [], quota: [receipt], deferred: false,
+    carry, prefixDigest: "8".repeat(64), rejectedUsage: 0, work: [] };
+  const { reader, calls } = harness(() => page);
+  const cursor = { key: sourceKey, offset: before.size, previous: before, anchor: "b".repeat(64),
+    carry: { ...carry, weeklyQuota: { plan: "pro", at: 1780000000000, resetAt: 1800000000 } } };
+  for (const usedPercent of [0, 19.25, 100]) {
+    receipt.usedPercent = usedPercent;
+    assert.deepEqual(await reader.read(cursor), page);
+    assert.equal(calls.at(-1).request.carry.weeklyQuota, null);
+  }
+  for (const usedPercent of [-1, 101, null, undefined, "25"]) {
+    receipt.usedPercent = usedPercent;
+    assert.deepEqual(await reader.read(cursor), { status: "invalid_projection" });
+  }
+});
+
 test("work replay is limited to the committed prefix and admits no response receipts", async () => {
   const page = { status: "page", stat: after, offset: before.size, anchor: "f".repeat(64),
     bytesRead: before.size, verificationBytes: 10096, rows: [], quota: [], deferred: false, carry, prefixDigest: "8".repeat(64), rejectedUsage: 0,

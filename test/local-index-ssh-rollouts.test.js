@@ -256,7 +256,7 @@ test("scoped SSH quota receipts survive page splits and revoke without losing re
         rows: offset === 0 ? [{ responseKey, threadKey, turnKey, at: responseAt, end: 100, evidence,
           tokens: { input_tokens: 500, cached_input_tokens: 200, cache_write_input_tokens: null,
             output_tokens: 100, reasoning_output_tokens: 20, total_tokens: 600 } }] : [],
-        quota: end === 200 ? [{ plan: "pro", at: responseAt + 1000, turnKey, resetAt: resetAtMs / 1000, end: 200 }] : [] };
+        quota: end === 200 ? [{ plan: "pro", at: responseAt + 1000, turnKey, usedPercent: 11, resetAt: resetAtMs / 1000, end: 200 }] : [] };
     },
   } }], { now: () => now });
   const refresh = (sshPoll, sshQuotaBindings) => refreshLocalIndex({ codexHome, indexFile, sshPoll, sshQuotaBindings });
@@ -282,6 +282,10 @@ test("scoped SSH quota receipts survive page splits and revoke without losing re
   };
   assert.equal(qualify(sourceB.id, bindings), null, "the pending page has not supplied same-turn quota evidence");
   await refresh(b, bindings);
+  const checked = openLocalIndexStore(indexFile, { readOnly: true });
+  try {
+    assert.equal(checked.prepare("SELECT used_percent FROM ssh_quota_receipt WHERE source_id=?").get(sourceB.id).used_percent, 11);
+  } finally { checked.close(); }
   assert.deepEqual(qualify(sourceB.id, bindings), { planType: "pro", resetAtMs });
   assert.equal(qualify(sourceA.id, bindings), null);
   assert.equal(qualify(sourceA.id, [{ ...binding, sourceKey: sourceA.sourceKey }]), null, "an alias does not adopt older source keys");
@@ -369,7 +373,7 @@ test("SSH replacement keeps committed responses and resumes from the replacement
   conflicting = true;
   assert.equal((await run(poller())).sshCoverage.status, "partial");
   const legacy = openLocalIndexStore(indexFile, { readOnly: true });
-  try { assert.equal(readLocalIndexUserVersion(legacy), 13); }
+  try { assert.equal(readLocalIndexUserVersion(legacy), 16); }
   finally { legacy.close(); }
   conflicting = false;
   assert.equal((await run(poller())).sshCoverage.status, "partial");
@@ -389,7 +393,7 @@ test("SSH replacement keeps committed responses and resumes from the replacement
   assert.deepEqual(readOffsets.at(-1), [180, "3"]);
   const database = openLocalIndexStore(indexFile, { readOnly: true });
   try {
-    assert.equal(readLocalIndexUserVersion(database), 13);
+    assert.equal(readLocalIndexUserVersion(database), 16);
     assert.equal(database.prepare("SELECT count(*) AS n FROM ssh_source_origin WHERE registration_key IS NOT NULL").get().n, 2);
     const rows = database.prepare(`SELECT s.presence,s.scanned_bytes,count(u.source_id) AS events
       FROM source s LEFT JOIN usage_event u ON u.source_id=s.id GROUP BY s.id ORDER BY s.id`).all();

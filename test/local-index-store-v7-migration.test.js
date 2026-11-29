@@ -8,9 +8,9 @@ import test from 'node:test';
 import { refreshLocalIndex } from '../src/local-index-refresh.js';
 import { createWindowsFilesystemAdapter } from '../src/platform/index.js';
 import { createLocalIndexWriter, loadCatalog, LOCAL_INDEX_PARSER_VERSION, LOCAL_INDEX_STORE_USER_VERSION,
-  LOCAL_INDEX_TYPED_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION,
+  LOCAL_INDEX_TYPED_SOURCE_USER_VERSION, LOCAL_INDEX_SSH_PERCENT_WORK_USER_VERSION,
   openLocalIndexStore, openLocalIndexEvidenceStore,
-  readLocalIndexIdentityBeforeMigration, setLocalIndexSshOrigin } from '../src/local-index-store.js';
+  ensureLocalIndexSshQuotaPercent, readLocalIndexIdentityBeforeMigration, setLocalIndexSshOrigin } from '../src/local-index-store.js';
 
 function fixture() {
   const root = resolve('.release-build', `local-index-schema11-${randomUUID()}`);
@@ -84,6 +84,32 @@ test('Windows rejects broad index and WAL sidecar ACLs and replays a protected i
     assert.equal(database.prepare('SELECT COUNT(*) AS n FROM usage_event').get().n, 1);
   } finally { database.close(); }
   assert.equal(read(), 1);
+});
+
+test('a retained SSH receipt keeps its unknown percentage across rollback and retry', t => {
+  const workspace = fixture();
+  t.after(() => workspace.cleanup());
+  seed(workspace.file);
+  const db = openLocalIndexStore(workspace.file);
+  try {
+    const { id } = db.prepare('SELECT id FROM source').get();
+    const turn = Buffer.alloc(32, 81);
+    db.exec('BEGIN IMMEDIATE');
+    setLocalIndexSshOrigin(db, id, Buffer.alloc(32, 82));
+    db.prepare("INSERT INTO ssh_quota_receipt VALUES(?, 12, ?, 123, 'pro', 999)").run(id, turn);
+    db.exec('COMMIT');
+    db.exec('BEGIN IMMEDIATE');
+    ensureLocalIndexSshQuotaPercent(db);
+    db.exec('ROLLBACK');
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, LOCAL_INDEX_TYPED_SOURCE_USER_VERSION);
+    db.exec('BEGIN IMMEDIATE');
+    ensureLocalIndexSshQuotaPercent(db);
+    ensureLocalIndexSshQuotaPercent(db);
+    db.exec('COMMIT');
+    assert.equal(db.prepare('SELECT used_percent FROM ssh_quota_receipt').get().used_percent, null);
+    assert.throws(() => db.exec('UPDATE ssh_quota_receipt SET used_percent=100.1'), /CHECK/iu);
+    assert.deepEqual(Buffer.from(db.prepare('SELECT turn_key FROM ssh_quota_receipt').get().turn_key), turn);
+  } finally { db.close(); }
 });
 
 test('interrupted typed SSH schema publication rolls back and reopens with its prior facts', t => {
@@ -172,7 +198,7 @@ test('future store rejects every reader and writer before journal-mode changes',
   const f = fixture();
   try {
     seed(f.file); const db = new DatabaseSync(f.file);
-    db.exec(`PRAGMA journal_mode=DELETE; PRAGMA user_version=${LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION + 1}`); db.close();
+    db.exec(`PRAGMA journal_mode=DELETE; PRAGMA user_version=${LOCAL_INDEX_SSH_PERCENT_WORK_USER_VERSION + 1}`); db.close();
     const before = readFileSync(f.file);
     for (const options of [{ readOnly: true }, {}, { create: true }]) assert.throws(() => openLocalIndexStore(f.file, options), { code: 'local_index_newer_version' });
     assert.throws(() => openLocalIndexEvidenceStore(f.file), { code: 'local_index_newer_version' });

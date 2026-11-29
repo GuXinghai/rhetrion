@@ -9,8 +9,8 @@ import { stableJson } from "../../src/export/canonical-json.js";
 import { openOperation } from "./release-operation.mjs";
 import { selectUsageStateBundle } from "./usage-state-bundle.mjs";
 import { LOCAL_INDEX_STORE_APPLICATION_ID, LOCAL_INDEX_STORE_USER_VERSION, LOCAL_INDEX_STORE_FAMILY,
-  hasLocalIndexResponseWork, LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION,
-  LOCAL_INDEX_SSH_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_SOURCE_USER_VERSION } from "../../src/local-index-store.js";
+  hasLocalIndexResponseWork, hasTypedLocalIndexSshOrigin,
+  LOCAL_INDEX_SSH_SOURCE_USER_VERSION } from "../../src/local-index-store.js";
 import { LOCAL_COLLECTOR_STATE_SCHEMA_VERSION } from "../../src/local-collector-state.js";
 
 // Explicit qualification adapter only: no production selector, profile
@@ -431,7 +431,7 @@ export async function openUsageBundleFreezeQualification(options) {
             && version === (timing[1] === "inference-timing-tool-free-v1" ? 5 : 4);
           const responseWork = core?.application === LOCAL_INDEX_STORE_APPLICATION_ID && hasLocalIndexResponseWork(db, version);
           const typedSourceStore = core?.application === LOCAL_INDEX_STORE_APPLICATION_ID
-            && [LOCAL_INDEX_TYPED_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION].includes(version);
+            && hasTypedLocalIndexSshOrigin(version);
           const sshGenerationStore = typedSourceStore || core?.application === LOCAL_INDEX_STORE_APPLICATION_ID
             && version === LOCAL_INDEX_SSH_SOURCE_USER_VERSION;
           if (application !== (core?.application ?? 0x54425450)

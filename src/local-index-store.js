@@ -71,6 +71,8 @@ export const LOCAL_INDEX_SSH_SOURCE_USER_VERSION = 12;
 export const LOCAL_INDEX_TYPED_SOURCE_USER_VERSION = 13;
 export const LOCAL_INDEX_WORK_CONTEXT_USER_VERSION = 14;
 export const LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION = 15;
+export const LOCAL_INDEX_SSH_PERCENT_USER_VERSION = 16;
+export const LOCAL_INDEX_SSH_PERCENT_WORK_USER_VERSION = 17;
 export { IMPACT_SCHEMA_VERSION };
 // A confirmed native response receipt repaired this derived model. Reparse clears it.
 export const EVENT_FLAG_RUNTIME_MODEL = 32;
@@ -484,7 +486,8 @@ function openIndexConnection(path, { readOnly, create = false, identityOnly = fa
         && header.readUInt32BE(68) === LOCAL_INDEX_STORE_APPLICATION_ID
         && [LOCAL_INDEX_STORE_USER_VERSION, LOCAL_INDEX_SSH_SOURCE_USER_VERSION,
           LOCAL_INDEX_TYPED_SOURCE_USER_VERSION, LOCAL_INDEX_WORK_CONTEXT_USER_VERSION,
-          LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION].includes(header.readUInt32BE(60)) }),
+          LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION, LOCAL_INDEX_SSH_PERCENT_USER_VERSION,
+          LOCAL_INDEX_SSH_PERCENT_WORK_USER_VERSION].includes(header.readUInt32BE(60)) }),
     });
   }
   catch (error) {
@@ -533,17 +536,22 @@ function assertFamily(database, {
     throw fixedError("local_index_family_mismatch");
   }
   // Fail closed on newer state: an older binary must not write it.
-  if (userVersion > LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION) {
+  if (userVersion > LOCAL_INDEX_SSH_PERCENT_WORK_USER_VERSION) {
     throw fixedError("local_index_newer_version");
   }
   if ([LOCAL_INDEX_SSH_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_SOURCE_USER_VERSION,
-    LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION].includes(userVersion)
+    LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION, LOCAL_INDEX_SSH_PERCENT_USER_VERSION,
+    LOCAL_INDEX_SSH_PERCENT_WORK_USER_VERSION].includes(userVersion)
       && !database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_source_generation'").get()) {
     throw fixedError("local_index_family_mismatch");
   }
   if (hasTypedLocalIndexSshOrigin(userVersion)
       && database.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table'
         AND name IN ('ssh_source_origin','ssh_quota_receipt','ssh_response_turn')`).get().n !== 3) {
+    throw fixedError("local_index_family_mismatch");
+  }
+  if (hasLocalIndexSshQuotaPercent(userVersion)
+      && !database.prepare("SELECT 1 FROM pragma_table_info('ssh_quota_receipt') WHERE name='used_percent'").get()) {
     throw fixedError("local_index_family_mismatch");
   }
   if (hasLocalIndexResponseWork(database, userVersion)
@@ -985,12 +993,16 @@ export function readLocalIndexUserVersion(database) {
   return Number(database.prepare("PRAGMA user_version").get().user_version);
 }
 
-function hasTypedLocalIndexSshOrigin(version) {
-  return version === LOCAL_INDEX_TYPED_SOURCE_USER_VERSION || version === LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION;
+export function hasLocalIndexSshQuotaPercent(version) {
+  return version === LOCAL_INDEX_SSH_PERCENT_USER_VERSION || version === LOCAL_INDEX_SSH_PERCENT_WORK_USER_VERSION;
+}
+
+export function hasTypedLocalIndexSshOrigin(version) {
+  return hasLocalIndexSshQuotaPercent(version) || version === LOCAL_INDEX_TYPED_SOURCE_USER_VERSION || version === LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION;
 }
 
 export function hasLocalIndexResponseWork(database, version = readLocalIndexUserVersion(database)) {
-  return version === LOCAL_INDEX_WORK_CONTEXT_USER_VERSION || version === LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION;
+  return version === LOCAL_INDEX_SSH_PERCENT_WORK_USER_VERSION || version === LOCAL_INDEX_WORK_CONTEXT_USER_VERSION || version === LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION;
 }
 
 function saveResponseWorkContext(database, event, candidate) {
@@ -1009,7 +1021,8 @@ function saveResponseWorkContext(database, event, candidate) {
     if (version === LOCAL_INDEX_SSH_SOURCE_USER_VERSION) {
       throw fixedError("local_index_response_work_upgrade_required");
     }
-    const next = version === LOCAL_INDEX_TYPED_SOURCE_USER_VERSION
+    const next = version === LOCAL_INDEX_SSH_PERCENT_USER_VERSION ? LOCAL_INDEX_SSH_PERCENT_WORK_USER_VERSION
+      : version === LOCAL_INDEX_TYPED_SOURCE_USER_VERSION
       ? LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION : LOCAL_INDEX_WORK_CONTEXT_USER_VERSION;
     database.exec(`
       CREATE TABLE response_work_context(
@@ -1075,6 +1088,19 @@ export function setLocalIndexSshOrigin(database, sourceId, registrationKey) {
   database.prepare(`INSERT INTO ssh_source_origin(source_id,registration_key) VALUES(?,?)
     ON CONFLICT(source_id) DO UPDATE SET registration_key=COALESCE(ssh_source_origin.registration_key,excluded.registration_key)`)
     .run(sourceId, registrationKey);
+}
+
+/** Upgrade receipts atomically with their first percentage-bearing publication. */
+export function ensureLocalIndexSshQuotaPercent(database) {
+  if (!database.isTransaction) throw fixedError("local_index_upgrade_transaction_required");
+  const version = readLocalIndexUserVersion(database);
+  if (hasLocalIndexSshQuotaPercent(version)) return;
+  if (!hasTypedLocalIndexSshOrigin(version)) throw fixedError("local_index_family_mismatch");
+  const next = version === LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION
+    ? LOCAL_INDEX_SSH_PERCENT_WORK_USER_VERSION : LOCAL_INDEX_SSH_PERCENT_USER_VERSION;
+  database.exec(`ALTER TABLE ssh_quota_receipt ADD COLUMN used_percent REAL
+    CHECK(used_percent IS NULL OR used_percent BETWEEN 0 AND 100);
+    PRAGMA user_version=${next};`);
 }
 
 export function readLocalIndexSshGeneration(database, rootKey) {

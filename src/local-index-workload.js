@@ -103,9 +103,9 @@ export async function readWorkloadQuotaEvidence({stateFile,fromMs,nowMs,historyF
 }
 
 /** Only direct scoped collector observations can support SSH owner claims. */
-export async function readSshQuotaLocalHistory({ stateFile, bindings, nowMs, signal }) {
-  if (!bindings?.length || typeof stateFile !== "string") return {};
-  const fromMs = Math.max(0, Math.min(nowMs, ...bindings.map(row => row.fromMs)) - 7 * 86_400_000);
+export async function readSshQuotaLocalHistory({ stateFile, bindings, firstReceiptMs, nowMs, signal }) {
+  if ((!bindings?.length && !Number.isSafeInteger(firstReceiptMs)) || typeof stateFile !== "string") return {};
+  const fromMs = Math.max(0, Math.min(nowMs, firstReceiptMs ?? nowMs, ...(bindings ?? []).map(row => row.fromMs)) - 7 * 86_400_000);
   try {
     const receipt = await readWorkloadQuotaEvidence({ stateFile, fromMs, nowMs, signal });
     const { historyQuota, lastIdentity } = quotaContexts.get(receipt);
@@ -390,7 +390,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
       };
       const bucketProjectionReady=readWorkProjectionStatuses(database).workload_bucket?.status==="ready"
         &&rollupBasisCurrent(database);
-      if(!bucketProjectionReady || sshQuotaBindings?.length && sshSessions.size){
+      if(!bucketProjectionReady || admitSsh.hasCandidates && sshSessions.size){
         // The statement is half-open; the reader's window includes nowMs.
         for(const r of rawUsageStmt.iterate(evidenceFrom,nowMs+1))addRawUsage(r);
       }else{

@@ -281,6 +281,17 @@ test('Pro 200 weekly pricing keeps all usage and reserves Ultrafast prices for G
   assert.equal(unpriced.usageEvents, 1);
   assert.equal(unpriced.weeklyUsd, null);
 });
+test('trajectory-based SSH admission accepts a minute of reset jitter only within the matched cycle', async () => {
+  for (const [delta, inferred, expected] of [[60_000, true, 200], [-60_000, true, 200],
+    [60_001, true, null], [1, false, null]]) {
+    const event = usage(5, '2');
+    event.weeklyApiOrigin = {
+      sshWeeklyResetAtMs: start + 10080 * minute + delta, sshQuotaInferred: inferred, originKnown: true,
+    };
+    const result = await build([[0, 0], [10, 1]], [event]);
+    assert.equal(result.rows[0].weeklyUsd, expected);
+  }
+});
 test('SSH spend without quota-account proof prevents an equivalent estimate for that interval only',async()=>{
  const remote=usage(5,'9');
  Object.defineProperty(remote,'weeklyApiOrigin',{value:{

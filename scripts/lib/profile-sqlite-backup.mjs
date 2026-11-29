@@ -7,8 +7,8 @@ import { stableJson } from "../../src/export/canonical-json.js";
 import { loadWindowsLegacyStateReadBinding } from "../../src/platform/index.js";
 import {
   LOCAL_INDEX_STORE_APPLICATION_ID, LOCAL_INDEX_STORE_USER_VERSION, LOCAL_INDEX_STORE_FAMILY,
-  hasLocalIndexResponseWork, LOCAL_INDEX_WORK_CONTEXT_USER_VERSION, LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION,
-  LOCAL_INDEX_SSH_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_SOURCE_USER_VERSION,
+  hasLocalIndexResponseWork, hasTypedLocalIndexSshOrigin, LOCAL_INDEX_WORK_CONTEXT_USER_VERSION,
+  LOCAL_INDEX_SSH_SOURCE_USER_VERSION,
 } from "../../src/local-index-store.js";
 import { LOCAL_COLLECTOR_STATE_SCHEMA_VERSION } from "../../src/local-collector-state.js";
 
@@ -142,7 +142,7 @@ export async function verifyColdLocalStateBackup(options) {
     const userVersion = database.prepare("PRAGMA user_version").get().user_version;
     const responseWork = family === "index" && hasLocalIndexResponseWork(database, userVersion);
     const typedSourceStore = family === "index"
-      && [LOCAL_INDEX_TYPED_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION].includes(userVersion);
+      && hasTypedLocalIndexSshOrigin(userVersion);
     const sshGenerationStore = typedSourceStore || family === "index" && userVersion === LOCAL_INDEX_SSH_SOURCE_USER_VERSION;
     if (database.prepare("PRAGMA application_id").get().application_id !== definition.applicationId
         || userVersion !== definition.userVersion && !sshGenerationStore && !responseWork) fail("DATABASE_UNSUPPORTED");
@@ -192,8 +192,8 @@ export async function verifyColdLocalStateBackup(options) {
         const userVersion = header.readUInt32BE(60);
         if (header.readUInt32BE(68) !== definition.applicationId
             || userVersion !== definition.userVersion
-              && !(family === "index" && [LOCAL_INDEX_SSH_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_SOURCE_USER_VERSION,
-                LOCAL_INDEX_WORK_CONTEXT_USER_VERSION, LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION].includes(userVersion))) fail("DATABASE_UNSUPPORTED");
+              && !(family === "index" && (hasTypedLocalIndexSshOrigin(userVersion)
+                || [LOCAL_INDEX_SSH_SOURCE_USER_VERSION, LOCAL_INDEX_WORK_CONTEXT_USER_VERSION].includes(userVersion)))) fail("DATABASE_UNSUPPORTED");
       } finally { header.fill(0); }
     }
     let saltSha256 = null;

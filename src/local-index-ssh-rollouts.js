@@ -4,7 +4,7 @@ import { localDigest } from "./local-index-identity.js";
 import { SSH_ROLLOUT_SOURCE_PREFIX, sshRegistrationKey } from "./local-index-ssh-identity.js";
 import { createLocalIndexSshResponseOverlap } from "./local-index-ssh-response-overlap.js";
 import { committedPredicate } from "./local-index-rollup.js";
-import { readLocalIndexSshGeneration, reasoningEffortOrdinal, setLocalIndexSshGeneration, setLocalIndexSshOrigin } from "./local-index-store.js";
+import { ensureLocalIndexSshQuotaPercent, readLocalIndexSshGeneration, reasoningEffortOrdinal, setLocalIndexSshGeneration, setLocalIndexSshOrigin } from "./local-index-store.js";
 import { normalizeProviderTier } from "./providers/codex/logs.js";
 
 const WORK_VERSION = 1;
@@ -161,12 +161,13 @@ function publish({ database, writer, deviceSalt, classify, find, count, gaps, ke
     const source = backfill ? { id: prior.id, created: false }
       : writer.registerSource({ sourceLocal: key, sessionId, surfaceId, path, rolloutKey, sizeBytes, mtimeMs });
     setLocalIndexSshOrigin(database, source.id, source.created ? registrationKey : null);
+    ensureLocalIndexSshQuotaPercent(database);
     const receiptTurn = value => localDigest(deviceSalt, "ssh-quota-turn-v1", value);
     const writeTurn = database.prepare("INSERT INTO ssh_response_turn(source_id,source_offset,turn_key) VALUES(?,?,?)");
     const writeQuota = database.prepare(`INSERT INTO ssh_quota_receipt(
-      source_id,source_offset,turn_key,observed_at_ms,plan_type,reset_at_ms) VALUES(?,?,?,?,?,?)`);
+      source_id,source_offset,turn_key,observed_at_ms,plan_type,reset_at_ms,used_percent) VALUES(?,?,?,?,?,?,?)`);
     for (const row of page.quota ?? []) {
-      writeQuota.run(source.id, row.end, receiptTurn(row.turnKey), row.at, row.plan, row.resetAt * 1000);
+      writeQuota.run(source.id, row.end, receiptTurn(row.turnKey), row.at, row.plan, row.resetAt * 1000, row.usedPercent);
     }
     const oldEventCount = count.get(source.id).n;
     let minAt = Infinity;

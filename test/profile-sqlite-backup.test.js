@@ -11,7 +11,7 @@ import {
   verifyColdLocalStateBackup,
 } from "../scripts/lib/profile-sqlite-backup.mjs";
 import { commitLocalCollectorState } from "../src/local-collector-state.js";
-import { openLocalIndexStore, setLocalIndexSshGeneration, setLocalIndexSshOrigin } from "../src/local-index-store.js";
+import { ensureLocalIndexSshQuotaPercent, openLocalIndexStore, setLocalIndexSshGeneration, setLocalIndexSshOrigin } from "../src/local-index-store.js";
 import { refreshLocalIndex } from "../src/local-index-refresh.js";
 import { generateOwnedSyntheticCodexCorpus as generateSyntheticCodexCorpus } from "./helpers/local-index-facts.js";
 import { copyWindowsLegacyState, loadWindowsLegacyStateReadBinding } from "../src/platform/index.js";
@@ -109,17 +109,18 @@ test("a cold v12 index backup includes the active SSH generations", async t => {
   });
 });
 
-test("a cold v13 index backup preserves typed SSH origin and receipt tables", async t => {
+for (const version of [13, 16]) test(`a cold v${version} index backup preserves typed SSH origin and receipt tables`, async t => {
   const value = await fixture(t, "index", { populate: true, mutate(database) {
     const source = database.prepare("SELECT id,source_local FROM source ORDER BY id LIMIT 1").get();
     database.exec("BEGIN IMMEDIATE");
     setLocalIndexSshOrigin(database, source.id, Buffer.alloc(32, 23));
     setLocalIndexSshGeneration(database, Buffer.alloc(32, 42), source.source_local);
+    if (version === 16) ensureLocalIndexSshQuotaPercent(database);
     database.exec("COMMIT");
   } });
   await preserved(value, async () => {
     const { report } = await verifyColdLocalStateBackup(value.options);
-    assert.equal(report.userVersion, 13);
+    assert.equal(report.userVersion, version);
     assert.equal(report.tables.ssh_source_generation, 1);
     assert.equal(report.tables.ssh_source_origin, 1);
     assert.equal(report.tables.ssh_quota_receipt, 0);

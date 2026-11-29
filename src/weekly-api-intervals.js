@@ -1,4 +1,5 @@
 import { addUsdStrings, APP_OFFICIAL_PRICE_CARDS } from "@app-usagemonitor/accounting";
+import { SSH_QUOTA_RESET_TOLERANCE_MS } from "./local-index-ssh-identity.js";
 import { classifyUsageAttribution, planEraForInterval,
   planAttributionContextKey, QUOTA_RESET_CLASSIFICATION_POLICY } from "@app-usagemonitor/quota-analysis";
 
@@ -150,7 +151,8 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
         row.reason ??= "usage_attribution_unresolved";
         continue;
       }
-      if (info?.sshWeeklyResetAtMs != null && info.sshWeeklyResetAtMs !== resets.get(row)) {
+      if (info?.sshWeeklyResetAtMs != null && Math.abs(info.sshWeeklyResetAtMs - resets.get(row))
+          > (info.sshQuotaInferred ? SSH_QUOTA_RESET_TOLERANCE_MS : 0)) {
         row.reason ??= "usage_attribution_unresolved";
         continue;
       }

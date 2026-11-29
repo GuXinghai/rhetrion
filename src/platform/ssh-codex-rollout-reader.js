@@ -54,7 +54,7 @@ def prefix_hash(file, length):
         length -= len(chunk)
     return result
 
-def files(partition):
+def files(partition, historical=False):
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     if not home.is_absolute() or not owned(home.lstat(), stat.S_ISDIR):
         raise ValueError()
@@ -83,11 +83,12 @@ def files(partition):
             dirs[:] = [name for name in dirs if owned((Path(directory) / name).lstat(), stat.S_ISDIR)]
             for name in names:
                 path = Path(directory) / name
-                if not NAME.fullmatch(name):
+                logical_name = name[:-4] if historical and name.endswith('.jsonl.zst') else name
+                if not NAME.fullmatch(logical_name):
                     continue
                 info = path.lstat()
                 if owned(info, stat.S_ISREG) and info.st_nlink == 1:
-                    relative = path.relative_to(home)
+                    relative = path.with_name(logical_name).relative_to(home)
                     parts = relative.parts
                     hint = "archive" if parts[0] == "archived_sessions" else "all"
                     if parts[0] == "sessions" and len(parts) == 5 and re.fullmatch(r"\d{4}/\d{2}/\d{2}", "/".join(parts[1:4])):
@@ -155,7 +156,7 @@ def observe(record, payload, state, models, expected_thread):
         reset_turn(state)
         state["weeklyQuota"] = None
         return
-    if kind == "event_msg" and event == "token_count" and state["turnKey"] is not None:
+    if kind == "event_msg" and event == "token_count" and state["turnKey"] is not None and not state["workForeign"]:
         limits = payload.get("rate_limits")
         if not isinstance(limits,dict) or limits.get("limit_id") not in (None,"codex"): return
         plan = limits.get("plan_type")
@@ -171,7 +172,7 @@ def observe(record, payload, state, models, expected_thread):
                 continue
             if at.tzinfo is None or type(reset) is not int or not 0<reset<=SAFE//1000 or type(used) not in (int,float) or not 0<=used<=100:
                 continue
-            state["weeklyQuota"]=dict(resetAt=reset,plan=plan,at=int(at.timestamp()*1000))
+            state["weeklyQuota"]=dict(resetAt=reset,plan=plan,at=int(at.timestamp()*1000),usedPercent=used)
             break
         return
     if kind == "event_msg" and event == "thread_settings_applied":
@@ -318,17 +319,42 @@ def timing_line(line, end, models):
         return [end,0,"compacted",None]
     return None
 
+def archive_prefix(file, size):
+    # Owner-checked archive, decoded in memory without extracting plaintext.
+    import ctypes, ctypes.util, io
+    packed = file.read(64 * 1024 * 1024 + 1)
+    if len(packed) > 64 * 1024 * 1024: raise ValueError()
+    lib = ctypes.CDLL(ctypes.util.find_library("zstd") or "libzstd.so.1")
+    lib.ZSTD_decompressBound.argtypes = [ctypes.c_void_p,ctypes.c_size_t]
+    lib.ZSTD_decompressBound.restype = ctypes.c_ulonglong
+    bound = lib.ZSTD_decompressBound(packed,len(packed))
+    if not size <= bound <= PREFIX_LIMIT: raise ValueError()
+    output = ctypes.create_string_buffer(bound)
+    lib.ZSTD_decompress.argtypes = [ctypes.c_void_p,ctypes.c_size_t,ctypes.c_void_p,ctypes.c_size_t]
+    lib.ZSTD_decompress.restype = ctypes.c_size_t
+    length = lib.ZSTD_decompress(output,bound,packed,len(packed))
+    if not size <= length <= bound: raise ValueError()
+    return io.BytesIO(output[:size])
+
 def read(path, info, request):
     previous = request["previous"]
     offset = request["offset"]
     state = request["carry"]
     models = set(request["models"])
-    expected_thread = thread_key(NAME.fullmatch(path.name)[1])
+    historical = request["kind"] == "historical"
+    archived = historical and path.name.endswith(".zst")
+    expected_thread = thread_key(NAME.fullmatch(path.name[:-4] if archived else path.name)[1])
+    if historical and request["threadKey"] != expected_thread: return {"status":"replaced"}
     if state["threadKey"] is not None and state["threadKey"] != expected_thread:
         return {"status":"replaced"}
-    before = stats(info)
+    physical = stats(info)
+    before = dict(physical)
+    if historical:
+        span = request["committed"]
+        if not 0 < span <= PREFIX_LIMIT or (not archived and span > physical["size"]):return {"status":"replaced"}
+        before["size"] = span
     through = request["workThrough"]
-    verify_prefix = request["kind"] == "read"
+    verify_prefix = request["kind"] in ("read","historical")
     if verify_prefix and (offset and request["prefixDigest"] is None
                           or through is not None and request["workPrefixDigest"] is None):
         return {"status":"replaced"}
@@ -344,10 +370,15 @@ def read(path, info, request):
             return {"status":"unchanged","bytesRead":0}
     if verify_prefix and max(offset,through or 0) > PREFIX_LIMIT:
         return {"status":"verification_limit"}
-    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb",buffering=0) as file:
-        opened = os.fstat(file.fileno())
-        if stats(opened) != before or not owned(opened, stat.S_ISREG) or opened.st_nlink != 1:
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb",buffering=0) as physical_file:
+        opened = os.fstat(physical_file.fileno())
+        if stats(opened) != physical or not owned(opened, stat.S_ISREG) or opened.st_nlink != 1:
             return {"status":"changed"}
+        file = archive_prefix(physical_file,stop) if archived else physical_file
+        if historical:
+            size = min(ANCHOR,stop)
+            file.seek(stop-size)
+            if hashlib.sha256(file.read(size)).hexdigest() != request["committedAnchor"]:return {"status":"replaced"}
         if through is not None:
             if verify_prefix and prefix_hash(file,through).hexdigest() != request["workPrefixDigest"]:
                 return {"status":"replaced"}
@@ -365,7 +396,7 @@ def read(path, info, request):
             return {"status":"replaced"}
         file.seek(offset)
         data = file.read(min(LIMIT,stop-offset))
-        if stats(os.fstat(file.fileno())) != before or stats(path.lstat()) != before:
+        if stats(os.fstat(physical_file.fileno())) != physical or stats(path.lstat()) != physical:
             return {"status":"changed"}
     lines = data.split(b"\n")
     end = offset
@@ -419,11 +450,11 @@ def read(path, info, request):
                 rejectedUsage=rejected_usage,deferred=blocked or bool(lines[-1]) and offset+len(data)==before["size"])
 
 def main(request):
-    if request["kind"] == "discover":
+    if request["kind"] in ("discover","discover_history"):
         return dict(status="discovered",sources=[
             dict(key=key,stat=stats(info),partition=hint)
-            for key, _, info, hint in sorted(files("all"),key=lambda item:item[0])])
-    for key,path,info,_ in files(request["partition"]):
+            for key, _, info, hint in sorted(files("all",request["kind"]=="discover_history"),key=lambda item:item[0])])
+    for key,path,info,_ in files(request["partition"],request["kind"]=="historical"):
         if key == request["key"]:
             return read(path,info,request)
     return {"status":"missing"}
@@ -450,8 +481,8 @@ function validEvidence(evidence, keys, models) {
     && (evidence.tier === null || TIERS.has(evidence.tier))
     && (evidence.effort === null || EFFORTS.has(evidence.effort))
     && SURFACES.has(evidence.billingSurface)
-    && (evidence.weeklyQuota === null || exactKeys(evidence.weeklyQuota, ["resetAt","plan","at"])
-      && uint(evidence.weeklyQuota.resetAt) && uint(evidence.weeklyQuota.at)
+    && (evidence.weeklyQuota === null || exactKeys(evidence.weeklyQuota, ["resetAt","plan","at","usedPercent"])
+      && validUsedPercent(evidence.weeklyQuota.usedPercent) && uint(evidence.weeklyQuota.resetAt) && uint(evidence.weeklyQuota.at)
       && ["pro","prolite","plus"].includes(evidence.weeklyQuota.plan));
 }
 
@@ -516,9 +547,13 @@ function timingRecord(values, models, threadKey) {
   }
 }
 
+function validUsedPercent(value) {
+  return Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
 function validateReply(value, request, models) {
   if (exactKeys(value, ["status"]) && ["missing", "changed", "replaced", "unavailable", "line_limit", "verification_limit"].includes(value.status)) return value;
-  if (request.kind === "discover") {
+  if (["discover","discover_history"].includes(request.kind)) {
     if (exactKeys(value, ["status","sources"]) && value.status === "discovered"
         && Array.isArray(value.sources) && value.sources.length <= 32768
         && value.sources.every(item => exactKeys(item, ["key","stat","partition"]) && typeof item.key === "string"
@@ -571,8 +606,8 @@ function validateReply(value, request, models) {
       }
       prior = request.offset;
       for (const row of value.quota) {
-        if (!exactKeys(row, ["plan", "resetAt", "at", "end", "turnKey"])
-            || !["pro", "prolite", "plus"].includes(row.plan) || !uint(row.resetAt) || row.resetAt === 0
+        if (!exactKeys(row, ["plan", "resetAt", "at", "end", "turnKey", "usedPercent"])
+            || !validUsedPercent(row.usedPercent) || !["pro", "prolite", "plus"].includes(row.plan) || !uint(row.resetAt) || row.resetAt === 0
             || row.resetAt > Math.floor(Number.MAX_SAFE_INTEGER / 1000) || !uint(row.at)
             || typeof row.turnKey !== "string" || !HEX.test(row.turnKey)
             || !uint(row.end) || row.end <= prior || row.end > value.offset) return { status: "invalid_projection" };
@@ -636,8 +671,8 @@ export function createSshCodexRolloutReader({ executable, alias, reviewedModelId
     }).then(value => { signal?.throwIfAborted(); return value; });
   }
   return Object.freeze({
-    async discover({ signal } = {}) {
-      const reply = await invoke({ kind: "discover" }, signal);
+    async discover({ signal, historical = false } = {}) {
+      const reply = await invoke({ kind: historical ? "discover_history" : "discover" }, signal);
       if (reply.status !== "discovered") return reply;
       partitions = new Map(reply.sources.map(({ key, partition }) => [key, partition]));
       return { status: "discovered", sources: reply.sources.map(({ key, stat }) => ({ key, stat })) };
@@ -653,8 +688,8 @@ export function createSshCodexRolloutReader({ executable, alias, reviewedModelId
         models: [...models], partition: partitions.get(key) ?? "all" }, signal);
     },
     read: ({ key, offset = 0, previous = null, anchor = null, prefixDigest = null, deferred = false, carry = initialCarry(),
-      workThrough = null, workAnchor = null, workPrefixDigest = null, signal } = {}) => {
-      if (carry && !Object.hasOwn(carry, "weeklyQuota")) carry = { ...carry, weeklyQuota: null };
+      workThrough = null, workAnchor = null, workPrefixDigest = null, historical = null, signal } = {}) => {
+      if (carry && (!Object.hasOwn(carry, "weeklyQuota") || exactKeys(carry.weeklyQuota, ["resetAt","plan","at"]))) carry = { ...carry, weeklyQuota: null };
       if (carry && !Object.hasOwn(carry, "workForeign")) carry = { ...carry, workForeign: false };
       if (typeof key !== "string" || !HEX.test(key) || !uint(offset) || typeof deferred !== "boolean"
           || (offset === 0 ? anchor !== null && !(typeof anchor === "string" && HEX.test(anchor))
@@ -665,7 +700,11 @@ export function createSshCodexRolloutReader({ executable, alias, reviewedModelId
             || typeof workAnchor !== "string" || !HEX.test(workAnchor)))) {
         throw new TypeError("Invalid SSH rollout cursor");
       }
-      return invoke({ kind: "read", key, offset, previous, anchor, prefixDigest, deferred, carry, workThrough, workAnchor, workPrefixDigest, models: [...models],
+      if (historical !== null && (!exactKeys(historical, ["threadKey","committed","committedAnchor"])
+          || !HEX.test(historical.threadKey) || !HEX.test(historical.committedAnchor)
+          || !uint(historical.committed) || historical.committed === 0 || historical.committed > 256 * 1024 * 1024
+          || workThrough !== null)) throw new TypeError("Invalid historical SSH cursor");
+      return invoke({ kind: historical ? "historical" : "read", ...historical, key, offset, previous, anchor, prefixDigest, deferred, carry, workThrough, workAnchor, workPrefixDigest, models: [...models],
         partition: partitions.get(key) ?? "all" }, signal);
     },
   });

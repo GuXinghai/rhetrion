@@ -427,11 +427,29 @@ cannot supply speed evidence for SSH receipts. Project pricing splits UTC days
 at reviewed intraday tariff boundaries so each event retains its own rate.
 SSH records keep their observed billing surface and speed. Version 13 records
 the source type and an opaque registration key. Legacy sources migrate with a
-known type and unknown registration. Quota use needs a current owner declaration
-of the exact physical source generation plus matching local account observations,
-plan, weekly reset and a remote same-turn receipt. Remote receipts and response
+known type and unknown registration. An exact owner declaration can associate a
+source generation with independently observed local account and cycle evidence.
+Automatic attribution infers a shared weekly cycle when the registered host
+and the local collector observe two distinct matching rises in separate
+observation intervals. Both sides must report the same plan and weekly reset
+within one minute. A short source can use that host evidence when its own
+receipt agrees within the matched cycle. Account or cycle changes split the
+comparison. A matching reset or flat percentage alone cannot establish a host
+match. Remote receipts and response
 turn references commit with their respective pages, so a later page can supply
 the evidence. Missing or conflicting evidence leaves quota ownership unresolved.
+
+Receipt publication adds the nullable percentage column transactionally on the
+first percentage-bearing write (index version 16, or 17 with response work
+context). Earlier receipt percentages stay unknown until verified from their
+source. For owner-requested historical recovery,
+`scripts/recover-historical-ssh-quota.mjs` accepts an explicit time range and
+the enrolled SSH targets. Use `--inspect` to check the originals and
+`--rehearse` to apply the correction to a protected copy. With the app stopped,
+`--apply` preserves a pre-recovery index backup and journals the correction.
+Recovery checks the physical source and retained responses before supplying
+turn receipts or filling a missing model. Compressed originals are decoded in
+memory on the enrolled host.
 
 When the reader reports a same-path replacement, a verified page from offset
 zero starts a separate source generation. The catalog retains the prior

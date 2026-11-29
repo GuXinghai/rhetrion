@@ -96,7 +96,6 @@ export async function openLocalIndexCalibrationCorpus({
   onTiming = null, monotonicClock = undefined,
 }) {
   const timing = createLocalRefreshTimer({onTiming,clock:monotonicClock});
-  const sshQuotaScope = await readSshQuotaLocalHistory({ stateFile, bindings: sshQuotaBindings, nowMs: endMs, signal });
   let database;
   try {
     database = openLocalIndexStore(indexFile, { readOnly: true });
@@ -121,6 +120,12 @@ export async function openLocalIndexCalibrationCorpus({
       .map(row=>[Number(row.id),row.status==='available'&&row.scope_local!==null?Number(row.id):null]));
     const sshSources = new Set(database.prepare(`SELECT id FROM source s WHERE ${localIndexSshSourceExpression(database)}`)
       .all().map(row => Number(row.id)));
+    const firstReceiptMs = sshSources.size && database.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ssh_quota_receipt'",
+    ).get() ? database.prepare("SELECT MIN(observed_at_ms) AS atMs FROM ssh_quota_receipt").get().atMs : null;
+    const sshQuotaScope = await readSshQuotaLocalHistory({
+      stateFile, bindings: sshQuotaBindings, firstReceiptMs, nowMs: endMs, signal,
+    });
     const admitSsh = createSshQuotaAdmission(database, { bindings: sshQuotaBindings, ...sshQuotaScope });
     const planEvidence = calibrationPlanEvidence({ ordered: true, maximum: limits.weeklySnapshots });
     let processed = 0;
@@ -494,6 +499,7 @@ export async function openLocalIndexCalibrationCorpus({
       Object.defineProperty(projected, "weeklyApiOrigin", { get: () => ({...weeklyApiOrigins.get(sessionId),
         ...apiInfo,accountScope,sshQuotaUnattributed:ssh && assurance === null,
         sshWeeklyResetAtMs: assurance?.resetAtMs ?? null,
+        sshQuotaInferred: assurance?.method === "trajectory",
         quantityBasis: isResponse ? "reported-increment" : "reconstructed-counter-delta",
         quantityStartMs}) });
       return projected;

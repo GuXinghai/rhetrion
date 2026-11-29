@@ -503,9 +503,12 @@ function weeklyChartHasNewEvidence(database, previous, endMs, staleFromMs, revis
   // an intervening refresh relabelled the retained report to a newer generation.
   const repaired = database.prepare(`SELECT 1 FROM publication p
     JOIN source_change c ON c.commit_seq=p.commit_seq
-    JOIN change_fact_count f ON f.change_id=c.change_id AND f.fact_kind='usage'
+    JOIN change_fact_count f ON f.change_id=c.change_id
+    JOIN source s ON s.id=c.source_id
     WHERE (p.commit_seq>? OR p.committed_at_ms>=?)
-      AND c.reason='model_attribution_recovery' AND (f.old_count>0 OR f.new_count>0)
+      AND ((c.reason='model_attribution_recovery' AND f.fact_kind='usage')
+        OR (f.fact_kind='quota' AND ${localIndexSshSourceExpression(database)}))
+      AND (f.old_count>0 OR f.new_count>0)
     LIMIT 1`).get(previous.sourceGeneration, calculatedAt);
   if (repaired) return true;
 
