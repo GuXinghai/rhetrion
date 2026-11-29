@@ -327,7 +327,7 @@ function transitionAttributionState(snapshots, usageEvents, suppliedIndex) {
           observedPlanVariant: event.planAttribution?.planVariant ?? "unknown",
           accountScopeId: event.accountScopeId ?? null,
         });
-        if (event.planAttribution?.basis === "conflicted"
+        if (event.quotaUnattributed === true || event.planAttribution?.basis === "conflicted"
             || classification.disposition === "unresolved"
             || !classification.era) {
           const unresolved = state.unresolvedByContext.get(contextKey) ?? [];
@@ -735,6 +735,7 @@ function decodeLeanPrepricedCompactAccountingUsage(value, sequence) {
   return {
     timestamp: value[0],
     ...attribution,
+    quotaUnattributed: value.weeklyApiOrigin?.sshQuotaUnattributed === true,
     timestampMs,
     sequence,
     model: value[1],

@@ -4,6 +4,7 @@ import { createWindowsFilesystemAdapter } from "../../src/platform/index.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { openLocalIndexStore } from "../../src/local-index-store.js";
 
 import { normalizeFreshSourceFixtures } from "./windows-source-fixture.js";
 import { generateSyntheticCodexCorpus } from "../../src/synthetic-codex-rollout-corpus.js";
@@ -31,7 +32,7 @@ export function createWorkspace(options = {}) {
 }
 
 export function v2Facts(file, { workDirectories = false } = {}) {
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = openLocalIndexStore(file, { readOnly: true });
   try {
     const events = new Map();
     for (const row of db.prepare(`

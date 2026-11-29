@@ -1,10 +1,13 @@
-import { addUsdStrings } from "@app-usagemonitor/accounting";
+import { addUsdStrings, APP_OFFICIAL_PRICE_CARDS } from "@app-usagemonitor/accounting";
 import { classifyUsageAttribution, planEraForInterval,
   planAttributionContextKey, QUOTA_RESET_CLASSIFICATION_POLICY } from "@app-usagemonitor/quota-analysis";
 
 export const WEEKLY_API_INTERVAL_VERSION = "weekly-api-interval-v1";
 const contextKey = planAttributionContextKey("openai_codex", "codex");
 const MAX_ROWS = 100_000;
+const officialTariffFamilies = new Map(APP_OFFICIAL_PRICE_CARDS.map(card => [card.id, JSON.stringify([
+  card.provider, card.model, card.service_tier, card.region, card.metadata?.total_input_context_band ?? null,
+])]));
 // Owner-supplied announcement, 2026-10-07 05:56 JST. Earlier records remain
 // ordinary historical usage; this policy only affects this derived numerator.
 const FREE_APPROVAL_REVIEW_FROM_MS = Date.parse("2026-10-06T20:56:00.000Z");
@@ -36,7 +39,7 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
   }
   if (readings.size > MAX_ROWS) throw fail("weekly_api_resource_limit");
   const ordered = [...readings.values()].sort((a,b) => a.at-b.at || a.plan.localeCompare(b.plan));
-  const rows = [], anchors = new Map(); let segment = 0;
+  const rows = [], anchors = new Map(), resets = new Map(); let segment = 0;
   for (const q of ordered) {
     signal?.throwIfAborted();
     const a = anchors.get(q.plan);
@@ -59,9 +62,11 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
       if(q.conflict)a.tainted=true;
       continue;
     }
-    rows.push({ startMs:a.at, endMs:q.at, planType:q.plan, segment,
+    const row = { startMs:a.at, endMs:q.at, planType:q.plan, segment,
       quotaPp:reason ? null : q.used-a.used, apiUsd:"0", weeklyUsd:null, reason,
-      usageEvents:0, unknownSpeedEvents:0, excludedReviewEvents:0, excludedReviewUsd:"0", priceCardIds:[] });
+      usageEvents:0, unknownSpeedEvents:0, excludedReviewEvents:0, excludedReviewUsd:"0", priceCardIds:[] };
+    resets.set(row, q.reset);
+    rows.push(row);
     if (reason) segment++;
     anchors.set(q.plan, q);
     if (rows.length > MAX_ROWS) throw fail("weekly_api_resource_limit");
@@ -69,9 +74,13 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
   // A trailing unchanged reading is explicitly pending, never a zero capacity.
   for (const [plan,a] of anchors) {
     const last = ordered.filter(q => q.plan === plan).at(-1);
-    if (last?.at > a.at) rows.push({startMs:a.at,endMs:last.at,planType:plan,segment:++segment,
-      quotaPp:null,apiUsd:"0",weeklyUsd:null,reason:a.tainted||last.used<a.used?"quota_conflict":"awaiting_change",usageEvents:0,
-      unknownSpeedEvents:0,excludedReviewEvents:0,excludedReviewUsd:"0",priceCardIds:[]});
+    if (last?.at > a.at) {
+      const row={startMs:a.at,endMs:last.at,planType:plan,segment:++segment,
+        quotaPp:null,apiUsd:"0",weeklyUsd:null,reason:a.tainted||last.used<a.used?"quota_conflict":"awaiting_change",usageEvents:0,
+        unknownSpeedEvents:0,excludedReviewEvents:0,excludedReviewUsd:"0",priceCardIds:[]};
+      resets.set(row, last.reset);
+      rows.push(row);
+    }
   }
   rows.sort((a,b)=>a.startMs-b.startMs || a.planType.localeCompare(b.planType));
   const byPlan = new Map();
@@ -132,29 +141,45 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
         row.reason ??= "usage_attribution_unresolved";
         continue;
       }
-      const usd=info?.apiUsd??event[11],coverage=info?.apiCoverage??event[12];
-      if(review){row.excludedReviewEvents++;row.excludedReviewUsd=coverage==='fully_priced'&&row.excludedReviewUsd!==null
-        ?addUsdStrings(row.excludedReviewUsd,usd):null;continue;}
+      if (info?.sshWeeklyResetAtMs != null && info.sshWeeklyResetAtMs !== resets.get(row)) {
+        row.reason ??= "usage_attribution_unresolved";
+        continue;
+      }
+      if (review) {
+        const coverage = info?.apiCoverage ?? event[12];
+        row.excludedReviewEvents++;
+        row.excludedReviewUsd = coverage === "fully_priced" && row.excludedReviewUsd !== null
+          ? addUsdStrings(row.excludedReviewUsd, info?.apiUsd ?? event[11]) : null;
+        continue;
+      }
       if (recordedBasis === "reconstructed-counter-delta" && quantityStart === null) {
         row.reason ??= "usage_attribution_unresolved";
         continue;
       }
       if(at>=FREE_APPROVAL_REVIEW_FROM_MS&&info?.originKnown===false)row.reason??="review_origin_unresolved";
       if(event[20]?.[0]==="conflicted" || association.disposition==="unresolved"
-          || event.weeklyApiOrigin?.accountConflicted) row.reason ??= "usage_attribution_unresolved";
+          || info?.accountConflicted) row.reason ??= "usage_attribution_unresolved";
       row.usageEvents++;
-      const account=event.weeklyApiOrigin?.accountScope;
+      const account=info?.accountScope;
       if(account!=null){const prior=accounts.get(row);if(prior!==undefined&&prior!==account)row.reason??="usage_attribution_unresolved";accounts.set(row,account);}
-      if(info?.unknownSpeed??(event[9]==="unknown"&&event[14]!==event[15]))row.unknownSpeedEvents++;
+      // Pro 200 includes Ultrafast only for GPT-6.2 Sol. Ineligible speed evidence
+      // leaves the speed unconfirmed and uses the existing Standard estimate.
+      const pro200SpeedConflict = plan === "pro" && event[1] !== "gpt-6.2-sol"
+        && (event[9] === "ultrafast" || info?.ultrafast === true);
+      const pricing = pro200SpeedConflict ? null : info;
+      const usd = pricing?.apiUsd ?? event[11];
+      const coverage = pricing?.apiCoverage ?? event[12];
+      if (pro200SpeedConflict || (info?.unknownSpeed ?? (event[9] === "unknown" && event[14] !== event[15]))) row.unknownSpeedEvents++;
       if(coverage!=="fully_priced")row.reason ??= "unpriced";
       if(typeof usd!=='string'||!Number.isFinite(Number(usd))||Number(usd)<0)throw fail("weekly_api_pricing_invalid");
       row.apiUsd=addUsdStrings(row.apiUsd,usd);
-      const cards=info?.priceCardIds??event[18]??[];
+      const cards=pricing?.priceCardIds??event[18]??[];
       const bases=priceBases.get(row)??new Map();
       // Context bands and speed tariffs legitimately coexist in one interval.
       // Only a revision of the SAME tariff family is a price-epoch boundary.
       for(const card of cards){
-        const family=card.replace(/-from-\d{4}-\d{2}-\d{2}.*$/u,'');
+        // Retained cards absent from today's registry use the historical ID convention.
+        const family=officialTariffFamilies.get(card) ?? card.replace(/-(?:from|through)-\d{4}-\d{2}-\d{2}.*$/u,'');
         if(bases.has(family)&&bases.get(family)!==card)row.reason??="pricing_change";
         bases.set(family,card);
       }

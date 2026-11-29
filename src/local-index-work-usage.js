@@ -16,8 +16,7 @@ import {
   rollupKeyExpressions,
   storedContextStarts,
 } from "./local-index-rollup.js";
-import { hasLocalIndexResponseWork, readCommitSeq } from "./local-index-store.js";
-import { SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
+import { hasLocalIndexResponseWork, localIndexSshSourceExpression, readCommitSeq } from "./local-index-store.js";
 import { readWorkProjectionStatuses } from "./local-index-work-projection-backfill.js";
 import { defaultLocalUnifiedIndexSecretPath, localDigest, readExistingDeviceSalt } from "./local-device-salt.js";
 import { createAccountingPricer } from "./accounting-pricing.js";
@@ -294,8 +293,9 @@ export async function readLocalIndexWorkUsage({
   const tiers = new Map(database.prepare("SELECT id, codex_speed_mode, api_service_tier FROM tier_semantics").all().map(row => [Number(row.id), { codexSpeedMode: row.codex_speed_mode, apiServiceTier: row.api_service_tier }]));
   const models = new Map(database.prepare("SELECT id, model_id FROM model").all()
     .map((row) => [Number(row.id), row.model_id]));
-  const sshSessions = new Set(database.prepare("SELECT DISTINCT session_id FROM source WHERE path GLOB ? AND session_id IS NOT NULL")
-    .all(SSH_ROLLOUT_SOURCE_PREFIX + "*").map(row => Number(row.session_id)));
+  const sshSessions = new Set(database.prepare(`SELECT DISTINCT session_id FROM source s
+    WHERE ${localIndexSshSourceExpression(database)} AND session_id IS NOT NULL`)
+    .all().map(row => Number(row.session_id)));
   const priceOf = (record, sessionId) => {
     const declaredSpeed = sshSessions.has(sessionId) ? "unknown"
       : declaredSpeedModeAt(declaredSpeedBaselines, Date.parse(record.observedAt)) ?? "unknown";

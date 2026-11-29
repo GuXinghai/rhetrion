@@ -2093,6 +2093,7 @@ export async function buildLocalCompanionSnapshot({
   // reading never reaches back before it happened, and an observed tier always
   // wins over it. An absent or unreadable ledger is simply no coverage.
   codexSpeedBaselines = [],
+  sshQuotaBindings = null,
   codexHome = undefined,
   unifiedProjectionReader = readLocalIndexProjection,
   unifiedProjectionReuse = null,
@@ -2758,6 +2759,9 @@ export async function buildLocalCompanionSnapshot({
     sourceFresh: workloadSourceFresh, declaredSpeedBaselines: codexSpeedBaselines,
     quotaWindows: quota.windows.map(window => ({ ...window, observedAt: quota.observedAt })),
     capacity: { ...allowanceCapacity, computedAt: replaySafeCache?.generatedAt },
+    unknownSpeedPolicy: allowanceCapacity.unknownSpeedPolicy
+      ?? replaySafeCache?.unknownSpeedPolicy ?? DEFAULT_UNKNOWN_SPEED_POLICY,
+    sshQuotaBindings,
     errors: workloadErrors, signal, onTiming, monotonicClock,
   });
   const snapshot = {

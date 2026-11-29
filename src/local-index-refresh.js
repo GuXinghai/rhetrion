@@ -1,4 +1,5 @@
 import { availableParallelism } from "node:os";
+import { createHash } from "node:crypto";
 import { lstatSync, statSync, statfsSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -9,7 +10,6 @@ import {
   RESPONSE_MODEL_RECOVERY_VERSION,
 } from "./providers/codex/logs.js";
 import { localCodexLogScanner } from "./local-codex-runtime.js";
-import { isSshRolloutSource } from "./local-index-ssh-identity.js";
 import { recognizedExportModelId } from "./export/index.js";
 import {
   createLineageSnapshots,
@@ -486,7 +486,7 @@ function createFactSink({ writer, deviceSalt, accountScope, counts }) {
   };
 }
 
-async function runWorkerLane(lane, { maximumLineBytes, signal, onBatch }) {
+async function runWorkerLane(lane, { maximumLineBytes, signal, onBatch, onFailure }) {
   return new Promise((settle, fail) => {
     const batchControl = createWorkerBatchControl();
     const worker = new Worker(new URL("./local-index-worker.js", import.meta.url), {
@@ -527,26 +527,30 @@ async function runWorkerLane(lane, { maximumLineBytes, signal, onBatch }) {
       },
     });
     let failed = null;
+    const failLane = (error) => {
+      if (failed !== null) return;
+      failed = error;
+      onFailure(error);
+    };
     const abort = () => worker.terminate();
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
     worker.on("message", (message) => {
       if (message.type === "batch") {
         try {
-          onBatch(message);
+          if (!signal?.aborted) onBatch(message);
         } catch (error) {
-          failed = error;
-          worker.terminate();
+          failLane(error);
         } finally {
           releaseWorkerBatch(batchControl);
         }
         return;
       }
       if (message.type === "failed") {
-        failed ??= fixedError(message.code ?? "local_index_worker_failed");
+        failLane(fixedError(message.code ?? "local_index_worker_failed"));
       }
     });
-    worker.on("error", (error) => { failed ??= error; });
+    worker.on("error", failLane);
     worker.on("exit", (code) => {
       signal?.removeEventListener("abort", abort);
       if (failed) fail(failed);
@@ -620,6 +624,7 @@ export async function refreshLocalIndex({
   walLimits = LOCAL_INDEX_WAL_LIMITS,
   discover = discoverCodexRolloutInfos,
   sshPoll = null,
+  sshQuotaBindings = null,
   onProgress = null,
   onTiming = null, monotonicClock = undefined, onReuseDiagnostic = null,
   now = () => Date.now(),
@@ -721,7 +726,7 @@ export async function refreshLocalIndex({
       database, writer, deviceSalt, infos, catalog, workerCount, maximumLineBytes,
       signal, ordinalSeed, verify, now, startedAt, discoveredAt, discoveryReceipt,
       indexFile: resolvedIndexFile, walLimits, onProgress,
-      timing, onReuseDiagnostic, sshPoll,
+      timing, onReuseDiagnostic, sshPoll, sshQuotaBindings,
     });
     return result;
   } finally {
@@ -734,7 +739,7 @@ async function runRefresh({
   database, writer, deviceSalt, infos, catalog, workerCount, maximumLineBytes,
   signal, ordinalSeed, verify, now, startedAt, discoveredAt, discoveryReceipt,
   indexFile, walLimits, onProgress,
-  timing, onReuseDiagnostic, sshPoll,
+  timing, onReuseDiagnostic, sshPoll, sshQuotaBindings,
 }) {
   let deferred = null;
   let walBytesPeak = 0;
@@ -859,6 +864,7 @@ async function runRefresh({
           decision = { mode: 'rescan', reason: 'response_reconciliation' };
         }
       } catch {
+        if (signal?.aborted) throw fixedError("local_index_aborted");
         decision = { mode: "rescan", reason: "boundary_changed" };
       } finally {
         await handle?.close().catch(() => {});
@@ -885,7 +891,8 @@ async function runRefresh({
         const stored = new Map(database.prepare(
           "SELECT segment, digest FROM source_segment WHERE source_id = ?",
         ).all(Number(row.id)).map((entry) => [Number(entry.segment), entry.digest]));
-        const mismatch = await verifySegments(handle, stored, Number(row.scanned_bytes));
+        const mismatch = await verifySegments(handle, stored, Number(row.scanned_bytes), { signal });
+        if (signal?.aborted) throw fixedError("local_index_aborted");
         counts.sourcesVerified += 1;
         counts.bytesVerified += Number(row.scanned_bytes);
         if (mismatch === -1) {
@@ -895,6 +902,7 @@ async function runRefresh({
           decision = { mode: "rescan", reason: "segment_mismatch" };
         }
       } catch {
+        if (signal?.aborted) throw fixedError("local_index_aborted");
         decision = { mode: "rescan", reason: "segment_mismatch" };
       } finally {
         await handle?.close().catch(() => {});
@@ -909,6 +917,7 @@ async function runRefresh({
     classification.set(info, { ...decision, row });
   }
 
+  if (signal?.aborted) throw fixedError("local_index_aborted");
   finishClassify();
   const finishPlan = timing.start("index_plan");
   const retiredSessions = new Set();
@@ -1009,6 +1018,7 @@ async function runRefresh({
     }
   }
   if (verifiedSources.length > 0 || contentUnchanged.length > 0) {
+    if (signal?.aborted) throw fixedError("local_index_aborted");
     writer.begin();
     try {
       for (const id of verifiedSources) writer.markVerified(id, now());
@@ -1503,6 +1513,7 @@ async function runRefresh({
   } else {
     await timing.measure("index_execute",()=>runLanes());
   }
+  if (signal?.aborted) throw fixedError("local_index_aborted");
   const finishPost = timing.start("index_post");
   if (deferred === null) createLocalIndexSecondaryIndexes(database);
   if(deferred===null&&modelRecoveryPending>0)deferred={reason:'model_attribution_recovery',pendingSources:modelRecoveryPending};
@@ -1514,7 +1525,7 @@ async function runRefresh({
     ...discoveryReceipt.quarantined.map(hexOf),
   ]);
   const absent = [...catalog.entries()]
-    .filter(([hex, row]) => !isSshRolloutSource(row.path) && !discovered.has(hex) && row.presence !== "absent");
+    .filter(([hex, row]) => !row.ssh_rollout && !discovered.has(hex) && row.presence !== "absent");
   const reappeared = [...catalog.entries()]
     .filter(([hex, row]) => discovered.has(hex) && row.presence === "absent");
   if (absent.length > 0 || reappeared.length > 0) {
@@ -1547,15 +1558,34 @@ async function runRefresh({
   const ssh = sshPoll && deferred === null
     ? await sshPoll({ database, writer, deviceSalt, signal, canWrite: () => !walPressure() })
     : null;
+  if (signal?.aborted) throw fixedError("local_index_aborted");
+  const oldScope = database.prepare("SELECT value FROM meta WHERE key='ssh_quota_scope'").get()?.value ?? null;
+  const bindingRows = sshQuotaBindings?.map(row => Object.keys(row).sort().map(key => row[key]));
+  const scope = bindingRows?.length
+    ? createHash("sha256").update(JSON.stringify(bindingRows.map(row => JSON.stringify(row)).sort())).digest("hex") : null;
+  const scopeChanged = deferred === null && oldScope !== scope;
+  if (scopeChanged) {
+    writer.begin();
+    try {
+      if (scope === null) database.exec("DELETE FROM meta WHERE key='ssh_quota_scope'");
+      else database.prepare(`INSERT INTO meta(key,value) VALUES('ssh_quota_scope',?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(scope);
+      database.exec("UPDATE store_state SET calculation_revision=calculation_revision+1 WHERE id=1");
+      writer.markManifestIncomplete();
+      writer.commit({ sourcesChanged: 0 });
+    } catch (error) { writer.rollback(); throw error; }
+  }
   if (ssh) { counts.usageEvents += ssh.inserted; counts.bytesScanned += ssh.bytes; }
   const finished = performance.now();
   finishPost();
   return {
     status: deferred === null ? "refreshed" : "deferred",
     deferred,
+    ...(ssh ? { sshCoverage: { status: ssh.status ?? (ssh.deferred > 0 ? "partial" : "no_reported_gap"),
+      deferred: ssh.deferred, lastSuccessfulDiscoveryAtMs: ssh.lastSuccessfulDiscoveryAtMs ?? null } } : {}),
     walBytesPeak,
     walPinned: walBytesPeak >= walLimits.softBytes,
-    unchanged: localUnchanged && (beforeSsh === null || beforeSsh === readCommitSeq(database)),
+    unchanged: localUnchanged && !scopeChanged && (beforeSsh === null || beforeSsh === readCommitSeq(database)),
     mode: useLanes ? "lanes" : "sequential",
     laneCount: lanes,
     sources: infos.length,
@@ -1928,6 +1958,7 @@ async function runRefresh({
   }
 
   async function runLanes() {
+    if (signal?.aborted) throw fixedError("local_index_aborted");
     const sourcesByKey = new Map(infos.map((info) => [info.rolloutKey, info]));
     for (const { plans } of totalWork) {
       for (const plan of plans) {
@@ -1950,9 +1981,18 @@ async function runRefresh({
       laneComponents.map(({ component }) => component),
       lanes,
     );
+    const group = new AbortController();
+    const laneSignal = signal ? AbortSignal.any([signal, group.signal]) : group.signal;
+    let firstError = null;
+    const onFailure = (error) => {
+      if (firstError !== null) return;
+      firstError = error;
+      group.abort();
+    };
     await Promise.all(assigned.map((lane) => runWorkerLane(lane, {
       maximumLineBytes,
-      signal,
+      signal: laneSignal,
+      onFailure,
       onBatch: (message) => {
         if (walPressure()) throw fixedError("local_index_wal_limit");
         if (message.final === true && message.quarantineReason == null) {
@@ -2061,10 +2101,11 @@ async function runRefresh({
           throw error;
         }
       },
-    }))).catch((error) => {
-      // A lane stopped by the log limit is a deferral, not a failure.
-      if (!(deferred !== null && error?.code === "local_index_wal_limit")) throw error;
-    });
+    }).catch(onFailure)));
+    // Each lane settles on exit, before the caller can close the database or retry.
+    if (firstError && !(deferred !== null && firstError.code === "local_index_wal_limit")) {
+      throw firstError;
+    }
   }
 }
 

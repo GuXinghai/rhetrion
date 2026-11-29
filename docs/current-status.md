@@ -1,10 +1,10 @@
 ---
 title: Current product and qualification status
-date: 2026-11-15
+date: 2026-11-25
 type: status
 status: current
-source_commit: b390cf1d5aaecd5193cb9c2dcf9bdb710dda9d93
-observation_date: 2026-11-15
+source_commit: d0c89e83d97d57c0d88160025134d1974d03730b
+observation_date: 2026-11-25
 ---
 
 # Current product and qualification status
@@ -21,6 +21,15 @@ The [identity and cloud-retirement decision](./decisions/2026-10-23-local-produc
 supersedes inherited service and publication wiring. No download website,
 update feed, signing account or external support destination is configured.
 No remote resources were modified by the source retirement.
+
+## November 25 source work
+
+The remediation work on top of the checkpoint covers local-index file admission,
+scoped SSH quota evidence and recovery, and separate performance-window
+projections. The working-tree results belong to the
+[integrated remediation plan](./plans/2026-11-22-integrated-remediation.md).
+The Windows root-suite observation below remains tied to its November 15
+revision. Installed and signed release status still comes from its own records.
 
 ## Windows root-suite baseline
 

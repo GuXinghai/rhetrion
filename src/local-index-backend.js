@@ -3,9 +3,9 @@ import { win32 } from "node:path";
 import { REVIEWED_CODEX_MODEL_IDS } from "@app-usagemonitor/codex-catalog";
 import { createSshCodexRolloutReader } from "./platform/index.js";
 import { createLocalIndexSshPoller } from "./local-index-ssh-rollouts.js";
-import { declaredSharedSshQuota } from "./local-index-ssh-identity.js";
+import { readSshQuotaBindings } from "./local-index-ssh-identity.js";
 
-import { projectLocalIndexWeeklyApiIntervals, refreshLocalIndexAccountingCache } from "./local-index-accounting-cache.js";
+import { projectLocalIndexAccountingTime, projectLocalIndexWeeklyApiIntervals, refreshLocalIndexAccountingCache } from "./local-index-accounting-cache.js";
 import { buildLocalIndexCacheDropThreadLinks } from "./local-index-cache-drop-links.js";
 import {
   readLocalIndexCompanionProjection,
@@ -52,33 +52,65 @@ import { createLocalIndexCompanionProjectionReader } from "./local-index-compani
 
 export const LOCAL_INDEX_BACKEND_VERSION = "local-index-backend-v1";
 
-export function configureLocalIndexSshPolling(environment) {
+export function readLocalSshConfiguration(environment) {
   const selected = environment.USAGE_MONITOR_CODEX_SSH_TARGETS;
-  if (!selected) return null;
+  if (selected === undefined || selected === "") return { status: "unconfigured" };
+  if (typeof selected !== "string") return { status: "invalid" };
   const aliases = [...new Set(selected.split(",").map(value => value.trim()))];
-  if (!win32.isAbsolute(environment.SystemRoot ?? "") || aliases.length > 2
+  if (typeof environment.SystemRoot !== "string" || !win32.isAbsolute(environment.SystemRoot) || aliases.length > 2
       || aliases.some(alias => !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u.test(alias))) {
-    throw fixedError("local_index_ssh_configuration_invalid");
+    return { status: "invalid" };
   }
   const executable = win32.join(environment.SystemRoot, "System32", "OpenSSH", "ssh.exe");
-  const proof = parseSshQuotaObservationProof(environment.USAGE_MONITOR_CODEX_SSH_QUOTA_PROOF);
-  return createLocalIndexSshPoller(aliases.map(alias => ({
-    alias, reader: createSshCodexRolloutReader({ executable, alias, reviewedModelIds: REVIEWED_CODEX_MODEL_IDS, timeoutMs: 5_000 }),
-  })), { quotaProof: proof, sharedSubscription: declaredSharedSshQuota(environment) });
+  const quotaBindings = readSshQuotaBindings(environment.USAGE_MONITOR_CODEX_SSH_QUOTA_BINDINGS, aliases);
+  return { status: "configured", executable, aliases, quotaBindings };
 }
 
-function parseSshQuotaObservationProof(input) {
-  if (!input) return null;
-  try {
-    const proof = JSON.parse(input);
-    if (Object.keys(proof).sort().join(",") !== "fromMs,plan,resetAt,throughMs"
-        || !["pro","prolite","plus"].includes(proof.plan)
-        || ![proof.fromMs,proof.throughMs,proof.resetAt].every(n => Number.isSafeInteger(n) && n > 0)
-        || proof.fromMs >= proof.throughMs || proof.throughMs - proof.fromMs > 2 * 60 * 60_000
-        || proof.throughMs > Date.now() || proof.throughMs >= proof.resetAt * 1000
-        || proof.fromMs < (proof.resetAt - 10080 * 60) * 1000) throw Error();
-    return proof;
-  } catch { throw fixedError("local_index_ssh_quota_proof_invalid"); }
+export function configureLocalIndexSshPolling(environment, configuration = readLocalSshConfiguration(environment), {
+  readerFactory = createSshCodexRolloutReader, now = Date.now,
+} = {}) {
+  if (configuration.status === "unconfigured") return null;
+  if (configuration.status === "invalid") {
+    return async () => ({ inserted: 0, bytes: 0, deferred: 0, status: "configuration_invalid" });
+  }
+  const { executable, aliases } = configuration;
+  const lifetime = new AbortController();
+  const pending = new Set();
+  const targets = aliases.map(alias => {
+    const reader = readerFactory({ executable, alias, reviewedModelIds: REVIEWED_CODEX_MODEL_IDS, timeoutMs: 5_000 });
+    const results = new Map();
+    function request(method, { signal, ...position } = {}) {
+      signal?.throwIfAborted();
+      if (lifetime.signal.aborted) return { status: "transport_unavailable" };
+      const key = JSON.stringify([method, position]);
+      const entry = results.get(key);
+      if (entry && entry.result !== null) {
+        results.delete(key);
+        return entry.result;
+      }
+      if (!entry && pending.size < 4) {
+        const current = { result: null };
+        const job = Promise.resolve()
+          .then(() => reader[method]({ ...position, signal: lifetime.signal }))
+          .then(result => { current.result = result; }, () => { current.result = { status: "transport_unavailable" }; })
+          .finally(() => pending.delete(job));
+        for (const [oldKey, old] of results) {
+          if (results.size < 12) break;
+          if (old.result !== null) results.delete(oldKey);
+        }
+        results.set(key, current);
+        pending.add(job);
+      }
+      return { status: "pending" };
+    }
+    return { alias, reader: { discover: controls => request("discover", controls), read: controls => request("read", controls) } };
+  });
+  const poll = createLocalIndexSshPoller(targets, { now });
+  poll.close = async () => {
+    lifetime.abort();
+    await Promise.allSettled(pending);
+  };
+  return poll;
 }
 
 function fixedError(code) {
@@ -127,6 +159,7 @@ export function createLocalIndexBackend({
   legacyIndexFile = null,
   workerCount = null,
   sshPoll = null,
+  sshQuotaBindings = null,
   refresh = refreshLocalIndex,
   readOrdinalMap = readLegacyOrdinalMap,
   maintenance = maintainLocalIndex,
@@ -209,6 +242,7 @@ export function createLocalIndexBackend({
       indexFile: file,
       secretFile: requestedSecret ?? secretFile,
       workerCount,
+      sshQuotaBindings,
       ...(sshPoll === null ? {} : { sshPoll }),
       signal,
       onTiming, monotonicClock, onReuseDiagnostic,
@@ -254,6 +288,7 @@ export function createLocalIndexBackend({
       status: "ingested",
       unchanged: result.unchanged === true && maintenanceResult?.status !== "repaired",
       generation,
+      ...(result.sshCoverage ? { sshCoverage: result.sshCoverage } : {}),
       sources: count(result.sources),
       sourcesSkipped: count(result.sourcesSkipped),
       sourcesTouched: scanned,
@@ -275,6 +310,7 @@ export function createLocalIndexBackend({
     return refreshLocalIndexAccountingCache({
       ...options,
       indexFile: requestedFile ?? indexFile,
+      sshQuotaBindings,
     });
   }
 
@@ -375,7 +411,9 @@ export function createLocalIndexBackend({
     audit,
     refreshUnifiedIndex,
     refreshAccounting,
-    projectWeeklyIntervals: projectLocalIndexWeeklyApiIntervals,
+    projectAccountingTime: options => projectLocalIndexAccountingTime({ ...options, sshQuotaBindings }),
+    projectWeeklyIntervals: options => projectLocalIndexWeeklyApiIntervals({ ...options, sshQuotaBindings }),
+    closeRemotePolling: () => sshPoll?.close?.(),
     refreshTimeoutMs,
     projectionReader,
     readWorkUsage,

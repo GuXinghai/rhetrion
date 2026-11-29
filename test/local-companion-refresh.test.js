@@ -26,6 +26,20 @@ import {
   localCompanionStatePaths,
 } from "../src/local-installation-diagnostics.js";
 
+test("the public refresh receipt exposes only bounded SSH poll coverage", () => {
+  const generation = { id: 1, fingerprint: "synthetic", status: "complete" };
+  const sshCoverage = { status: "partial", deferred: 1, lastSuccessfulDiscoveryAtMs: 100,
+    hostAlias: "synthetic-private-marker" };
+  const unifiedIndex = { status: "ingested", generation, sshCoverage };
+  const result = publicRefreshResult({ unifiedIndex });
+  assert.deepEqual(result.unifiedIndex.sshCoverage, {
+    status: "partial", deferred: 1, lastSuccessfulDiscoveryAtMs: 100,
+  });
+  assert.equal(publicRefreshResult({ unifiedIndex: {
+    ...unifiedIndex, sshCoverage: { ...sshCoverage, deferred: -1 },
+  } }).unifiedIndex.sshCoverage, undefined);
+});
+
 test("refresh diagnostic vocabularies reject identifier-shaped private strings at every sink", async () => {
   for (const code of ["accounting_transition_rss_limit_exceeded", "codex_response_usage_legacy_conflict",
     "accounting_unified_generation_changed", "export_resource_source_bytes", "app_server_unavailable"]) {

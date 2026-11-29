@@ -64,14 +64,11 @@ history generation; the overview balance uses the independently published weekly
 outputs until analysis recomputes them. `task-workload-v20` retains recovery
 stages and applies proven inclusive usage-gap ranges only to intersecting
 receipt windows. Unknown or legacy whole-source gap extents remain unavailable;
-missing usage cannot produce zero expected consumption. This is an analysis
-policy update, with no persisted schema or cache-format change; see
+missing usage cannot produce zero expected consumption. Daily classification can
+use a grade shared by both work-time bounds when an open task is the only
+timing gap. This analysis policy uses the existing persisted schema and cache
+format. See
 [workload semantics](./local-index-schema.md#source-state).
-
-The overview exposes `workHoursByWindow` with `1`, `3` and `7` day estimates
-for the current weekly reset. Each level can be null when compatible work and
-quota samples are insufficient. The card selects 3 days initially. New balance
-evidence or an expired reset invalidates the estimates until they are rebuilt.
 
 The local single-account capacity policy permits the selected same-plan
 historical fit as an estimation input without assigning it to the current

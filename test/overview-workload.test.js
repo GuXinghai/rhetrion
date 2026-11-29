@@ -811,6 +811,59 @@ test('incomplete work preserves historical refusal without blocking elapsed rece
   assert.equal(v.current.ratePpPerHour,4024);assert.ok(v.current.hours>0);
   assert.equal(v.coverage.estimationPp,12);
 });
+test('daily allocation uses a class shared by both work-time bounds without training on incomplete work', () => {
+  const start=nowMs-65*M, changedFrom=nowMs-5*M, gapFrom=nowMs-M;
+  const training=[event('start',start),event('complete',changedFrom)];
+  const usage=Array.from({length:12},(_,i)=>({atMs:start+(i+1)*5*M,usd:i<4?1:i<8?2:3,priced:true}));
+  const known=[event('start',changedFrom,{key:'known'}),event('complete',gapFrom,{key:'known'})];
+  const open=[event('start',gapFrom,{key:'open',session:'branch'}),
+    event('start',gapFrom,{key:'also-open',session:'another-branch'})];
+  const events=[...training,...known,...open];
+  const quota=[planQuota(5,10,'pro'),planQuota(0,12,'pro')];
+  const input={nowMs,quota,events,timeZone:'UTC',forecastWorkHours:true};
+  for (const [usd,expected] of [[1,'light'],[1.8,'medium'],[3,'heavy'],[1.3,'unclassified'],[2,'unclassified']]) {
+    const receipts=[...usage,{atMs:nowMs,usd,priced:true}];
+    const result=analyzeWorkload({...input,usage:receipts});
+    const day=result.daily.at(-1);
+    assert.equal(day[expected],2);
+    assert.equal(day.plans[0][expected],2);
+    assert.equal(sumDaily(result),2);
+    assert.deepEqual(result.classification.centers,[12,24,36]);
+    assert.equal(result.coverage.workMs,64*M);
+    assert.equal(result.coverage.actualPp,0);
+    assert.equal(result.coverage.estimationPp,0);
+    assert.ok(result.workHours.every(row=>row.hours===null));
+    assert.ok(result.errors.some(e=>e.code==='work_boundary_incomplete'));
+    assertConserved(result);
+    assert.deepEqual(analyzeWorkload({...input,events:events.toReversed(),usage:receipts.toReversed()}),result);
+  }
+
+  const receipt={atMs:nowMs,usd:3,priced:true};
+  const conflicted=[...events,event('start',gapFrom,{key:'conflict'}),
+    event('start',gapFrom+1,{key:'conflict'}),event('abort',nowMs,{key:'conflict'})];
+  const confirmedLater=[...events,event('complete',nowMs,{key:'open',session:'branch'}),
+    event('complete',nowMs,{key:'also-open',session:'another-branch'})];
+  const later=analyzeWorkload({...input,events:confirmedLater,usage:[...usage,receipt]});
+  assert.equal(later.daily.at(-1).heavy,2);
+  assert.equal(later.coverage.estimationPp,2);
+  for (const override of [
+    {events:conflicted},
+    {events:[...events,event('start',nowMs-M/2,{key:'active',session:'active'})],
+      sourceFresh:true,liveSinceMs:nowMs-M/2},
+    {events:[...training,...open]},
+    {usage:[receipt]},
+    {usage:[...usage,{...receipt,usd:null,priced:false}]},
+    {usage:[...usage,{...receipt,quotaUnattributed:true}]},
+    {usage:[...usage,{...receipt,atMs:changedFrom+M,quotaUnattributed:true},receipt],
+      quota:[planQuota(2,10,'pro'),quota.at(-1)]},
+    {usageGaps:[{lowerMs:nowMs-1,upperMs:nowMs-1}]},
+  ]) {
+    const refused=analyzeWorkload({...input,usage:[...usage,receipt],...override});
+    assert.equal(refused.daily.at(-1).unclassified,2);
+    assert.equal(refused.daily.at(-1).heavy,0);
+    assertConserved(refused);
+  }
+});
 test('unread usage history cannot masquerade as known zero-cost work for training or current pace',()=>{
   const start=nowMs-60*M,usage=Array.from({length:12},(_,i)=>({atMs:start+(i+1)*5*M,session:'session',usd:i<4?1:i<8?2:3,priced:true}));
   const input={nowMs,liveSinceMs:start,sourceFresh:true,events:[event('start',start)],usage,

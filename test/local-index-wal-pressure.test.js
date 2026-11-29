@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { LOCAL_INDEX_WAL_LIMITS, refreshLocalIndex } from "../src/local-index-refresh.js";
@@ -11,7 +10,7 @@ import {
 
 // A reader that keeps one snapshot open pins the write-ahead log.
 function pinReader(file) {
-  const reader = new DatabaseSync(file, { readOnly: true });
+  const reader = openLocalIndexStore(file, { readOnly: true });
   reader.exec("BEGIN");
   reader.prepare("SELECT COUNT(*) AS n FROM store_state").get();
   return {

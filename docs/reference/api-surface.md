@@ -102,6 +102,14 @@ the scan counter for that stage; only a terminal refresh receipt establishes
 the outcome. Unknown progress kinds, extra fields, and arbitrary server prose
 are not admitted by the native projection.
 
+An index refresh receipt can include `unifiedIndex.sshCoverage` when the SSH
+poller ran or its configuration was rejected. It reports
+`configuration_invalid`, `partial` or `no_reported_gap`, a
+`deferred` count and `lastSuccessfulDiscoveryAtMs`. The timestamp is the
+oldest last successful discovery across configured targets, or null when any
+target has yet to succeed. The receipt describes a bounded poll. Native
+and browser consumers can still use the local refresh result independently.
+
 `GET /api/local/refresh` exposes content-free lineage subcodes in the existing
 process-local `timing.reuse` list (`phase: "index"`, fixed `code`, aggregate
 `calls`). They distinguish stable structural failures from retryable parent

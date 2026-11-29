@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { readLegacyOrdinalMap } from "../src/local-index-cutover.js";
 import { refreshLocalIndex } from "../src/local-index-refresh.js";
+import { openLocalIndexStore } from "../src/local-index-store.js";
 import { appendSyntheticCodexEvents } from "../src/synthetic-codex-rollout-corpus.js";
 import { localCodexLogScanner } from "../src/local-codex-runtime.js";
 import { createWorkspace } from "./helpers/local-index-facts.js";
@@ -21,7 +22,7 @@ async function reversedDiscovery(options) {
 }
 
 function ordinalRows(file) {
-  const database = new DatabaseSync(file, { readOnly: true });
+  const database = openLocalIndexStore(file, { readOnly: true });
   try {
     return database.prepare("SELECT hex(source_local) AS local, source_ordinal AS ordinal FROM source ORDER BY local").all()
       .map(({ local, ordinal }) => [local.toLowerCase(), ordinal]);

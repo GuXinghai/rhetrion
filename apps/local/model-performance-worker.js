@@ -1,6 +1,6 @@
 import { parentPort, workerData, isMainThread } from 'node:worker_threads';
 import { opendir, lstat, mkdir, realpath } from 'node:fs/promises';
-import { basename, dirname, join, resolve, win32 } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { MODEL_PERFORMANCE_MAX_WINDOWS, MODEL_PERFORMANCE_SOURCE_DIAGNOSTICS } from './model-performance-snapshots.js';
@@ -104,11 +104,10 @@ async function run() {
   let timer, store, supplement, files = null, cursor = 0, discoveryAt = 0, stopped = false, degraded = false, passFailed = false;
   let publishedRevision = null;
   let discoveredDigests = null;
-  const sshAliases = typeof workerData.sshTargets === 'string'
-    ? [...new Set(workerData.sshTargets.split(',').map(alias => alias.trim()))] : [];
-  const sshTargets = sshAliases.length <= 2 && win32.isAbsolute(workerData.sshSystemRoot ?? '')
-    ? sshAliases.map(alias => ({ alias, reader: createSshCodexRolloutReader({ alias,
-      executable: win32.join(workerData.sshSystemRoot, 'System32', 'OpenSSH', 'ssh.exe'),
+  const sshConfiguration = workerData.sshConfiguration;
+  const sshTargets = sshConfiguration?.status === 'configured'
+    ? sshConfiguration.aliases.map(alias => ({ alias, reader: createSshCodexRolloutReader({ alias,
+      executable: sshConfiguration.executable,
       reviewedModelIds: REVIEWED_CODEX_MODEL_IDS, timeoutMs: 8000 }) })) : [];
   let sshFiles = [], sshCursor = 0, sshDiscoveryAt = 0, sshDiscoveryFailed = false;
   const diagnostics = new Set();
@@ -116,7 +115,11 @@ async function run() {
   const sourceRecoveryReasons = new Map();
   let recoveryDiagnostics = [];
   let stage = 'timing_store_failed';
-  const emitDiagnostics = () => parentPort.postMessage({ type: 'diagnostics', codes: [...diagnostics], sourceDetails: recoveryDiagnostics });
+  const emitDiagnostics = () => {
+    const codes = new Set(diagnostics);
+    if (sshConfiguration?.status === 'invalid') codes.add('timing_scan_failed');
+    parentPort.postMessage({ type: 'diagnostics', codes: [...codes], sourceDetails: recoveryDiagnostics });
+  };
   const windows = new Map();
   let windowsChanged = false;
   const stop = () => { stopped = true; clearTimeout(timer); abort.abort(); };

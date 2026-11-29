@@ -13,7 +13,15 @@ const WORKLOAD_STATE_SCHEMA = "overview-workload-state-v3";
 const SCOPE_TOKEN = /^[a-f0-9]{64}$/u;
 const PLAN_TYPE = /^[a-z0-9_]{1,64}$/u;
 const VERSION = /^[a-f0-9]{64}$/u;
-const BASIS_ID = codexPrimaryAllowanceBasis("unresolved_as_standard").basisId;
+const STANDARD_BASIS = codexPrimaryAllowanceBasis("unresolved_as_standard");
+const FAST_BASIS_ID = codexPrimaryAllowanceBasis("unresolved_as_fast").basisId;
+const CUSTOM_BASIS_PREFIX = `${STANDARD_BASIS.basisFamilyId}:unresolved_as_custom:`;
+
+function validBasisId(value) {
+  if (value === STANDARD_BASIS.basisId || value === FAST_BASIS_ID) return true;
+  if (typeof value !== "string" || !value.startsWith(CUSTOM_BASIS_PREFIX)) return false;
+  return /^(?:0|[1-9][0-9]{0,3}|10000)$/u.test(value.slice(CUSTOM_BASIS_PREFIX.length));
+}
 
 function exactObject(value, keys) {
   if (value === null || typeof value !== "object" || Array.isArray(value)
@@ -36,7 +44,9 @@ export function validateWorkloadAccountState(value) {
   try {
     if (!exactObject(value, ["schemaVersion", "comparison", "capacityHistory"])
         || value.schemaVersion !== WORKLOAD_STATE_SCHEMA
-        || !exactObject(value.comparison, ["startedAtMs", "capacityUsd", "planType", "baseline"])
+        || !exactObject(value.comparison, ["startedAtMs", "capacityUsd", "planType", "baseline",
+          ...(Object.hasOwn(value.comparison, "basisId") ? ["basisId"] : [])])
+        || Object.hasOwn(value.comparison, "basisId") && !validBasisId(value.comparison.basisId)
         || !Number.isSafeInteger(value.comparison.startedAtMs) || value.comparison.startedAtMs < 0
         || !(value.comparison.capacityUsd === null
           || Number.isFinite(value.comparison.capacityUsd) && value.comparison.capacityUsd > 0)
@@ -52,7 +62,7 @@ export function validateWorkloadAccountState(value) {
       && Number.isSafeInteger(entry.availableAtMs) && entry.availableAtMs >= 0
       && (entry.planType === null || typeof entry.planType === "string" && PLAN_TYPE.test(entry.planType))
       && typeof entry.version === "string" && VERSION.test(entry.version)
-      && entry.basisId === BASIS_ID);
+      && validBasisId(entry.basisId));
   } catch {
     return false;
   }
@@ -95,6 +105,7 @@ function cloneState(state) {
       capacityUsd: state.comparison.capacityUsd,
       planType: state.comparison.planType,
       baseline: state.comparison.baseline === null ? null : { ...state.comparison.baseline },
+      ...(Object.hasOwn(state.comparison, "basisId") ? { basisId: state.comparison.basisId } : {}),
     },
     capacityHistory: state.capacityHistory.map((entry) => ({ ...entry })),
   };

@@ -37,6 +37,23 @@ export function unionWorkIntervals(intervals, fromMs, toMs) {
 const lengthMs = (intervals, from, to) => unionWorkIntervals(intervals, from, to)
   .reduce((sum, x) => sum + x.endMs - x.startMs, 0);
 
+function measureWorkUnion(intervals) {
+  const starts = intervals.map(interval => interval.startMs), prefix = [0];
+  for (const interval of intervals) prefix.push(prefix.at(-1) + interval.endMs - interval.startMs);
+  function integral(at) {
+    let lo = 0, hi = starts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (starts[mid] < at) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo === 0) return 0;
+    const i = lo - 1;
+    return prefix[i] + Math.max(0, Math.min(at, intervals[i].endMs) - starts[i]);
+  }
+  return (from, to) => to > from ? integral(to) - integral(from) : 0;
+}
+
 const taskTerminal=e=>e.kind==='complete'||e.kind==='abort';
 // A complete, one-way lineage proof is shared by replay, branch cancellation
 // and continuation. Reciprocal/self ancestry and incomplete chains prove nothing.
@@ -68,7 +85,7 @@ function ownedTaskBoundaries(candidates){
     ||!completed.some(start=>taskDescendant(e,start)&&e.atMs>=start.atMs))};
 }
 
-export function taskWorkIntervals(events, { nowMs, liveSinceMs = nowMs, sourceFresh = false, usage = [] }) {
+function analyzeTaskWorkIntervals(events, { nowMs, liveSinceMs = nowMs, sourceFresh = false, usage = [] }) {
   const groups = new Map();
   const usageBySession = new Map();
   for (const u of usage) { const list=usageBySession.get(u.session)??[];list.push(u);usageBySession.set(u.session,list); }
@@ -101,8 +118,9 @@ export function taskWorkIntervals(events, { nowMs, liveSinceMs = nowMs, sourceFr
     while(lo<list.length&&list[lo].key===begin.key)lo++;
     return list[lo]?.atMs ?? null;
   }
-  const intervals = [], incomplete = [], openWindows = [];
+  const intervals = [], conflictIntervals = [], openWindows = [];
   let active = 0, unresolved = 0, conflicts = 0, durationDifferences = 0;
+  let activeFromMs = nowMs;
   for (const group of taskGroups) {
     const starts = group.filter((x) => x.kind === "start");
     const ends = group.filter(taskTerminal);
@@ -112,14 +130,14 @@ export function taskWorkIntervals(events, { nowMs, liveSinceMs = nowMs, sourceFr
       // with only the other, known tasks' time denominator.
       const startMs=group.reduce((min,e)=>Math.min(min,e.atMs,finite(e.durationMs)?e.atMs-e.durationMs:e.atMs),nowMs);
       const endMs=ends.length?group.reduce((max,e)=>Math.max(max,e.atMs),0):nowMs;
-      incomplete.push({startMs:Math.max(0,startMs),endMs});
+      conflictIntervals.push({startMs:Math.max(0,startMs),endMs});
       continue;
     }
     const begin = starts[0], end = ends[0];
     if (end) {
       if(begin && begin.session!==end.session && !taskDescendant(end,begin)){
         conflicts++;
-        incomplete.push({startMs:Math.min(begin.atMs,end.atMs),endMs:Math.max(begin.atMs,end.atMs)});
+        conflictIntervals.push({startMs:Math.min(begin.atMs,end.atMs),endMs:Math.max(begin.atMs,end.atMs)});
         continue;
       }
       const startMs = begin?.atMs ?? (finite(end.durationMs) ? end.atMs - end.durationMs : null);
@@ -128,7 +146,7 @@ export function taskWorkIntervals(events, { nowMs, liveSinceMs = nowMs, sourceFr
         // A reversed pair has two observed bounds. With no recoverable start,
         // there is no proof that any earlier work sample is independent.
         const bound = finite(startMs) ? startMs : 0;
-        incomplete.push({ startMs: Math.max(0, Math.min(bound, end.atMs)), endMs: Math.max(bound, end.atMs) });
+        conflictIntervals.push({ startMs: Math.max(0, Math.min(bound, end.atMs)), endMs: Math.max(bound, end.atMs) });
         continue;
       }
       // Work is the observed task interval, including tools and waiting.
@@ -142,6 +160,7 @@ export function taskWorkIntervals(events, { nowMs, liveSinceMs = nowMs, sourceFr
     const activity = (usageBySession.get(begin.session)??[]).filter((u) => u.atMs >= begin.atMs
       && (next === null ? u.atMs <= contextEnd : u.atMs < contextEnd));
     if (sourceFresh && begin.atMs >= liveSinceMs && next === null) {
+      activeFromMs = Math.min(activeFromMs, begin.atMs);
       intervals.push({ startMs: begin.atMs, endMs: nowMs }); active++;
     } else {
       // A receipt is neither a task terminal nor proof of continuous work.
@@ -157,8 +176,14 @@ export function taskWorkIntervals(events, { nowMs, liveSinceMs = nowMs, sourceFr
   // Definite parallel work can qualify the union's timing even when an
   // orphan's ending is unknown. Explicitly conflicting lifecycle records
   // remain fail-closed; they are not repaired by another task's coverage.
-  incomplete.push(...uncertainWorkIntervals(openWindows,unionWorkIntervals(intervals,0,nowMs),nowMs));
-  return { intervals, incomplete, active, unresolved, conflicts, replayed, durationDifferences };
+  const openGaps = uncertainWorkIntervals(openWindows, unionWorkIntervals(intervals, 0, nowMs), nowMs);
+  return { intervals, openGaps, conflictIntervals, activeFromMs,
+    diagnostics: { active, unresolved, conflicts, replayed, durationDifferences } };
+}
+
+export function taskWorkIntervals(events, options) {
+  const { openGaps, conflictIntervals, intervals, diagnostics } = analyzeTaskWorkIntervals(events, options);
+  return { intervals, incomplete: [...conflictIntervals, ...openGaps], ...diagnostics };
 }
 
 // Exact weighted 1-D three-means; O(3*n*n), O(3*n) memory, no random seed.
@@ -515,12 +540,13 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
     while(lo<hi){const mid=(lo+hi)>>1;if(gaps[mid].endMs<=from+1)lo=mid+1;else hi=mid;}
     return lo===gaps.length||gaps[lo].startMs>to;
   }
-  const work = taskWorkIntervals(events, { nowMs, liveSinceMs, sourceFresh, usage });
+  const { intervals: taskIntervals, openGaps, conflictIntervals, activeFromMs, diagnostics: work }
+    = analyzeTaskWorkIntervals(events, { nowMs, liveSinceMs, sourceFresh, usage });
   if (work.conflicts) errors.push({ code: "work_boundary_conflict", stage: "work", count: work.conflicts });
   // Complete change intervals may start before the display/cluster window.
   // Keep that context for allocation denominators; clip only the presentation.
-  const intervals = unionWorkIntervals(work.intervals, 0, nowMs);
-  const uncertain = unionWorkIntervals(work.incomplete,0,nowMs);
+  const intervals = unionWorkIntervals(taskIntervals, 0, nowMs);
+  const uncertain = unionWorkIntervals([...conflictIntervals, ...openGaps], 0, nowMs);
   const completeWork=(from,to)=>!uncertain.some(x=>x.startMs<to&&x.endMs>from);
   if(uncertain.some(x=>x.endMs>fromMs))errors.push({code:"work_boundary_incomplete",stage:"work"});
   const allUsage = usage.filter(u=>finite(u.atMs)&&u.atMs>=0&&u.atMs<=nowMs).sort((a,b)=>a.atMs-b.atMs);
@@ -529,11 +555,7 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
   const byBucket=new Map();
   for(const u of selectedUsage){const key=receiptBucket(u.atMs);
     const list=byBucket.get(key)??[];list.push(u);byBucket.set(key,list);}
-  const starts=intervals.map(i=>i.startMs),prefix=[0];
-  for(const x of intervals)prefix.push(prefix.at(-1)+x.endMs-x.startMs);
-  function integral(at){let lo=0,hi=starts.length;while(lo<hi){const mid=(lo+hi)>>1;if(starts[mid]<at)lo=mid+1;else hi=mid;}
-    if(lo===0)return 0;const i=lo-1;return prefix[i]+Math.max(0,Math.min(at,intervals[i].endMs)-intervals[i].startMs);}
-  const measure=(a,b)=>b>a?integral(b)-integral(a):0;
+  const measure = measureWorkUnion(intervals);
   function usageBetween(a,b){let lo=0,hi=allUsage.length;while(lo<hi){const mid=(lo+hi)>>1;if(allUsage[mid].atMs<=a)lo=mid+1;else hi=mid;}
     const values=[];for(let i=lo;i<allUsage.length&&allUsage[i].atMs<=b;i++)values.push(allUsage[i]);return values;}
   const bins = [];
@@ -547,7 +569,20 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
   }
   const model = fitWorkload(bins), centers = model?.centers ?? null;
   const binMap=new Map(bins.map(b=>[b.atMs,b]));
-  for (const b of bins) b.level = b.complete && b.workMs > 0 && b.priced ? classify(b.usd / hours(b.workMs), model) : "unclassified";
+  const measureOpenGaps = measureWorkUnion(openGaps);
+  for (const bin of bins) {
+    const { atMs, fromMs: from, toMs: to, workMs, usd, priced, complete } = bin;
+    const upperLevel = workMs > 0 && priced ? classify(usd / hours(workMs), model) : "unclassified";
+    bin.level = complete ? upperLevel : "unclassified";
+    bin.dailyLevel = bin.level;
+    if (complete || usd <= 0 || upperLevel === "unclassified" || to > activeFromMs || !completeUsage(from, to)
+      || conflictIntervals.some(interval => interval.startMs < to && interval.endMs > from)
+      || byBucket.get(atMs)?.some(receipt => receipt.quotaUnattributed === true)) continue;
+    // Open gaps are the union of possible extra work after subtracting proven work.
+    // A shared grade at both bounds is valid for every intervening duration.
+    const maxWorkMs = workMs + measureOpenGaps(from, to);
+    if (classify(usd / hours(maxWorkMs), model) === upperLevel) bin.dailyLevel = upperLevel;
+  }
   const today = dateKey(nowMs, dateFormatter), todayUtc = Date.parse(`${today}T00:00:00Z`);
   const daily = Array.from({ length: 7 }, (_, i) => ({ date: iso(todayUtc - (6 - i) * 24 * HOUR).slice(0,10),
     light: 0, medium: 0, heavy: 0, unclassified: 0, covered: false, inferred:false, plans:[] }));
@@ -625,7 +660,7 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
       for (const u of costs) {
         const pp = delta*u.usd/totalUsd;assigned+=pp;
         const bucket = binMap.get(receiptBucket(u.atMs));
-        const level = bucket?.level ?? "unclassified";
+        const level = bucket?.dailyLevel ?? "unclassified";
         const day = dayMap.get(dateKey(u.atMs,dateFormatter));
         if (day) {allocate(day,level,pp,b,inferred);summary.dailyPp+=pp;}
         else summary.outsidePp+=pp;

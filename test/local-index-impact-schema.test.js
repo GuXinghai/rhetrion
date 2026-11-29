@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
@@ -17,6 +18,7 @@ import {
   upgradeLocalIndexV10ToV11,
   upgradeLocalIndexV9ToV11,
 } from "../src/local-index-store.js";
+import { mkdtempSourceFixtureSync } from "./helpers/windows-source-fixture.js";
 
 const IMPACT_TABLES = [
   "publication",
@@ -29,7 +31,7 @@ const IMPACT_TABLES = [
 ];
 
 function workspace() {
-  const root = mkdtempSync(join(tmpdir(), "local-index-impact-"));
+  const root = mkdtempSourceFixtureSync(join(tmpdir(), "local-index-impact-"));
   return {
     root,
     file: join(root, "index.sqlite"),
@@ -196,7 +198,7 @@ test("v10 -> v11 replaces only the derived work projections and preserves source
     assert.throws(() => openLocalIndexStore(f.file, { readOnly: true }), {
       code: "local_index_family_mismatch",
     });
-    const before = new DatabaseSync(f.file, { readOnly: true });
+    const before = new DatabaseSync(`${pathToFileURL(f.file).href}?mode=ro&immutable=1`, { readOnly: true });
     let beforeFacts;
     try {
       beforeFacts = {

@@ -619,7 +619,7 @@ export function mountModelPerformance(options = {}) {
       if (payload?.updatedAt && ['error','stale','unavailable'].includes(state)) status.textContent += ` · ${instant(payload.updatedAt)}`;
       actions.append(status);
       if ((loading || pendingWait) && !retrying) actions.append(button(translate('cancel'), 'cancel', cancelRefresh));
-      else if (['error','unavailable','stale'].includes(state)) actions.append(button(translate('retry'), 'retry', () => { pendingAttempts = 0; resetSourceRetry(); refresh(); }));
+      else if (['cancelled','error','unavailable','stale'].includes(state)) actions.append(button(translate('retry'), 'retry', () => { pendingAttempts = 0; resetSourceRetry(); refresh(); }));
       append(actions);
     }
     if (models.length) {
@@ -929,7 +929,7 @@ export function mountModelPerformance(options = {}) {
     scopeUnavailable = false;
     loading = true; failed = false; cancelled = false; windowRef.clearTimeout(timer); timer = null;
     // A cached period remains visible while its replacement is fetched.
-    if (!payload || hadFailure) render();
+    if (!payload || hadFailure || retainedWindowKey === reportingKey()) render();
     let changed = false, shouldWarm = false;
     const revision = reportRevision;
     try {

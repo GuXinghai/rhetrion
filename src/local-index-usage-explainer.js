@@ -1,7 +1,7 @@
 import { lstatSync } from "node:fs";
 
 import { projectLocalAllowanceMovementRows } from "./local-usage-explainer.js";
-import { describeLocalIndexGeneration } from "./local-index-companion-source.js";
+import { describeLocalIndexGeneration, readLocalIndexPublication } from "./local-index-companion-source.js";
 import { readLocalIndexReport } from "./local-index-report.js";
 import { readLocalIndexWorkUsage } from "./local-index-work-usage.js";
 import {
@@ -219,10 +219,8 @@ function readAllowance({
 }
 
 /**
- * The work-usage snapshot of the explainer's window: one scope's snapshot of
- * the `custom` period. The work read is
- * asynchronous, so the store's commit sequence is compared before and after;
- * a commit in between claims nothing.
+ * Read one scope's work usage and bind it to the store's publication. The
+ * work read is asynchronous, so reject any intervening database commit.
  */
 async function readWorkUsage({
   indexFile,
@@ -248,8 +246,9 @@ async function readWorkUsage({
   }
   if (database === null) return { status: "unavailable" };
   try {
-    const before = readCommitSeq(database);
-    if (!Number.isSafeInteger(before) || before < 1) return { status: "unavailable" };
+    const dataVersion = database.prepare("PRAGMA data_version").get().data_version;
+    const commitSeq = readCommitSeq(database);
+    if (!Number.isSafeInteger(commitSeq) || commitSeq < 1) return { status: "unavailable" };
     const result = await readLocalIndexWorkUsage({
       database,
       indexFile,
@@ -259,15 +258,22 @@ async function readWorkUsage({
       signal,
       intervals: [{ id: "custom", fromMs, toMs }],
     });
-    if (readCommitSeq(database) !== before) return { status: "unavailable" };
+    const publication = readLocalIndexPublication(database);
+    if (publication.dataVersion !== dataVersion || readCommitSeq(database) !== commitSeq) {
+      return { status: "unavailable" };
+    }
     const period = result.periods.custom;
     const selected = period.scopes.find((scope) => scope.status === "unavailable")?.id
       ?? period.scopes[0]?.id
       ?? "scope-0";
-    if (!period.snapshots[selected]) {
+    const snapshot = period.snapshots[selected];
+    if (!snapshot) {
       throw workUsageError("work_usage_scope_unavailable");
     }
-    return period.snapshots[selected];
+    return {
+      ...snapshot,
+      generation: { ...snapshot.generation, fingerprint: publication.fingerprint },
+    };
   } finally {
     database.close();
   }

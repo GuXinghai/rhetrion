@@ -469,7 +469,8 @@ test('advancing a shared end bound retains dated charts under their original bou
   assert.match(status(), /cancelled/i);
 
   response = exactAt(end);
-  await controller.refresh();
+  dom.find('retry').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
   assert.ok(panel());
   assert.ok(toolFreeVisible());
   assert.match(status(), /Measurement validation failed/, 'an old-window response cannot be accepted as the new window');
@@ -482,7 +483,8 @@ test('advancing a shared end bound retains dated charts under their original bou
   assert.ok(dom.find('retry'));
   assert.ok(dom.root.all().some(node => node.className === 'performance-headline-date' && node.textContent.includes('P50')));
   response = { ...exactAt(end + 2 * DAY), models: [] };
-  await controller.refresh();
+  dom.find('retry').listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(panel(), undefined, 'an authoritative empty replacement still clears the old chart');
   assert.equal(toolFreeVisible(), false);
   assert.equal(dom.root.all().some(node => node.dataset.evidence === 'period'), false);

@@ -1,8 +1,11 @@
 import { win32 } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   isWindowsFilesystemAdapter,
   isWindowsFilesystemAlreadyExists,
   isWindowsFilesystemIdentity,
+  loadWindowsSourceReadBinding,
+  loadWindowsLegacyStateReadBinding,
 } from "./windows-filesystem.js";
 
 const CONTRACT_VERSION = "windows-credential-audit-file-guard-v1";
@@ -52,6 +55,88 @@ function sameIdentity(left, right) {
   return left?.volumeSerialNumber === right?.volumeSerialNumber
     && left?.fileId === right?.fileId
     && left?.linkCount === right?.linkCount;
+}
+
+// SQLite may delete and re-create WAL coordination files. Reserve these
+// names with explicit ACLs and keep native, no-delete leases while SQLite
+// runs. Release only the sidecars for SQLite's final close under the protected
+// parent and main-file lease so normal checkpoint cleanup can remove them.
+// Use a frozen main file for cold reads, so SQLite cannot create sidecars.
+export function acquireProtectedWalSqlite({ path, create = false, readOnly = false, allowColdCoordination = null }) {
+  const native = loadWindowsSourceReadBinding();
+  const held = [];
+  let created = false;
+  const releaseFrom = offset => {
+    let failed = false;
+    for (const { binding, lease } of held.splice(offset).reverse()) {
+      try { binding.closeSourceFile(lease); } catch { failed = true; }
+    }
+    if (failed) fail("release_failed");
+  };
+  const close = () => releaseFrom(0);
+  const inspect = file => {
+    try { return native.inspectPath(file); }
+    catch (error) {
+      if (error?.code === "WINDOWS_FILESYSTEM_NOT_FOUND" || error?.code === "ENOENT") return null;
+      throw error;
+    }
+  };
+  const protect = (file, binding = native, frozen = false) => {
+    const lease = frozen ? binding.openLegacyStateFile(file) : binding.openSourceFile(file);
+    held.push({ binding, lease });
+    if (!validProtectedDatabaseInspection(inspect(file))) fail("security_policy");
+    return lease;
+  };
+  const reserve = file => {
+    try { native.createFile(file, Buffer.alloc(0)); return true; }
+    catch (error) {
+      if (error?.code !== "WINDOWS_FILESYSTEM_ALREADY_EXISTS" && error?.code !== "EEXIST") throw error;
+      return false;
+    }
+  };
+  try {
+    native.ensureDirectory(win32.dirname(path));
+    if (create && !readOnly) {
+      created = reserve(path);
+      if (!created) fail("unavailable");
+    }
+    if (!inspect(path)) fail("unavailable");
+    const main = protect(path);
+    const wal = `${path}-wal`, shm = `${path}-shm`, journal = `${path}-journal`;
+    let hasWal = inspect(wal) !== null, hasShm = inspect(shm) !== null;
+    if (inspect(journal)) fail("security_policy");
+    if (readOnly && !hasWal && !hasShm) {
+      if (allowColdCoordination?.(native.readSourceFile(main, 0, 100)) === true) {
+        reserve(wal);
+        reserve(shm);
+        hasWal = true;
+        hasShm = true;
+      } else {
+        const frozen = loadWindowsLegacyStateReadBinding();
+        protect(path, frozen, true);
+        if (inspect(wal) || inspect(shm) || inspect(journal)) fail("unavailable");
+        return { path: `${pathToFileURL(path).href}?immutable=1&mode=ro`, created, close };
+      }
+    }
+    if (!created) {
+      const header = native.readSourceFile(main, 0, 20);
+      if (header.length !== 20 || header.subarray(0, 16).toString("ascii") !== "SQLite format 3\0"
+          || header[18] !== 2 || header[19] !== 2) fail("security_policy");
+    }
+    if (readOnly && (!hasWal || !hasShm)) fail("unavailable");
+    if (!readOnly) {
+      if (!hasWal) reserve(wal);
+      if (!hasShm) reserve(shm);
+    }
+    protect(wal);
+    protect(shm);
+    if (inspect(journal)) fail("security_policy");
+    return { path, created, close, beforeClose: () => releaseFrom(1) };
+  } catch (error) {
+    try { close(); } catch { /* Keep the acquisition error. */ }
+    if (isWindowsProtectedSqliteError(error)) throw error;
+    fail(nativeErrorCode(error, "acquire"));
+  }
 }
 
 /**

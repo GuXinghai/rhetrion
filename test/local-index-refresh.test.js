@@ -1,20 +1,104 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync, writeFileSync, statSync, utimesSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync, statSync, utimesSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { Worker } from "node:worker_threads";
 import { test } from "node:test";
 
 import { refreshLocalIndex, validateLocalIndexWorkerCursor } from "../src/local-index-refresh.js";
-import { LOCAL_INDEX_PARSER_VERSION } from "../src/local-index-store.js";
+import { LOCAL_INDEX_PARSER_VERSION, openLocalIndexStore } from "../src/local-index-store.js";
+import { SEGMENT_BYTES } from "../src/local-index-source-digest.js";
 import { LOCAL_UNIFIED_INDEX_PARSER_VERSION } from "../src/codex-usage-vocabulary.js";
 import { appendSyntheticCodexEvents } from "../src/synthetic-codex-rollout-corpus.js";
 import { createLocalIndexAccountingReuse } from "../src/local-index-accounting-reuse.js";
-import { readLocalIndexGenerationIdentity } from "../src/local-index-companion-source.js";
+import { readLocalIndexGenerationDescriptor, readLocalIndexGenerationIdentity } from "../src/local-index-companion-source.js";
 import {
   assertSameFacts,
   createWorkspace,
   v2Facts,
 } from "./helpers/local-index-facts.js";
+
+test("cancelling forced segment verification stops further reads and leaves verification unchanged", async t => {
+  const workspace = createWorkspace({ files: 1, events: 96, forkFraction: 0, fillerBytesPerEvent: 16_000 });
+  t.after(() => workspace.cleanup());
+  const options = { codexHome: workspace.codexHome, indexFile: join(workspace.state, "index.sqlite"),
+    secretFile: workspace.secretFile, workerCount: 1 };
+  await refreshLocalIndex(options);
+  const verificationStamp = () => {
+    const database = openLocalIndexStore(options.indexFile, { readOnly: true });
+    try {
+      return database.prepare("SELECT verified_at_ms FROM source").get().verified_at_ms;
+    } finally {
+      database.close();
+    }
+  };
+  const initialStamp = verificationStamp();
+  const handle = await open(workspace.receipt.sources[0], "r");
+  const prototype = Object.getPrototypeOf(handle);
+  await handle.close();
+  const read = prototype.read;
+  const controller = new AbortController();
+  let subsequentReads = 0;
+  t.mock.method(prototype, "read", async function (...args) {
+    if (controller.signal.aborted) subsequentReads++;
+    const result = await read.apply(this, args);
+    if (args[2] === SEGMENT_BYTES) controller.abort();
+    return result;
+  });
+  await assert.rejects(refreshLocalIndex({ ...options, signal: controller.signal, verify: { force: true } }),
+    { code: "local_index_aborted" });
+  assert.equal(subsequentReads, 0);
+  assert.equal(verificationStamp(), initialStamp);
+});
+
+test("one indexing lane failing waits for its siblings before returning", async t => {
+  const workspace = createWorkspace({ files: 2, events: 16, forkFraction: 0 });
+  t.after(() => workspace.cleanup());
+  const [large, broken] = [...workspace.receipt.sources].sort();
+  const filler = JSON.stringify({ type: "event_msg", payload: { type: "synthetic_ignored",
+    filler: "a".repeat(8192) } }) + "\n";
+  appendFileSync(large, filler.repeat(1000));
+  appendFileSync(broken, JSON.stringify({ timestamp: "2026-08-31T00:00:00.000Z",
+    type: "token_usage_record", payload: {} }) + "\n");
+  const on = Worker.prototype.on;
+  const workers = new Set();
+  t.mock.method(Worker.prototype, "on", function (event, listener) {
+    if (event === "message") workers.add(this);
+    return on.call(this, event, listener);
+  });
+  try {
+    await assert.rejects(refreshLocalIndex({ codexHome: workspace.codexHome,
+      indexFile: join(workspace.state, "index.sqlite"), secretFile: workspace.secretFile, workerCount: 2 }),
+    { code: "codex_response_usage_identity_invalid" });
+    assert.equal(workers.size, 2);
+    assert.ok([...workers].every(worker => worker.threadId === -1));
+  } finally {
+    await Promise.all([...workers].map(worker => worker.terminate()));
+  }
+});
+
+test("cancelled cold ingestion leaves pre-registered sources pending until retry", async t => {
+  const workspace = createWorkspace({ files: 2, events: 16, forkFraction: 0 });
+  t.after(() => workspace.cleanup());
+  const indexFile = join(workspace.state, "index.sqlite");
+  const options = { codexHome: workspace.codexHome, indexFile, secretFile: workspace.secretFile, workerCount: 1 };
+  const controller = new AbortController();
+  await assert.rejects(refreshLocalIndex({ ...options, signal: controller.signal, onProgress: () => controller.abort() }),
+    { code: "local_index_aborted" });
+  const partial = readLocalIndexGenerationDescriptor({ indexFile });
+  assert.equal(partial.status, "partial");
+  assert.equal(partial.blockReason, "local_index_source_scan_pending");
+  assert.equal(partial.discoveredSourceCount, 2);
+  assert.equal(partial.indexedSourceCount, 1);
+  assert.equal(partial.usageProvenanceComplete, false);
+  await refreshLocalIndex(options);
+  const complete = readLocalIndexGenerationDescriptor({ indexFile });
+  assert.equal(complete.status, "complete");
+  assert.equal(complete.indexedSourceCount, 2);
+  assert.equal(complete.usageProvenanceComplete, true);
+  assert.ok(complete.usageEvents > partial.usageEvents);
+});
 
 test("timestamp-only changes preserve quota facts and accounting proof after full byte verification", async t => {
   const w = createWorkspace({ files: 1, events: 48, forkFraction: 0, fillerBytesPerEvent: 16_000 });
@@ -36,7 +120,7 @@ test("timestamp-only changes preserve quota facts and accounting proof after ful
     }) });
   const proof = () => reuse.readProof({ generation: readLocalIndexGenerationIdentity({ indexFile }) });
   const originalProof = await proof();
-  const db = new DatabaseSync(indexFile, { readOnly: true });
+  const db = openLocalIndexStore(indexFile, { readOnly: true });
   let path;
   try { path = db.prepare("SELECT path FROM source LIMIT 1").get().path; }
   finally { db.close(); }
@@ -221,7 +305,7 @@ test("the parser version is part of the catalog", async () => {
       codexHome: workspace.codexHome, indexFile: file, secretFile: workspace.secretFile,
       workerCount: 1,
     });
-    const db = new DatabaseSync(file, { readOnly: true });
+    const db = openLocalIndexStore(file, { readOnly: true });
     try {
       const versions = db.prepare("SELECT DISTINCT parser_version AS v FROM source").all();
       assert.deepEqual(versions.map((row) => row.v), [LOCAL_INDEX_PARSER_VERSION]);

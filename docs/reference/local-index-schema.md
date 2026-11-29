@@ -29,8 +29,8 @@ local-only and never leave the owner-only file.
 | File name | `local-index-store-v1.sqlite` | Stable machine path in the state root. The `v1` is a name, not the schema version. |
 | `PRAGMA application_id` | `1431128370` (`0x554D4932`) | Format guard. A mismatch fails with `local_index_family_mismatch`. |
 | `meta.family` | `local-index-store` | Logical family, written once at creation. |
-| `PRAGMA user_version` | `11`, `14` | New stores start at 11. Exact late local work attribution publishes the v14 work-context table atomically with the first witness. The first writable open of a v9 store runs v9→v10→v11; a v10 store runs v10→v11. Read-only older opens remain refused. The historical v8→v9 copy tool is retired under v11. |
-| Parser stamp | `local-index-rollout-typed-v4+unified-rollout-typed-v24` | Refuses contradictory legacy cumulative deltas and continues to exclude explicit API-key/custom-provider sessions. Present older subscription sources reparse atomically, preserving source records and unavailable historical evidence. |
+| `PRAGMA user_version` | `11`, `12`, `13`, `14`, `15` | New stores start at 11. Version 12 has SSH replacement cursors and version 13 adds typed origins and receipt tables. Exact late local work attribution publishes the work-context table atomically with the first witness, using version 14 on the base store and version 15 with typed SSH receipts. The existing writable v9/v10 upgrades end at 11. |
+| Parser stamp | `local-index-rollout-typed-v4+unified-rollout-typed-v24` | Refuses contradictory legacy cumulative deltas and continues to exclude explicit API-key/custom-provider sessions. Present older subscription sources reparse atomically and can fill exact work attribution for a previously indexed SSH response. |
 | Telemetry publication parser label | `unified-rollout-typed-v24` | The shared extractor revision fits the existing v1.1/v1.2 wire contract. Internal store stamps and the publication fingerprint retain store provenance. |
 | Commit sequence | `store_state.commit_seq` | Monotonic publication counter. Readers key their caches and the companion generation id off it. |
 | Calculation revision | `store_state.calculation_revision` | Monotonic semantic-change counter, committed with facts. Equality can support a calculation reuse proof; it does not replace the publication fence. |
@@ -88,7 +88,7 @@ Fail-closed rules, in the order `openLocalIndexStore` applies them:
   standalone historical v8→v9 copy tool remains its own protected operation and
   is retired under version 11.
   Refresh first performs a bounded read-only identity inspection accepting only
-  the one-time v9/v10 predecessors or current v11, validates the existing device
+  the one-time v9/v10 predecessors or current v11–v13, validates the existing device
   salt, and only then opens the writer. This inspection exposes no database
   handle or old-format projection and makes no schema changes. Missing salt,
   foreign state, and newer versions are refused before any migration or salt
@@ -406,10 +406,11 @@ source cursor are provisional; recovery and source replacement remove them with
 the other affected facts. Work includes tools and necessary waiting, and parallel
 intervals count once. Inference performance timing remains independent.
 
-Workload policy `task-workload-v20` projects, rather than rewrites, these facts.
+Workload policy `task-workload-v20` projects these facts without rewriting them.
 SSH rollout sources project content-free task starts, completions and aborts.
-An older SSH source backfills the already committed prefix with a bounded
-work-only cursor so neither usage receipts nor quota deltas are replayed.
+An older SSH source with a verified prefix can backfill work with its own
+bounded cursor. A legacy cursor without a whole-prefix digest requires bounded
+replay from zero and response reconciliation.
 A workload level and the composite each need at least 15 minutes of measured
 work in quota-change intervals before they can display a remaining-hours
 forecast. A short-term window with SSH usage of unresolved quota ownership can
@@ -418,12 +419,24 @@ The usage report and accounting cache expand combined local/SSH rollup buckets
 where a local speed declaration could affect the result. The declaration
 cannot supply speed evidence for SSH receipts. Project pricing splits UTC days
 at reviewed intraday tariff boundaries so each event retains its own rate.
-When the owner declares that the enrolled SSH targets use the local ChatGPT
-subscription, their recorded tiers are normalized as subscription speeds.
-Existing indexed sources matched to those targets are corrected in bounded
-fact-correction transactions, without rereading log contents or changing
-response identities, token quantities or cursors. Explicit API sources remain
-outside this scope. Missing tier evidence still yields an unknown speed.
+SSH records keep their observed billing surface and speed. Version 13 records
+the source type and an opaque registration key. Legacy sources migrate with a
+known type and unknown registration. Quota use needs a current owner declaration
+of the exact physical source generation plus matching local account observations,
+plan, weekly reset and a remote same-turn receipt. Remote receipts and response
+turn references commit with their respective pages, so a later page can supply
+the evidence. Missing or conflicting evidence leaves quota ownership unresolved.
+
+When the reader reports a same-path replacement, a verified page from offset
+zero starts a separate source generation. The catalog retains the prior
+generation's committed facts and offsets. The replacement source and its
+active pointer in `ssh_source_generation` commit together. Each append verifies
+the full committed prefix on the remote host within a 256 MiB verification
+limit. An over-limit prefix leaves a coverage gap. Compatible response evidence
+can fill missing model or tier fields without changing quantities. Conflicting
+responses preserve the previous cursor, and ambiguous cumulative usage remains
+an explicit coverage gap.
+
 Retained unambiguous ancestry identifies copied task boundaries, including
 paginated forks; a copied completion must also match the ancestor's reported
 duration. New child work remains included, and unsupported/cyclic ancestry does
@@ -444,7 +457,17 @@ inferred completion. Its uncertain context excludes already-proven parallel
 union coverage; explicit boundary conflicts remain fail-closed. Fresh tasks
 starting during this run remain provisionally active only while no newer task
 context supersedes them. Session receipts cannot reactivate an old orphan.
-Incomplete work cannot train or receive a workload class or current pace.
+The daily chart can classify a five-minute bin containing an open gap when
+it has positive proven work time, complete indexed usage, known quota ownership
+for SSH receipts, and complete pricing. Bins overlapping provisionally active
+work are ineligible for this rule. The chart uses the fitted cuts to classify
+intensity at both the proven work time and the maximum possible work time.
+The upper work-time bound adds only the union of open gaps outside proven work.
+The chart assigns a class only when both bounds land in that class. An
+intersecting boundary conflict or a range crossing a fitted cut leaves the
+bin unclassified. Bounded classes contribute only to daily allocation. The
+unknown end still contributes no measured work time, training sample, or
+remaining-hours sample.
 The deterministic three-partition fit keeps equal intensities atomic and uses
 its fitted cuts for all assignments, retaining minimum bin-count and duration
 constraints. Unsupported three-class fits remain unavailable. This changes the
@@ -499,13 +522,19 @@ no account identity or reset authority. The reader retains a
 preceding committed anchor for a period that starts outside the display range.
 The response reports inferred/unresolved observations, per-day plan groups and
 inferred markers. Same-day plan groups render separately, and pairing never
-crosses plan-period or reset boundaries. Remaining-hour rates use only the most
-recent period matching the current plan; sparse samples remain unavailable.
+crosses plan-period or reset boundaries. The optional Overview `workHoursByWindow`
+projection supplies rolling 1-, 3-, and 7-day work-hour estimates calculated in
+the same complete refresh. Both endpoints of a sample must fall within the
+requested window and prove the current account, explicit plan, and weekly quota
+cycle. Independent pairs may contribute from either side of an account evidence
+gap. Classification is shared across the three windows and uses their eligible
+current-cycle samples. Sparse samples remain unavailable. The live publishing
+path withholds estimates evaluated against a superseded balance or expired cycle.
 The result includes `segmentation` (`quota-recovery-stages-v2`) and `unallocated`.
 Each segmentation plan reports `closedIntervals`, `observedPp`, `dailyPp`,
 `outsidePp` and `unallocatedPp`; the last three conserve the observed total
 within floating point tolerance. Plans are not pooled. Complete priced usage
-allocates by local date and existing five-minute workload class. Incomplete
+allocates by local date and the five-minute class for daily allocation. Incomplete
 pricing never assigns unknown weight to known usages. Same-day fallback stays
 unclassified in its daily group; an unassignable cross-day interval stays only
 in `unallocated`. Its groups contain plan, total points and interval count;
@@ -1019,6 +1048,15 @@ observation/reset, declared-speed boundary, work/task boundary, local-midnight
 crossing, display/current/trend/comparison window edge, exact five-minute start
 event or cleared `last_at_ms`; those buckets are expanded to raw events.
 `priced` coverage is combined across buckets exactly as across events.
+
+For the weekly API equivalent, a covering global Codex speed setting is used
+when the event has no observed speed. GPT-6.1 Terra has no Codex Ultrafast tier,
+so a global Ultrafast setting leaves unobserved Terra usage on the comparison's
+existing Standard estimate, counted as unknown speed. The Pro 200 quota track
+uses Ultrafast prices only for GPT-6.2 Sol. A conflicting Ultrafast record for
+another model remains in the usage total and follows the same Standard estimate
+with unknown speed. Missing Standard prices still prevent a weekly estimate.
+[OpenAI Work and Codex speed availability](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
 
 A reconstructed cumulative counter delta starts at the preceding observation
 in the same physical source. Every allowance interval it overlaps is withheld

@@ -48,6 +48,7 @@ const PLATFORM_PUBLIC_EXPORTS = Object.freeze([
   "WindowsQualificationModeError",
   "acquireCompanionInstanceLock",
   "acquireProtectedSqliteFiles",
+  "acquireProtectedWalSqlite",
   "assertOwnerControlledDirectory",
   "assertWindowsFilesystemProductionSafe",
   "assertWindowsProductionBackend",

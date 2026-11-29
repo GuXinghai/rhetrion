@@ -1,9 +1,11 @@
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { acquireProtectedWalSqlite, createWindowsFilesystemAdapter } from "./platform/index.js";
+import { normalizeProviderTier } from "./providers/codex/logs.js";
 
 import { localDigest, RAW_SESSION_UUID } from "./local-index-identity.js";
-import { isSshRolloutSource, SSH_ROLLOUT_SOURCE_PREFIX, sshRolloutThreadKey } from "./local-index-ssh-identity.js";
+import { SSH_ROLLOUT_SOURCE_PREFIX, sshRolloutThreadKey } from "./local-index-ssh-identity.js";
 import {
   PAIRING_SCHEMA,
   PAIRING_TRIGGER_SCHEMA,
@@ -30,6 +32,7 @@ import {
   rebuildRollups,
   ROLLUP_SCHEMA,
   ROLLUP_TRIGGER_SCHEMA,
+  ROLLUP_TIER_UPDATE_SCHEMA,
 } from "./local-index-rollup.js";
 import {
   BASIS_KINDS,
@@ -64,7 +67,10 @@ import {
 export const LOCAL_INDEX_STORE_FAMILY = "local-index-store";
 export const LOCAL_INDEX_STORE_APPLICATION_ID = 0x554d4932;
 export const LOCAL_INDEX_STORE_USER_VERSION = 11;
+export const LOCAL_INDEX_SSH_SOURCE_USER_VERSION = 12;
+export const LOCAL_INDEX_TYPED_SOURCE_USER_VERSION = 13;
 export const LOCAL_INDEX_WORK_CONTEXT_USER_VERSION = 14;
+export const LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION = 15;
 export { IMPACT_SCHEMA_VERSION };
 // A confirmed native response receipt repaired this derived model. Reparse clears it.
 export const EVENT_FLAG_RUNTIME_MODEL = 32;
@@ -94,6 +100,7 @@ export const EVENT_FLAG_RESPONSE_USAGE = 16;
 
 const DIAGNOSTIC_CODES = new Set([
   "sshLegacyOverlapHeld",
+  "sshMalformedUsageRecords",
   "malformedWorkRecords",
   "relevantLines", "malformedLines", "malformedTimestamps",
   "malformedAccountingRecords", "malformedUsageRecords",
@@ -464,6 +471,39 @@ function reserveTarget(file) {
   }
 }
 
+function openIndexConnection(path, { readOnly, create = false, identityOnly = false }) {
+  if (process.platform !== "win32") {
+    return new DatabaseSync(path, { readOnly, timeout: 5_000 });
+  }
+  let lease;
+  try {
+    lease = acquireProtectedWalSqlite({ path, readOnly, create,
+      ...(identityOnly ? {} : { allowColdCoordination: header =>
+        header.length === 100 && header.subarray(0, 16).toString("ascii") === "SQLite format 3\0"
+        && header[18] === 2 && header[19] === 2
+        && header.readUInt32BE(68) === LOCAL_INDEX_STORE_APPLICATION_ID
+        && [LOCAL_INDEX_STORE_USER_VERSION, LOCAL_INDEX_SSH_SOURCE_USER_VERSION,
+          LOCAL_INDEX_TYPED_SOURCE_USER_VERSION, LOCAL_INDEX_WORK_CONTEXT_USER_VERSION,
+          LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION].includes(header.readUInt32BE(60)) }),
+    });
+  }
+  catch (error) {
+    throw fixedError(error?.code === "security_policy" ? "local_index_file_invalid" : "local_index_unavailable");
+  }
+  try {
+    const database = new DatabaseSync(lease.path, { readOnly, timeout: 5_000 });
+    const close = database.close.bind(database);
+    Object.defineProperty(database, "close", { value: () => {
+      try { lease.beforeClose?.(); }
+      finally { close(); lease.close(); }
+    } });
+    return database;
+  } catch (error) {
+    lease.close();
+    throw error;
+  }
+}
+
 function configure(database, { readOnly, bulkLoad = false }) {
   if (!readOnly) {
     const mode = database.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode;
@@ -477,7 +517,7 @@ function configure(database, { readOnly, bulkLoad = false }) {
   database.exec(`
     PRAGMA foreign_keys=ON;
     PRAGMA trusted_schema=OFF;
-    PRAGMA temp_store=FILE;
+    PRAGMA temp_store=${process.platform === "win32" ? "MEMORY" : "FILE"};
     PRAGMA cache_size=-65536;
     PRAGMA mmap_size=0;
   `);
@@ -493,8 +533,18 @@ function assertFamily(database, {
     throw fixedError("local_index_family_mismatch");
   }
   // Fail closed on newer state: an older binary must not write it.
-  if (userVersion > LOCAL_INDEX_STORE_USER_VERSION && !hasLocalIndexResponseWork(database, userVersion)) {
+  if (userVersion > LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION) {
     throw fixedError("local_index_newer_version");
+  }
+  if ([LOCAL_INDEX_SSH_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_SOURCE_USER_VERSION,
+    LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION].includes(userVersion)
+      && !database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_source_generation'").get()) {
+    throw fixedError("local_index_family_mismatch");
+  }
+  if (hasTypedLocalIndexSshOrigin(userVersion)
+      && database.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table'
+        AND name IN ('ssh_source_origin','ssh_quota_receipt','ssh_response_turn')`).get().n !== 3) {
+    throw fixedError("local_index_family_mismatch");
   }
   if (hasLocalIndexResponseWork(database, userVersion)
       && !database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='response_work_context'").get()) {
@@ -517,7 +567,7 @@ export function readLocalIndexIdentityBeforeMigration(file, {
   assertOwnerOnlyTarget(path, { allowMissing: false });
   let database;
   try {
-    database = new DatabaseSync(path, { readOnly: true, timeout: 5_000 });
+    database = openIndexConnection(path, { readOnly: true, identityOnly: true });
     configure(database, { readOnly: true });
     assertFamily(database, {
       allowWorkloadPredecessor: !currentOnly,
@@ -811,14 +861,20 @@ export function openLocalIndexStore(file, {
 } = {}) {
   const path = resolve(file);
   if (create && !readOnly) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    if (process.platform === "win32") {
+      try { createWindowsFilesystemAdapter().ensureDirectory(dirname(path)); }
+      catch { throw fixedError("local_index_file_invalid"); }
+    } else mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   }
   assertOwnerOnlyDirectory(dirname(path));
   const existed = assertOwnerOnlyTarget(path, { allowMissing: create && !readOnly }) !== null;
-  if (!existed) reserveTarget(path);
+  if (!existed && process.platform !== "win32") reserveTarget(path);
+  if (existed && !readOnly && process.platform === "win32") {
+    readLocalIndexIdentityBeforeMigration(path, { currentOnly: true, oneTimePredecessor: true });
+  }
   let database;
   try {
-    database = new DatabaseSync(path, { readOnly, timeout: 5_000 });
+    database = openIndexConnection(path, { readOnly, create: !existed && create });
     // A writable open performs the narrow v9 -> v10 -> v11 DDL migration once.
     // Read-only opens still refuse older versions; all older versions fail
     // closed rather than migrating under a reader.
@@ -916,7 +972,7 @@ export function readPendingModelRecognitionSources(database) {
     JOIN source s ON s.id=u.source_id JOIN model m ON m.id=u.model_id
     LEFT JOIN source_diagnostic v ON v.source_id=s.id AND v.code='modelRecognitionVersion'
     WHERE m.model_id='unknown' AND u.source_offset<=s.scanned_bytes
-      AND s.path NOT GLOB ? AND COALESCE(v.count,0)<?`).all(SSH_ROLLOUT_SOURCE_PREFIX + "*", LOCAL_INDEX_MODEL_RECOGNITION_VERSION)
+      AND NOT (${localIndexSshSourceExpression(database)}) AND COALESCE(v.count,0)<?`).all(LOCAL_INDEX_MODEL_RECOGNITION_VERSION)
     .map(row => Number(row.source_id)));
 }
 
@@ -924,12 +980,21 @@ export function readCalculationRevision(database) {
   return Number(database.prepare("SELECT calculation_revision FROM store_state WHERE id=1").get().calculation_revision);
 }
 
-export function hasLocalIndexResponseWork(database, version = database.prepare("PRAGMA user_version").get().user_version) {
-  return version === LOCAL_INDEX_WORK_CONTEXT_USER_VERSION;
+export function readLocalIndexUserVersion(database) {
+  return Number(database.prepare("PRAGMA user_version").get().user_version);
+}
+
+function hasTypedLocalIndexSshOrigin(version) {
+  return version === LOCAL_INDEX_TYPED_SOURCE_USER_VERSION || version === LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION;
+}
+
+export function hasLocalIndexResponseWork(database, version = readLocalIndexUserVersion(database)) {
+  return version === LOCAL_INDEX_WORK_CONTEXT_USER_VERSION || version === LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION;
 }
 
 function saveResponseWorkContext(database, event, candidate) {
-  const known = hasLocalIndexResponseWork(database);
+  const version = readLocalIndexUserVersion(database);
+  const known = hasLocalIndexResponseWork(database, version);
   if (known) {
     const prior = database.prepare(`SELECT event_key, observed_at_ms, session_id, work_directory_id
       FROM response_work_context WHERE source_id=? AND source_offset=?`).get(event.sourceId, event.sourceOffset);
@@ -940,6 +1005,11 @@ function saveResponseWorkContext(database, event, candidate) {
   }
   if (candidate) throw fixedError("local_index_candidate_replay_required");
   if (!known) {
+    if (version === LOCAL_INDEX_SSH_SOURCE_USER_VERSION) {
+      throw fixedError("local_index_response_work_upgrade_required");
+    }
+    const next = version === LOCAL_INDEX_TYPED_SOURCE_USER_VERSION
+      ? LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION : LOCAL_INDEX_WORK_CONTEXT_USER_VERSION;
     database.exec(`
       CREATE TABLE response_work_context(
         source_id INTEGER NOT NULL REFERENCES source(id),
@@ -951,13 +1021,83 @@ function saveResponseWorkContext(database, event, candidate) {
         PRIMARY KEY(source_id, source_offset)
       ) STRICT, WITHOUT ROWID;
       CREATE INDEX response_work_context_observed ON response_work_context(observed_at_ms, event_key);
-      PRAGMA user_version=${LOCAL_INDEX_WORK_CONTEXT_USER_VERSION};`);
+      PRAGMA user_version=${next};`);
   }
   database.prepare(`INSERT INTO response_work_context
     (source_id, source_offset, event_key, observed_at_ms, session_id, work_directory_id)
     VALUES (?, ?, ?, ?, ?, ?)`).run(event.sourceId, event.sourceOffset, event.eventKey,
     event.observedAtMs, event.sessionId, event.workDirectoryId ?? null);
   return true;
+}
+
+/** Compatibility classification for read-only v11/v12 stores. Once a writer
+ * records explicit origin, eligibility readers no longer interpret paths. */
+export function localIndexSshSourceExpression(database, alias = "s") {
+  return hasTypedLocalIndexSshOrigin(readLocalIndexUserVersion(database))
+    ? `${alias}.id IN (SELECT source_id FROM ssh_source_origin)`
+    : `${alias}.path GLOB '${SSH_ROLLOUT_SOURCE_PREFIX}*'`;
+}
+
+export function setLocalIndexSshOrigin(database, sourceId, registrationKey) {
+  if (!database.isTransaction) throw fixedError("local_index_upgrade_transaction_required");
+  const version = readLocalIndexUserVersion(database);
+  if (!hasTypedLocalIndexSshOrigin(version)) {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS ssh_source_generation(
+        root_key BLOB PRIMARY KEY CHECK(length(root_key)=32),
+        source_local BLOB NOT NULL REFERENCES source(source_local) CHECK(length(source_local)=32)
+      ) STRICT, WITHOUT ROWID;
+      CREATE TABLE ssh_source_origin(
+        source_id INTEGER PRIMARY KEY REFERENCES source(id),
+        registration_key BLOB CHECK(registration_key IS NULL OR length(registration_key)=32)
+      ) STRICT;
+      CREATE TABLE ssh_quota_receipt(
+        source_id INTEGER NOT NULL REFERENCES source(id), source_offset INTEGER NOT NULL,
+        turn_key BLOB NOT NULL CHECK(length(turn_key)=32), observed_at_ms INTEGER NOT NULL,
+        plan_type TEXT NOT NULL CHECK(plan_type IN ('pro','prolite','plus')), reset_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(source_id,source_offset)
+      ) STRICT, WITHOUT ROWID;
+      CREATE INDEX ssh_quota_turn ON ssh_quota_receipt(source_id,turn_key,observed_at_ms);
+      CREATE TABLE ssh_response_turn(
+        source_id INTEGER NOT NULL, source_offset INTEGER NOT NULL,
+        turn_key BLOB NOT NULL CHECK(length(turn_key)=32),
+        FOREIGN KEY(source_id,source_offset) REFERENCES usage_event(source_id,source_offset) ON DELETE CASCADE,
+        PRIMARY KEY(source_id,source_offset)
+      ) STRICT, WITHOUT ROWID;
+    `);
+    database.prepare("INSERT INTO ssh_source_origin(source_id) SELECT id FROM source WHERE path GLOB ?")
+      .run(SSH_ROLLOUT_SOURCE_PREFIX + "*");
+    database.exec(ROLLUP_TIER_UPDATE_SCHEMA);
+    database.exec(`PRAGMA user_version=${version === LOCAL_INDEX_WORK_CONTEXT_USER_VERSION
+      ? LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION : LOCAL_INDEX_TYPED_SOURCE_USER_VERSION}`);
+  }
+  database.prepare(`INSERT INTO ssh_source_origin(source_id,registration_key) VALUES(?,?)
+    ON CONFLICT(source_id) DO UPDATE SET registration_key=COALESCE(ssh_source_origin.registration_key,excluded.registration_key)`)
+    .run(sourceId, registrationKey);
+}
+
+export function readLocalIndexSshGeneration(database, rootKey) {
+  if ([LOCAL_INDEX_STORE_USER_VERSION, LOCAL_INDEX_WORK_CONTEXT_USER_VERSION]
+    .includes(readLocalIndexUserVersion(database))) return null;
+  const row = database.prepare("SELECT source_local FROM ssh_source_generation WHERE root_key=?").get(rootKey);
+  return row ? Buffer.from(row.source_local) : null;
+}
+
+/** Atomically publish the replacement cursor and opt this store into the
+ * version whose writers understand how to resume it. */
+export function setLocalIndexSshGeneration(database, rootKey, sourceKey) {
+  if (!database.isTransaction) throw fixedError("local_index_upgrade_transaction_required");
+  if (readLocalIndexUserVersion(database) === LOCAL_INDEX_STORE_USER_VERSION) {
+    database.exec(`
+      CREATE TABLE ssh_source_generation(
+        root_key BLOB PRIMARY KEY CHECK(length(root_key)=32),
+        source_local BLOB NOT NULL REFERENCES source(source_local) CHECK(length(source_local)=32)
+      ) STRICT, WITHOUT ROWID;
+      PRAGMA user_version=${LOCAL_INDEX_SSH_SOURCE_USER_VERSION};
+    `);
+  }
+  database.prepare(`INSERT INTO ssh_source_generation(root_key,source_local) VALUES(?,?)
+    ON CONFLICT(root_key) DO UPDATE SET source_local=excluded.source_local`).run(rootKey, sourceKey);
 }
 
 export function readCommitSeq(database) {
@@ -1062,7 +1202,10 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
     + "WHERE s.session_local=? AND u.source_offset<=f.scanned_bytes LIMIT 1");
   const sshOverlap = new Map();
   const statements = {
-    response: database.prepare('SELECT source_id,observed_at_ms at,model_id model,tier_id tier,tier_observed_at_ms tier_at,(flags & 4) assumed,tokens_in_uncached u,tokens_in_cache_read c,tokens_in_cache_write w,tokens_out_combined o,tokens_out_reasoning r,(SELECT path FROM source WHERE id=source_id) path FROM usage_event WHERE event_key=? AND (flags & 16)<>0 LIMIT 1'),
+    response: database.prepare(`SELECT source_id,source_offset,observed_at_ms at,model_id model,tier_id tier,tier_observed_at_ms tier_at,
+      (flags & 4) assumed,tokens_in_uncached u,tokens_in_cache_read c,tokens_in_cache_write w,tokens_out_combined o,tokens_out_reasoning r,
+      (SELECT ${localIndexSshSourceExpression(database)} FROM source s WHERE s.id=source_id) ssh_rollout
+      FROM usage_event WHERE event_key=? AND (flags & 16)<>0 LIMIT 1`),
     priorResponse: database.prepare('SELECT u,c,w,o,r FROM prior_response_usage WHERE event_key=?'),
     preserveResponses: database.prepare('INSERT OR IGNORE INTO prior_response_usage SELECT event_key,tokens_in_uncached,tokens_in_cache_read,tokens_in_cache_write,tokens_out_combined,tokens_out_reasoning FROM usage_event WHERE source_id=? AND source_offset>=? AND source_offset<=(SELECT scanned_bytes FROM source WHERE id=?) AND (flags & 16)<>0'),
     hasUsage: database.prepare('SELECT 1 FROM usage_event WHERE source_id=? AND source_offset=?'),
@@ -1070,6 +1213,13 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
       INSERT INTO model(model_id, recognition) VALUES (?, ?)
       ON CONFLICT(model_id) DO NOTHING`),
     selectModel: database.prepare("SELECT id FROM model WHERE model_id = ?"),
+    responseModel: database.prepare("SELECT model_id FROM model WHERE id=?"),
+    responseTier: database.prepare(`SELECT billing_surface AS billingSurface,tier_source AS tierSource,
+      provider_tier_raw AS providerTierRaw,api_service_tier AS apiServiceTier,codex_speed_mode AS codexSpeedMode
+      FROM tier_semantics WHERE id=?`),
+    correctResponse: database.prepare(`UPDATE usage_event SET model_id=?,tier_id=?,tier_observed_at_ms=?
+      WHERE source_id=? AND source_offset=?`),
+    correctionSource: database.prepare("SELECT file_id,size_bytes,scanned_bytes FROM source WHERE id=?"),
     tier: database.prepare(`
       INSERT INTO tier_semantics(api_service_tier, billing_surface,
         codex_speed_mode, tier_source, provider_tier_raw)
@@ -1243,15 +1393,14 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
   let transaction = false;
   let transactions = 0;
   let eventsAdded = 0;
+  let responseCorrections = 0;
   let eventsRemoved = 0;
   let nextOrdinal = null;
   let pendingChanges = [];
   let manifestIncomplete = false;
 
-  let responseWorkChanged = false;
-
   function clearPendingChanges() {
-    responseWorkChanged = false;
+    responseCorrections = 0;
     pendingChanges = [];
     manifestIncomplete = false;
   }
@@ -1487,7 +1636,7 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
     commit({ kind = "refresh", sourcesChanged = 1, bumpSeq = true } = {}) {
       assertTransaction();
       if (candidateSource !== null) throw fixedError("local_index_candidate_unfinished");
-      if (responseWorkChanged) bumpSeq = true;
+      if (responseCorrections > 0) bumpSeq = true;
       if (!bumpSeq && pendingChanges.length > 0) {
         throw fixedError("local_index_publication_required");
       }
@@ -1658,15 +1807,57 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
             // A duplicate physical source cannot choose the response's date,
             // model, speed or availability by arrival order. Re-evaluating the
             // canonical source itself remains a versioned, atomic correction.
+            const crossSource = active.ssh_rollout || event.sshEvidence === true;
             if (active.at !== event.observedAtMs
                 || active.assumed !== (event.cacheWriteAssumedZero ? EVENT_FLAG_CACHE_WRITE_ASSUMED_ZERO : 0)
-                || (!isSshRolloutSource(active.path) && (active.model !== event.modelId
+                || (!crossSource && (active.model !== event.modelId
                   || active.tier !== event.tierId || active.tier_at !== (event.tierObservedAtMs ?? null)))) {
               throw fixedError('codex_response_usage_identity_conflict');
             }
-            if (isSshRolloutSource(active.path) && event.sshEvidence !== true && event.sessionId != null) {
-              const saved = saveResponseWorkContext(database, event, candidateSource !== null);
-              responseWorkChanged ||= saved;
+            if (crossSource) {
+              const merge = (left, right) => {
+                if (left === right || right === "unknown") return left;
+                if (left === "unknown") return right;
+                throw fixedError("codex_response_usage_identity_conflict");
+              };
+              const model = merge(statements.responseModel.get(active.model).model_id,
+                statements.responseModel.get(event.modelId).model_id);
+              const modelId = this.internModel(model, model === "unknown" ? "missing" : "recognized");
+              const left = statements.responseTier.get(active.tier), right = statements.responseTier.get(event.tierId);
+              const billingSurface = merge(left.billingSurface, right.billingSurface);
+              const tierLeft = normalizeProviderTier(left.providerTierRaw, { billingSurface });
+              const tierRight = normalizeProviderTier(right.providerTierRaw, { billingSurface });
+              const codexSpeedMode = merge(merge(left.codexSpeedMode, right.codexSpeedMode),
+                merge(tierLeft.codexSpeedMode, tierRight.codexSpeedMode));
+              const apiServiceTier = merge(merge(left.apiServiceTier, right.apiServiceTier),
+                merge(tierLeft.apiServiceTier, tierRight.apiServiceTier));
+              const canonical = active.ssh_rollout && event.sshEvidence !== true ? right : left;
+              const other = canonical === left ? right : left;
+              const evidence = canonical.providerTierRaw === null ? other : canonical;
+              const tierId = this.internTier({ billingSurface, codexSpeedMode, apiServiceTier,
+                providerTierRaw: evidence.providerTierRaw, tierSource: evidence.tierSource });
+              const tierAt = evidence === left ? active.tier_at : event.tierObservedAtMs ?? null;
+              if (modelId !== active.model || tierId !== active.tier || tierAt !== active.tier_at) {
+                if (candidateSource !== null) throw fixedError("local_index_candidate_replay_required");
+                if (active.ssh_rollout && !hasTypedLocalIndexSshOrigin(readLocalIndexUserVersion(database))) {
+                  setLocalIndexSshOrigin(database, active.source_id, null);
+                }
+                statements.correctResponse.run(modelId, tierId, tierAt, active.source_id, active.source_offset);
+                const source = statements.correctionSource.get(active.source_id);
+                this.recordSourceChange({ sourceId: active.source_id, mode: "fact_correction",
+                  confidence: "exact", oldFileId: source.file_id, newFileId: source.file_id,
+                  oldScannedBytes: source.scanned_bytes, newScannedBytes: source.scanned_bytes,
+                  oldSizeBytes: source.size_bytes, newSizeBytes: source.size_bytes, oldEventCount: 1, newEventCount: 1,
+                  factCounts: [{ factKind: "usage", oldCount: 1, newCount: 1,
+                    oldMinAtMs: active.at, oldMaxAtMs: active.at, newMinAtMs: active.at, newMaxAtMs: active.at }] });
+                responseCorrections++;
+              }
+            }
+            if (active.ssh_rollout && event.sshEvidence !== true && event.sessionId != null) {
+              if (readLocalIndexUserVersion(database) === LOCAL_INDEX_SSH_SOURCE_USER_VERSION) {
+                setLocalIndexSshOrigin(database, active.source_id, null);
+              }
+              if (saveResponseWorkContext(database, event, candidateSource !== null)) responseCorrections++;
             }
             return 0;
           }
@@ -1904,7 +2095,7 @@ export function createLocalIndexWriter(database, { deviceSalt = null } = {}) {
 /** Load the whole catalog (a few thousand rows) for in-memory comparison. */
 export function loadCatalog(database) {
   const catalog = new Map();
-  const rows = database.prepare(`SELECT s.*, COALESCE(d.count, 0) AS deferred_tail_bytes
+  const rows = database.prepare(`SELECT s.*, ${localIndexSshSourceExpression(database)} AS ssh_rollout, COALESCE(d.count, 0) AS deferred_tail_bytes
     FROM source s LEFT JOIN source_diagnostic d
       ON d.source_id=s.id AND d.code='deferredTailBytes'`).all();
   for (const row of rows) {

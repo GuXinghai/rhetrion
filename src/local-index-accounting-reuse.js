@@ -10,14 +10,13 @@ import { lstatSync } from "node:fs";
 import { readCodexLocalThreadUsageRelations } from "./platform/index.js";
 import { readLocalIndexGenerationIdentity } from "./local-index-companion-source.js";
 import { readLocalIndexCoverage } from "./local-index-report.js";
-import { openLocalIndexStore, readCalculationRevision, withReadSnapshot } from "./local-index-store.js";
+import { localIndexSshSourceExpression, openLocalIndexStore, readCalculationRevision, withReadSnapshot } from "./local-index-store.js";
 import { createOriginEvidenceCache, readLocalOriginMetadataIdentity } from "./local-origin-evidence-cache.js";
 import { readLocalCollectorAccountingReuse, serializeLocalCollectorAccountingCache, writeLocalCollectorAccountingCache } from "./local-collector-state.js";
 import { ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION, assertReplaySafeAccountingCache } from "./replay-safe-accounting-cache.js";
-import { declaredSharedSshQuota } from "./local-index-ssh-identity.js";
 
 // Bump when historical calculation semantics change without another input revision.
-const CALCULATION_VERSION = ["local-accounting-calculation-v4", ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION].join("/");
+const CALCULATION_VERSION = ["local-accounting-calculation-v8", ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION].join("/");
 const PROOF_VERSION = "local-accounting-reuse-proof-v1";
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const sameGeneration = (a, b) => a?.id === b?.id && a?.fingerprint === b?.fingerprint;
@@ -47,7 +46,6 @@ export function createLocalIndexAccountingReuse({
   originMetadataIdentity = readLocalOriginMetadataIdentity,
   write = writeLocalCollectorAccountingCache,
   read = readLocalCollectorAccountingReuse,
-  sharedSshQuota = declaredSharedSshQuota(),
 } = {}) {
   let retained = null;
   // Injected origin readers are test seams and must keep their exact call
@@ -77,9 +75,19 @@ export function createLocalIndexAccountingReuse({
     try {
       database = openLocalIndexStore(indexFile, { readOnly: true });
       snapshot = withReadSnapshot(database, ({ commitSeq }) => {
+        // Active SSH quota claims also depend on new direct collector
+        // observations, which do not change the index revision.
+        if (database.prepare("SELECT 1 FROM meta WHERE key='ssh_quota_scope'").get()) return { scopedSshQuota: true };
+        // An SSH-only session has no local origin metadata to inspect. Its
+        // facts and explicit unknown origin remain bound by the revision.
+        const sshSource = localIndexSshSourceExpression(database, "src");
         const sessions = database.prepare(`SELECT s.id, s.session_uuid,
           EXISTS(SELECT 1 FROM usage_event u WHERE u.session_id=s.id) AS has_usage
-          FROM session s ORDER BY s.id LIMIT 25001`).all();
+          FROM session s
+          WHERE s.session_uuid IS NOT NULL
+            OR NOT EXISTS(SELECT 1 FROM source src WHERE src.session_id=s.id AND ${sshSource})
+            OR EXISTS(SELECT 1 FROM source src WHERE src.session_id=s.id AND NOT (${sshSource}))
+          ORDER BY s.id LIMIT 25001`).all();
         if (sessions.length > 25_000) return null;
         const ids = sessions.filter(row => typeof row.session_uuid === "string"
           && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/iu.test(row.session_uuid));
@@ -105,6 +113,7 @@ export function createLocalIndexAccountingReuse({
       finally { finishIndex(indexError); }
     }
     if (!snapshot) { report("session_limit"); return null; }
+    if (snapshot.scopedSshQuota) { report("origins_unavailable"); return null; }
     if (snapshot.invalidSessions) { report("origins_unavailable"); return null; }
     if (snapshot.id !== generation?.id) { report("generation_changed"); return null; }
     const sessionIds = snapshot.sessions.map(row => row.session_uuid);
@@ -171,10 +180,10 @@ export function createLocalIndexAccountingReuse({
       unknownSpeedPolicyIdentity: speedPolicy,
       components: { file: digest(fileKey), revision: snapshot.calculationRevision,
         baselines: digest(relevantBaselines(declaredSpeedBaselines, snapshot.usageRange)),
-        origins: originKey, policy: [CALCULATION_VERSION, speedPolicy, sharedSshQuota].join("|") },
+        origins: originKey, policy: [CALCULATION_VERSION, speedPolicy].join("|") },
       key: digest([CALCULATION_VERSION, fileKey, snapshot.calculationRevision, snapshot.admission,
         relevantBaselines(declaredSpeedBaselines, snapshot.usageRange), originKey,
-        speedPolicy, sharedSshQuota]) };
+        speedPolicy]) };
   }
 
   function remember({ cache, before, after, onReuseDiagnostic = null }) {

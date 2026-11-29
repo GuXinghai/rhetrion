@@ -30,6 +30,7 @@ UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 NAME = re.compile(r"rollout-\d{4}(?:-\d\d){2}T\d\d-\d\d-\d\d-(" + UUID + r")(?:_" + UUID + r")?\.jsonl", re.I)
 LIMIT = 4 * 1024 * 1024
 ANCHOR = 4096
+PREFIX_LIMIT = 256 * 1024 * 1024
 SAFE = (1 << 53) - 1
 KEYS = ("input_tokens","cached_input_tokens","cache_write_input_tokens","output_tokens","reasoning_output_tokens","total_tokens")
 
@@ -42,6 +43,16 @@ def stats(info):
 
 def owned(info, check):
     return check(info.st_mode) and info.st_uid == os.getuid()
+
+def prefix_hash(file, length):
+    result = hashlib.sha256()
+    file.seek(0)
+    while length:
+        chunk = file.read(min(length,1024*1024))
+        if not chunk: raise ValueError()
+        result.update(chunk)
+        length -= len(chunk)
+    return result
 
 def files(partition):
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
@@ -115,7 +126,7 @@ def thread_key(thread):
     return None
 
 def reset_turn(state):
-    state.update(turnKey=None,model=None,tier=None,effort=None)
+    state.update(turnKey=None,model=None,tier=None,effort=None,weeklyQuota=None)
 
 def observe(record, payload, state, models, expected_thread):
     kind = record["type"]
@@ -158,7 +169,7 @@ def observe(record, payload, state, models, expected_thread):
                 at=datetime.datetime.fromisoformat(record["timestamp"].replace("Z","+00:00"))
             except (KeyError,ValueError,AttributeError):
                 continue
-            if at.tzinfo is None or type(reset) is not int or not 0<reset<=SAFE or type(used) not in (int,float) or not 0<=used<=100:
+            if at.tzinfo is None or type(reset) is not int or not 0<reset<=SAFE//1000 or type(used) not in (int,float) or not 0<=used<=100:
                 continue
             state["weeklyQuota"]=dict(resetAt=reset,plan=plan,at=int(at.timestamp()*1000))
             break
@@ -189,6 +200,8 @@ def observe(record, payload, state, models, expected_thread):
         return
     if kind == "turn_context":
         turn = turn_key(payload.get("turn_id"))
+        if turn != state["turnKey"]:
+            state["weeklyQuota"] = None
         model = payload.get("model")
         tier = payload.get("service_tier")
         effort = payload.get("effort")
@@ -237,11 +250,9 @@ def project(line, end, state, models, expected_thread, work):
     turn = turn_key(payload.get("turn_id"))
     contextual = turn is not None and turn == state["turnKey"]
     observed = int(at.timestamp()*1000)
-    quota = state["weeklyQuota"]
-    if quota is not None and not 0<=observed-quota["at"]<=120000: quota=None
     evidence = dict(model=state["model"] if contextual else None,
                     tier=state["tier"] if contextual else None, effort=state["effort"] if contextual else None,
-                    billingSurface=state["billingSurface"],weeklyQuota=quota)
+                    billingSurface=state["billingSurface"],weeklyQuota=None)
     identity = json.dumps([thread,response],ensure_ascii=False,separators=(",",":"))
     return dict(responseKey=digest("codex-response-usage/v1\0"+identity),
                 threadKey=state["threadKey"], at=int(at.timestamp()*1000), end=end, tokens=usage, evidence=evidence,
@@ -317,6 +328,10 @@ def read(path, info, request):
         return {"status":"replaced"}
     before = stats(info)
     through = request["workThrough"]
+    verify_prefix = request["kind"] == "read"
+    if verify_prefix and (offset and request["prefixDigest"] is None
+                          or through is not None and request["workPrefixDigest"] is None):
+        return {"status":"replaced"}
     stop = before["size"] if through is None else through
     if stop > before["size"]:
         return {"status":"replaced"}
@@ -327,11 +342,15 @@ def read(path, info, request):
             return {"status":"replaced"}
         if previous == before and (offset == before["size"] or request["deferred"]):
             return {"status":"unchanged","bytesRead":0}
+    if verify_prefix and max(offset,through or 0) > PREFIX_LIMIT:
+        return {"status":"verification_limit"}
     with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb",buffering=0) as file:
         opened = os.fstat(file.fileno())
         if stats(opened) != before or not owned(opened, stat.S_ISREG) or opened.st_nlink != 1:
             return {"status":"changed"}
         if through is not None:
+            if verify_prefix and prefix_hash(file,through).hexdigest() != request["workPrefixDigest"]:
+                return {"status":"replaced"}
             committed_anchor_size = min(through,ANCHOR)
             file.seek(through-committed_anchor_size)
             if hashlib.sha256(file.read(committed_anchor_size)).hexdigest() != request["workAnchor"]:
@@ -341,6 +360,10 @@ def read(path, info, request):
         boundary = file.read(anchor_size)
         if anchor_size and hashlib.sha256(boundary).hexdigest() != request["anchor"]:
             return {"status":"replaced"}
+        prefix = prefix_hash(file,offset) if verify_prefix else None
+        if verify_prefix and offset and prefix.hexdigest() != request["prefixDigest"]:
+            return {"status":"replaced"}
+        file.seek(offset)
         data = file.read(min(LIMIT,stop-offset))
         if stats(os.fstat(file.fileno())) != before or stats(path.lstat()) != before:
             return {"status":"changed"}
@@ -358,28 +381,42 @@ def read(path, info, request):
             deferred=bool(lines[-1]) and offset+len(data)==before["size"])
     rows = []
     work = []
-    pending_quota = {}
+    quota = []
+    rejected_usage = 0
+    blocked = False
     for line in lines[:-1]:
-        end += len(line) + 1
+        next_end = end + len(line) + 1
         previous_quota = state["weeklyQuota"]
-        row = project(line,end,state,models,expected_thread,work)
+        try:
+            row = project(line,next_end,state,models,expected_thread,work)
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+            try:
+                record = json.loads(line)
+            except (ValueError,UnicodeError):
+                record = None
+            if isinstance(record,dict) and record.get("type") == "token_usage_record":
+                # The record boundary and kind are known. Retain a bounded
+                # gap and continue with the other valid records in this page.
+                rejected_usage += 1
+                end = next_end
+                continue
+            blocked = True
+            break
+        end = next_end
         if through is not None:
             continue
-        quota = state["weeklyQuota"]
-        if quota is not None and quota != previous_quota:
-            for previous_row in pending_quota.pop(state["turnKey"],[]):
-                if 0<=quota["at"]-previous_row["at"]<=120000:
-                    previous_row["evidence"]["weeklyQuota"]=quota
+        observed_quota = state["weeklyQuota"]
+        if observed_quota is not None and observed_quota != previous_quota and state["turnKey"] is not None:
+            quota.append(dict(**observed_quota,turnKey=state["turnKey"],end=end))
         if row is not None:
-            turn = row.pop("turnKey")
-            if turn is not None and row["evidence"]["weeklyQuota"] is None:
-                pending_quota.setdefault(turn,[]).append(row)
             rows.append(row)
-    if data and end == offset and (through is not None or offset+len(data) < before["size"]):
+    if data and end == offset and (blocked or through is not None or offset+len(data) < before["size"]):
         return {"status":"line_limit"}
     anchor = hashlib.sha256((boundary+data[:end-offset])[-ANCHOR:]).hexdigest()
-    return dict(status="page",stat=before,offset=end,anchor=anchor,bytesRead=len(data),verificationBytes=len(boundary),rows=rows,work=work,carry=state,
-                deferred=bool(lines[-1]) and offset+len(data)==before["size"])
+    prefix.update(data[:end-offset])
+    verification_bytes = len(boundary)+offset+(through or 0)+min(through or 0,ANCHOR)
+    return dict(status="page",stat=before,offset=end,anchor=anchor,prefixDigest=prefix.hexdigest(),bytesRead=len(data),verificationBytes=verification_bytes,rows=rows,work=work,quota=quota,carry=state,
+                rejectedUsage=rejected_usage,deferred=blocked or bool(lines[-1]) and offset+len(data)==before["size"])
 
 def main(request):
     if request["kind"] == "discover":
@@ -480,7 +517,7 @@ function timingRecord(values, models, threadKey) {
 }
 
 function validateReply(value, request, models) {
-  if (exactKeys(value, ["status"]) && ["missing", "changed", "replaced", "unavailable", "line_limit"].includes(value.status)) return value;
+  if (exactKeys(value, ["status"]) && ["missing", "changed", "replaced", "unavailable", "line_limit", "verification_limit"].includes(value.status)) return value;
   if (request.kind === "discover") {
     if (exactKeys(value, ["status","sources"]) && value.status === "discovered"
         && Array.isArray(value.sources) && value.sources.length <= 32768
@@ -507,24 +544,38 @@ function validateReply(value, request, models) {
       }
       return { ...value, events };
     }
-    if (exactKeys(value, ["status","stat","offset","anchor","bytesRead","verificationBytes","rows","work","deferred","carry"]) && value.status === "page"
+    if (exactKeys(value, ["status","stat","offset","anchor","prefixDigest","bytesRead","verificationBytes","rows","work","quota","deferred","carry","rejectedUsage"]) && value.status === "page"
         && validStat(value.stat) && uint(value.bytesRead) && value.bytesRead <= PAGE_BYTES
         && validCarry(value.carry, models)
         && typeof value.anchor === "string" && HEX.test(value.anchor)
-        && value.verificationBytes === Math.min(request.offset, ANCHOR_BYTES)
+        && typeof value.prefixDigest === "string" && HEX.test(value.prefixDigest)
+        && value.verificationBytes === Math.min(request.offset, ANCHOR_BYTES) + request.offset
+          + (request.workThrough ?? 0) + Math.min(request.workThrough ?? 0, ANCHOR_BYTES)
         && uint(value.offset) && request.offset <= value.offset && value.offset <= value.stat.size
         && value.offset - request.offset <= value.bytesRead && typeof value.deferred === "boolean" && Array.isArray(value.rows)
-        && Array.isArray(value.work) && (request.workThrough === null || value.rows.length === 0 && value.offset <= request.workThrough
+        && uint(value.rejectedUsage) && value.rejectedUsage <= value.offset - request.offset
+        && Array.isArray(value.quota) && Array.isArray(value.work)
+        && (request.workThrough === null || value.rows.length === 0 && value.quota.length === 0 && value.offset <= request.workThrough
           && value.bytesRead <= request.workThrough - request.offset && value.offset > request.offset)) {
       let prior = request.offset;
       for (const row of value.rows) {
-        if (!exactKeys(row, ["responseKey","threadKey","at","end","tokens","evidence"])
+        if (!exactKeys(row, ["responseKey","threadKey","turnKey","at","end","tokens","evidence"])
           || !HEX.test(row.responseKey) || !HEX.test(row.threadKey) || !uint(row.at)
+          || !nullableKey(row.turnKey)
           || !uint(row.end) || row.end <= prior || row.end > value.offset || !validTokens(row.tokens)
           || !validEvidence(row.evidence, EVIDENCE_KEYS, models) || (row.evidence.weeklyQuota !== null
             && Math.abs(row.at - row.evidence.weeklyQuota.at) > 120_000)) {
           return { status: "invalid_projection" };
         }
+        prior = row.end;
+      }
+      prior = request.offset;
+      for (const row of value.quota) {
+        if (!exactKeys(row, ["plan", "resetAt", "at", "end", "turnKey"])
+            || !["pro", "prolite", "plus"].includes(row.plan) || !uint(row.resetAt) || row.resetAt === 0
+            || row.resetAt > Math.floor(Number.MAX_SAFE_INTEGER / 1000) || !uint(row.at)
+            || typeof row.turnKey !== "string" || !HEX.test(row.turnKey)
+            || !uint(row.end) || row.end <= prior || row.end > value.offset) return { status: "invalid_projection" };
         prior = row.end;
       }
       prior = request.offset;
@@ -601,18 +652,20 @@ export function createSshCodexRolloutReader({ executable, alias, reviewedModelId
       return invoke({ kind: "timing", key, offset, previous, anchor, deferred, carry: initialCarry(), workThrough: null,
         models: [...models], partition: partitions.get(key) ?? "all" }, signal);
     },
-    read: ({ key, offset = 0, previous = null, anchor = null, deferred = false, carry = initialCarry(), workThrough = null, workAnchor = null, signal } = {}) => {
+    read: ({ key, offset = 0, previous = null, anchor = null, prefixDigest = null, deferred = false, carry = initialCarry(),
+      workThrough = null, workAnchor = null, workPrefixDigest = null, signal } = {}) => {
       if (carry && !Object.hasOwn(carry, "weeklyQuota")) carry = { ...carry, weeklyQuota: null };
       if (carry && !Object.hasOwn(carry, "workForeign")) carry = { ...carry, workForeign: false };
       if (typeof key !== "string" || !HEX.test(key) || !uint(offset) || typeof deferred !== "boolean"
           || (offset === 0 ? anchor !== null && !(typeof anchor === "string" && HEX.test(anchor))
             : typeof anchor !== "string" || !HEX.test(anchor))
           || !validCarry(carry, models) || (previous === null ? offset !== 0 || deferred : !validStat(previous) || offset > previous.size)
+          || !nullableKey(prefixDigest) || !nullableKey(workPrefixDigest)
           || (workThrough !== null && (!uint(workThrough) || !previous || deferred || workThrough <= offset || workThrough > previous.size
             || typeof workAnchor !== "string" || !HEX.test(workAnchor)))) {
         throw new TypeError("Invalid SSH rollout cursor");
       }
-      return invoke({ kind: "read", key, offset, previous, anchor, deferred, carry, workThrough, workAnchor, models: [...models],
+      return invoke({ kind: "read", key, offset, previous, anchor, prefixDigest, deferred, carry, workThrough, workAnchor, workPrefixDigest, models: [...models],
         partition: partitions.get(key) ?? "all" }, signal);
     },
   });

@@ -1,68 +1,13 @@
 import { canonicalComponents } from "./local-index-extract.js";
 import { recognizedExportModelId } from "./export/index.js";
 import { localDigest } from "./local-index-identity.js";
-import { SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
+import { SSH_ROLLOUT_SOURCE_PREFIX, sshRegistrationKey } from "./local-index-ssh-identity.js";
 import { createLocalIndexSshResponseOverlap } from "./local-index-ssh-response-overlap.js";
-import { ROLLUP_TIER_UPDATE_SCHEMA } from "./local-index-rollup.js";
-import { reasoningEffortOrdinal } from "./local-index-store.js";
+import { committedPredicate } from "./local-index-rollup.js";
+import { readLocalIndexSshGeneration, reasoningEffortOrdinal, setLocalIndexSshGeneration, setLocalIndexSshOrigin } from "./local-index-store.js";
 import { normalizeProviderTier } from "./providers/codex/logs.js";
 
 const WORK_VERSION = 1;
-const MAX_TIER_CORRECTIONS = 8192;
-
-function subscriptionSurface(billingSurface, sharedSubscription) {
-  return sharedSubscription && billingSurface === "unknown" ? "chatgpt_subscription" : billingSurface;
-}
-
-function correctSubscriptionTiers({ database, writer, sourceIds, signal, now }) {
-  if (sourceIds.length === 0) return false;
-  const rows = database.prepare(`SELECT u.source_id,u.source_offset,u.observed_at_ms,
-    t.provider_tier_raw,t.tier_source
-    FROM usage_event u JOIN tier_semantics t ON t.id=u.tier_id JOIN source s ON s.id=u.source_id
-    WHERE u.source_id IN (SELECT value FROM json_each(?)) AND u.source_offset<=s.scanned_bytes
-      AND t.billing_surface='unknown'
-    ORDER BY u.source_id,u.source_offset LIMIT ?`).all(JSON.stringify(sourceIds), MAX_TIER_CORRECTIONS + 1);
-  if (rows.length === 0) return false;
-  writer.begin();
-  try {
-    database.exec(ROLLUP_TIER_UPDATE_SCHEMA);
-    const update = database.prepare("UPDATE usage_event SET tier_id=? WHERE source_id=? AND source_offset=?");
-    const sourceInfo = database.prepare(`SELECT s.scanned_bytes,s.size_bytes,
-      (SELECT COUNT(*) FROM usage_event u WHERE u.source_id=s.id AND u.source_offset<=s.scanned_bytes) AS events
-      FROM source s WHERE s.id=?`);
-    const ranges = new Map();
-    for (const row of rows.slice(0, MAX_TIER_CORRECTIONS)) {
-      signal?.throwIfAborted();
-      const tierId = writer.internTier(normalizeProviderTier(row.provider_tier_raw, {
-        billingSurface: "chatgpt_subscription", tierSource: row.tier_source,
-      }));
-      update.run(tierId, row.source_id, row.source_offset);
-      const range = ranges.get(row.source_id) ?? { count: 0, from: row.observed_at_ms, to: row.observed_at_ms };
-      range.count++;
-      range.from = Math.min(range.from, row.observed_at_ms);
-      range.to = Math.max(range.to, row.observed_at_ms);
-      ranges.set(row.source_id, range);
-    }
-    for (const [sourceId, { count, from, to }] of ranges) {
-      const source = sourceInfo.get(sourceId);
-      writer.recordSourceChange({ sourceId, mode: "fact_correction", confidence: "exact",
-        oldScannedBytes: source.scanned_bytes, newScannedBytes: source.scanned_bytes,
-        oldSizeBytes: source.size_bytes, newSizeBytes: source.size_bytes,
-        oldEventCount: source.events, newEventCount: source.events, createdAtMs: now,
-        factCounts: [{ factKind: "usage", oldCount: count, newCount: count,
-          oldMinAtMs: from, oldMaxAtMs: to, newMinAtMs: from, newMaxAtMs: to }],
-        partitions: [{ partitionKind: "usage_time_range", partitionKey: `usage_time_range:${sourceId}`,
-          lowerMs: from, upperMs: to, basisKind: "fact_delta" }],
-      });
-    }
-    writer.commit({ sourcesChanged: ranges.size });
-    return rows.length > MAX_TIER_CORRECTIONS;
-  } catch (error) {
-    writer.rollback();
-    throw error;
-  }
-}
-
 function selectRolloutBatch(target) {
   const [newest, ...backlog] = target.inventory;
   if (!newest) return [];
@@ -74,82 +19,132 @@ function selectRolloutBatch(target) {
   return candidates;
 }
 
-export function createLocalIndexSshPoller(targets, { now = Date.now, quotaProof = null, sharedSubscription = false } = {}) {
+export function createLocalIndexSshPoller(targets, { now = Date.now } = {}) {
   const configured = targets.map(target => ({ ...target, inventory: [], discoveredAt: -Infinity, index: 0,
-    inventoryKeys: new Set(), pendingTierCorrection: false }));
+    discoveryFailed: false, lastSuccessfulDiscoveryAtMs: null, coverage: new Map() }));
   return async ({ database, writer, deviceSalt, signal, canWrite }) => {
     const totals = { inserted: 0, bytes: 0, deferred: 0 };
+    const finish = () => ({ ...totals,
+      deferred: Math.max(totals.deferred, configured.reduce((sum, target) =>
+        sum + target.inventory.filter(candidate => !target.coverage.has(candidate.key)).length, 0)),
+      lastSuccessfulDiscoveryAtMs:
+      configured.length > 0 && configured.every(target => target.lastSuccessfulDiscoveryAtMs !== null)
+        ? Math.min(...configured.map(target => target.lastSuccessfulDiscoveryAtMs)) : null });
     const find = database.prepare("SELECT id, session_id, surface_id, path, mtime_ms, scanned_bytes, size_bytes, lineage_json FROM source WHERE source_local=?");
     const count = database.prepare("SELECT count(*) AS n FROM usage_event WHERE source_id=?");
+    const gaps = database.prepare(`SELECT code,count FROM source_diagnostic
+      WHERE source_id=? AND code IN ('sshMalformedUsageRecords','sshLegacyOverlapHeld')`);
     const classify = createLocalIndexSshResponseOverlap(database, deviceSalt);
-    const matchingQuota = quotaProof && database.prepare(`
-      SELECT COUNT(DISTINCT q.observed_at_ms) AS n
-      FROM quota_occurrence q JOIN source f ON f.id=q.source_id
-      WHERE q.provider='openai_codex' AND q.limit_id='codex' AND q.duration_mins=10080
-        AND q.admission='admitted' AND q.source_offset<=f.scanned_bytes
-        AND q.plan_type=? AND q.resets_at_ms=? AND q.observed_at_ms IN (?, ?)`)
-      .get(quotaProof.plan, quotaProof.resetAt * 1000, quotaProof.fromMs, quotaProof.throughMs).n === 2;
+    const priorWork = database.prepare(`SELECT w.duration_ms
+      FROM work_lifecycle_fact w JOIN source s ON s.id=w.source_id
+      WHERE s.rollout_key=? AND w.session_id=? AND w.task_key=? AND w.kind=? AND w.observed_at_ms=?
+        AND ${committedPredicate("w")} LIMIT 1`);
     for (const target of configured) {
       signal?.throwIfAborted();
+      const registrationKey = sshRegistrationKey(target.alias);
       if (now() - target.discoveredAt >= 60_000) {
         const result = await target.reader.discover({ signal });
-        target.discoveredAt = now();
-        if (result.status !== "discovered") { totals.deferred++; continue; }
-        target.inventory = result.sources.toSorted((a, b) => a.stat.mtime.localeCompare(b.stat.mtime) * -1);
-        if (sharedSubscription) {
-          const keys = new Set(result.sources.map(source => source.key));
-          target.pendingTierCorrection ||= !keys.isSubsetOf(target.inventoryKeys);
-          target.inventoryKeys = keys;
+        if (result.status === "pending") {
+          totals.deferred++;
+        } else {
+          target.discoveredAt = now();
+          target.discoveryFailed = result.status !== "discovered";
+          if (target.discoveryFailed) { totals.deferred++; continue; }
+          target.lastSuccessfulDiscoveryAtMs = target.discoveredAt;
+          target.inventory = result.sources.toSorted((a, b) => a.stat.mtime.localeCompare(b.stat.mtime) * -1);
+          target.coverage = new Map(target.inventory.flatMap(candidate => {
+            const covered = target.coverage.get(candidate.key);
+            return covered && ["size", "mtime", "ctime", "inode", "device"].every(field => covered[field] === candidate.stat[field])
+              ? [[candidate.key, covered]] : [];
+          }));
+          target.index %= Math.max(1, target.inventory.length - 1);
         }
-        target.index %= Math.max(1, target.inventory.length - 1);
       }
-      const sourceKey = candidate => localDigest(deviceSalt, "unified-index-ssh-source", target.alias + "\0" + candidate.key);
-      if (target.pendingTierCorrection && canWrite()) {
-        const sourceIds = target.inventory.flatMap(candidate => {
-          const source = find.get(sourceKey(candidate));
-          return source === undefined ? [] : [source.id];
-        });
-        target.pendingTierCorrection = correctSubscriptionTiers({ database, writer, sourceIds, signal, now: now() });
-      }
+      if (target.discoveryFailed) totals.deferred++;
       for (const candidate of selectRolloutBatch(target)) {
         signal?.throwIfAborted();
-        if (!canWrite()) return totals;
-        const key = sourceKey(candidate);
-        const prior = find.get(key);
-        const cursor = prior ? JSON.parse(prior.lineage_json) : {};
-        const workThrough = prior?.scanned_bytes > 0 && cursor.workVersion !== WORK_VERSION ? prior.scanned_bytes : null;
+        if (!canWrite()) { totals.deferred++; return finish(); }
+        const rootKey = localDigest(deviceSalt, "unified-index-ssh-source", target.alias + "\0" + candidate.key);
+        const rolloutKey = SSH_ROLLOUT_SOURCE_PREFIX + rootKey.toString("hex");
+        const generation = readLocalIndexSshGeneration(database, rootKey);
+        let key = generation ?? rootKey;
+        let prior = find.get(key);
+        if (generation !== null && prior === undefined) throw new Error("local_index_ssh_generation_missing");
+        let cursor = prior ? JSON.parse(prior.lineage_json) : {};
+        let workThrough = prior?.scanned_bytes > 0 && cursor.workVersion !== WORK_VERSION ? prior.scanned_bytes : null;
         const position = workThrough === null ? cursor : cursor.workBackfill ?? { previous: cursor.previous };
-        const page = await target.reader.read({ key: candidate.key, ...position, workThrough,
-          workAnchor: workThrough === null ? null : cursor.anchor, signal });
+        let page = await target.reader.read({ key: candidate.key, ...position, workThrough,
+          workAnchor: workThrough === null ? null : cursor.anchor,
+          workPrefixDigest: workThrough === null ? null : cursor.prefixDigest ?? null, signal });
         signal?.throwIfAborted();
-        if (page.status === "unchanged") continue;
+        let olderSourceId = null;
+        if (page.status === "replaced" && prior) {
+          // The old source's offsets remain the checkpoints for its retained
+          // facts. The replacement starts at its own offset zero.
+          page = await target.reader.read({ key: candidate.key, workThrough: null, signal });
+          signal?.throwIfAborted();
+          if (page.status === "page" && page.offset > 0) {
+            olderSourceId = prior.id;
+            key = localDigest(deviceSalt, "unified-index-ssh-replacement",
+              JSON.stringify([key.toString("hex"), page.stat, page.anchor]));
+            prior = undefined;
+            cursor = {};
+            workThrough = null;
+          } else {
+            totals.deferred++;
+            if (page.status === "transport_unavailable") break;
+            continue;
+          }
+        }
+        if (page.status === "unchanged") {
+          if (position.offset < position.previous?.size || prior && gaps.all(prior.id).some(row => row.count > 0)) {
+            target.coverage.delete(candidate.key);
+            totals.deferred++;
+          } else if (position.previous) target.coverage.set(candidate.key, position.previous);
+          continue;
+        }
         if (page.status !== "page") {
+          target.coverage.delete(candidate.key);
           totals.deferred++;
           if (page.status === "transport_unavailable") break;
           continue;
         }
         totals.bytes += page.bytesRead;
-        const inserted = publish({ writer, deviceSalt, classify, find, count, key, prior, page, cursor, workThrough,
-          quotaProof: matchingQuota ? quotaProof : null, sharedSubscription, now: now() });
-        if (inserted === null) totals.deferred++;
-        else totals.inserted += inserted;
+        if (!canWrite()) { totals.deferred++; return finish(); }
+        let inserted;
+        try {
+          inserted = publish({ database, writer, deviceSalt, classify, find, count, gaps, key, prior, page, cursor, workThrough,
+            rolloutKey, rootKey, olderSourceId, generation, registrationKey, priorWork, now: now() });
+        } catch (error) {
+          if (error?.code !== "codex_response_usage_identity_conflict") throw error;
+          inserted = null;
+        }
+        if (inserted === null || page.deferred || (find.get(key) && gaps.all(find.get(key).id).some(row => row.count > 0))
+            || page.offset < (workThrough ?? page.stat.size)) {
+          totals.deferred++;
+          target.coverage.delete(candidate.key);
+        } else target.coverage.set(candidate.key, page.stat);
+        if (inserted !== null) totals.inserted += inserted;
       }
     }
-    return totals;
+    return finish();
   };
 }
 
 function positionOf(page) {
-  return { offset: page.offset, previous: page.stat, anchor: page.anchor, carry: page.carry, deferred: page.deferred };
+  return { offset: page.offset, previous: page.stat, anchor: page.anchor, prefixDigest: page.prefixDigest ?? null,
+    carry: page.carry, deferred: page.deferred };
 }
 
-function publish({ writer, deviceSalt, classify, find, count, key, prior, page, cursor, workThrough, quotaProof, sharedSubscription, now }) {
+function publish({ database, writer, deviceSalt, classify, find, count, gaps, key, prior, page, cursor, workThrough,
+  rolloutKey, rootKey, olderSourceId, generation, registrationKey, priorWork, now }) {
   writer.begin();
   try {
     const receiptRows = page.rows.filter(row => row.evidence.billingSurface !== "openai_api");
     const statuses = classify(receiptRows);
     if ((find.get(key)?.lineage_json ?? null) !== (prior?.lineage_json ?? null)
-        || statuses.includes("response_conflict") || statuses.includes("thread_overlap_unresolved")) {
+        || Buffer.compare(readLocalIndexSshGeneration(database, rootKey) ?? rootKey, generation ?? rootKey) !== 0
+        || statuses.includes("response_conflict")) {
       writer.rollback();
       return null;
     }
@@ -164,49 +159,64 @@ function publish({ writer, deviceSalt, classify, find, count, key, prior, page, 
       : writer.internSession(localDigest(deviceSalt, "unified-index-ssh-thread", threadKey));
     if (backfill && prior.session_id !== sessionId) throw new Error("local_index_ssh_thread_identity_conflict");
     const source = backfill ? { id: prior.id, created: false }
-      : writer.registerSource({ sourceLocal: key, sessionId, surfaceId, path, rolloutKey: path, sizeBytes, mtimeMs });
+      : writer.registerSource({ sourceLocal: key, sessionId, surfaceId, path, rolloutKey, sizeBytes, mtimeMs });
+    setLocalIndexSshOrigin(database, source.id, source.created ? registrationKey : null);
+    const receiptTurn = value => localDigest(deviceSalt, "ssh-quota-turn-v1", value);
+    const writeTurn = database.prepare("INSERT INTO ssh_response_turn(source_id,source_offset,turn_key) VALUES(?,?,?)");
+    const writeQuota = database.prepare(`INSERT INTO ssh_quota_receipt(
+      source_id,source_offset,turn_key,observed_at_ms,plan_type,reset_at_ms) VALUES(?,?,?,?,?,?)`);
+    for (const row of page.quota ?? []) {
+      writeQuota.run(source.id, row.end, receiptTurn(row.turnKey), row.at, row.plan, row.resetAt * 1000);
+    }
     const oldEventCount = count.get(source.id).n;
     let minAt = Infinity;
     let maxAt = -Infinity;
     let inserted = 0;
+    let heldOverlap = 0;
     for (const [index, row] of receiptRows.entries()) {
-      if (statuses[index] !== "needs_thread_admission") continue;
+      if (statuses[index] === "thread_overlap_unresolved") { heldOverlap++; continue; }
       const model = recognizedExportModelId(row.evidence.model);
-      const quota = row.evidence.weeklyQuota;
-      const linked = quotaProof !== null && quota?.resetAt === quotaProof.resetAt && quota.plan === quotaProof.plan
-        && row.at > quotaProof.fromMs && row.at <= quotaProof.throughMs;
       const tier = normalizeProviderTier(row.evidence.tier, {
-        billingSurface: subscriptionSurface(row.evidence.billingSurface, sharedSubscription),
+        billingSurface: row.evidence.billingSurface,
         tierSource: row.evidence.tier === null ? "unobserved" : "turn_override",
       });
       if (row.threadKey !== threadKey) throw new Error("local_index_ssh_thread_identity_conflict");
       const cacheWriteAssumedZero = row.tokens.cache_write_input_tokens === null;
       const c = canonicalComponents({ ...row.tokens, cache_write_input_tokens: row.tokens.cache_write_input_tokens ?? 0 });
-      inserted += writer.writeUsageEvent({
+      const added = writer.writeUsageEvent({
         sourceId: source.id, sourceOffset: row.end, observedAtMs: row.at, responseUsage: true, sshEvidence: true,
         eventKey: localDigest(deviceSalt, "unified-index-response", row.responseKey), sessionId, surfaceId,
         modelId: writer.internModel(model ?? "unknown", model ? "recognized" : "missing"),
-        accountScopeId: writer.internAccountScope(linked ? { status: "available", reason: "ssh_weekly_match",
-          planType: quotaProof.plan, scopeLocal: localDigest(deviceSalt, "unified-index-ssh-quota",
-            JSON.stringify(quotaProof)) } : { status: "unavailable", reason: "missing_account" }),
+        accountScopeId: writer.internAccountScope({ status: "unavailable", reason: "missing_account" }),
         tierId: writer.internTier(tier), reasoningEffort: reasoningEffortOrdinal(row.evidence.effort), cacheWriteAssumedZero,
         tokensInUncached: c.inputUncachedTokens, tokensInCacheRead: c.inputCacheReadTokens,
         tokensInCacheWrite: c.inputCacheWriteTokens, tokensOutText: c.outputTextTokens,
         tokensOutReasoning: c.outputReasoningTokens, tokensOutCombined: row.tokens.output_tokens,
         totalInputContext: row.tokens.input_tokens,
       });
+      if (added && row.turnKey != null) writeTurn.run(source.id, row.end, receiptTurn(row.turnKey));
+      inserted += added;
       minAt = Math.min(minAt, row.at);
       maxAt = Math.max(maxAt, row.at);
     }
     const factCounts = [];
     if (inserted > 0) factCounts.push({ factKind: "usage", oldCount: 0, newCount: inserted, newMinAtMs: minAt, newMaxAtMs: maxAt });
+    if (page.quota?.length > 0) factCounts.push({ factKind: "quota", oldCount: 0, newCount: page.quota.length });
     let workCount = 0;
     let workFrom = Infinity;
     let workTo = -Infinity;
     for (const row of page.work ?? []) {
       if (sessionId === null) throw new Error("local_index_ssh_thread_identity_conflict");
+      const taskKey = localDigest(deviceSalt, "ssh-task-work-v1", threadKey + "\0" + row.taskKey);
+      if (generation !== null || olderSourceId !== null) {
+        const previous = priorWork.get(rolloutKey, sessionId, taskKey, row.kind, row.at);
+        if (previous !== undefined) {
+          if (previous.duration_ms !== row.durationMs) { writer.rollback(); return null; }
+          continue;
+        }
+      }
       const added = writer.writeWorkFact({ sourceId: source.id, sourceOffset: row.end, sessionId,
-        taskKey: localDigest(deviceSalt, "ssh-task-work-v1", threadKey + "\0" + row.taskKey),
+        taskKey,
         observedAtMs: row.at, kind: row.kind, durationMs: row.durationMs });
       if (!added) continue;
       workCount += added;
@@ -220,10 +230,14 @@ function publish({ writer, deviceSalt, classify, find, count, key, prior, page, 
         : { ...cursor, workBackfill: positionOf(page) };
     const scannedBytes = backfill ? prior.scanned_bytes : page.offset;
     const committedSize = backfill ? prior.size_bytes : sizeBytes;
+    const diagnostics = Object.fromEntries(gaps.all(source.id).map(({ code, count: n }) => [code, n]));
+    if (!backfill && page.rejectedUsage > 0) diagnostics.sshMalformedUsageRecords = (diagnostics.sshMalformedUsageRecords ?? 0) + page.rejectedUsage;
+    if (heldOverlap > 0) diagnostics.sshLegacyOverlapHeld = (diagnostics.sshLegacyOverlapHeld ?? 0) + heldOverlap;
     writer.commitSourceState(source.id, {
-      sessionId, surfaceId: backfill ? prior.surface_id : surfaceId, path, rolloutKey: path,
+      sessionId, surfaceId: backfill ? prior.surface_id : surfaceId, path, rolloutKey,
       sizeBytes: committedSize, mtimeMs: backfill ? prior.mtime_ms : mtimeMs, scannedBytes,
       lineageJson: JSON.stringify(nextCursor),
+      ...(Object.keys(diagnostics).length > 0 ? { diagnostics } : {}),
     });
     if (factCounts.length) writer.recordSourceChange({
       sourceId: source.id, mode: source.created ? "new" : "append",
@@ -233,7 +247,12 @@ function publish({ writer, deviceSalt, classify, find, count, key, prior, page, 
       factCounts,
       createdAtMs: now,
     });
-    writer.commit({ bumpSeq: factCounts.length > 0 });
+    if (olderSourceId !== null) {
+      writer.markAbsent(olderSourceId);
+      setLocalIndexSshGeneration(database, rootKey, key);
+    }
+    writer.commit({ bumpSeq: source.created || factCounts.length > 0 || olderSourceId !== null
+      || heldOverlap > 0 || page.rejectedUsage > 0 });
     return inserted;
   } catch (error) {
     writer.rollback();

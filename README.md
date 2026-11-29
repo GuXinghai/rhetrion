@@ -37,10 +37,12 @@ aliases before starting the companion or desktop app. The remote login needs
 Python 3 and non-interactive SSH with a known host key. Supported response
 records enter the same local index as local usage. Remote transcripts stay on
 the host. See the [SSH ingestion plan and coverage limits](docs/plans/2026-11-21-remote-codex-usage.md).
-When the owner confirms the enrolled SSH sources share the profile's local quota
-account, setting `USAGE_MONITOR_CODEX_SSH_QUOTA_ACCOUNT=local` uses that declaration
-for weekly-equivalent and overview calculations. Model and speed evidence still
-come from the source records.
+SSH usage remains available in usage reports. Its local quota ownership is
+unresolved until there is evidence tied to the individual source and local
+account. Optional `USAGE_MONITOR_CODEX_SSH_QUOTA_BINDINGS` declarations apply to
+one source generation and a verified interval. The collector must corroborate
+the current local account, plan and reset, and the remote rollout must supply
+same-turn evidence. Legacy global claims leave quota ownership unresolved.
 
 Reports, exports and diagnostics use privacy-filtered projections. Private source
 paths stay in protected local state, including the index and explicitly created

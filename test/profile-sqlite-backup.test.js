@@ -11,7 +11,7 @@ import {
   verifyColdLocalStateBackup,
 } from "../scripts/lib/profile-sqlite-backup.mjs";
 import { commitLocalCollectorState } from "../src/local-collector-state.js";
-import { openLocalIndexStore } from "../src/local-index-store.js";
+import { openLocalIndexStore, setLocalIndexSshGeneration, setLocalIndexSshOrigin } from "../src/local-index-store.js";
 import { refreshLocalIndex } from "../src/local-index-refresh.js";
 import { generateOwnedSyntheticCodexCorpus as generateSyntheticCodexCorpus } from "./helpers/local-index-facts.js";
 import { copyWindowsLegacyState, loadWindowsLegacyStateReadBinding } from "../src/platform/index.js";
@@ -94,6 +94,39 @@ for (const family of ["index", "collector"]) {
     });
   });
 }
+
+test("a cold v12 index backup includes the active SSH generations", async t => {
+  const value = await fixture(t, "index", { populate: true, mutate(database) {
+    const sourceKey = database.prepare("SELECT source_local FROM source ORDER BY id LIMIT 1").get().source_local;
+    database.exec("BEGIN IMMEDIATE");
+    setLocalIndexSshGeneration(database, Buffer.alloc(32, 42), sourceKey);
+    database.exec("COMMIT");
+  } });
+  await preserved(value, async () => {
+    const { report } = await verifyColdLocalStateBackup(value.options);
+    assert.equal(report.userVersion, 12);
+    assert.equal(report.tables.ssh_source_generation, 1);
+  });
+});
+
+test("a cold v13 index backup preserves typed SSH origin and receipt tables", async t => {
+  const value = await fixture(t, "index", { populate: true, mutate(database) {
+    const source = database.prepare("SELECT id,source_local FROM source ORDER BY id LIMIT 1").get();
+    database.exec("BEGIN IMMEDIATE");
+    setLocalIndexSshOrigin(database, source.id, Buffer.alloc(32, 23));
+    setLocalIndexSshGeneration(database, Buffer.alloc(32, 42), source.source_local);
+    database.exec("COMMIT");
+  } });
+  await preserved(value, async () => {
+    const { report } = await verifyColdLocalStateBackup(value.options);
+    assert.equal(report.userVersion, 13);
+    assert.equal(report.tables.ssh_source_generation, 1);
+    assert.equal(report.tables.ssh_source_origin, 1);
+    assert.equal(report.tables.ssh_quota_receipt, 0);
+    assert.equal(report.tables.ssh_response_turn, 0);
+    assert.match(report.saltSha256, /^[a-f0-9]{64}$/u);
+  });
+});
 
 test("closed configuration refuses unknown keys, getters, roots, families and fake signals before access", async () => {
   const valid = { sourceRoot: "C:\\synthetic-source", backupRoot: "C:\\synthetic-backup", family: "index" };

@@ -32,7 +32,7 @@ import {
 import {
   resolveLocalLegacyReportReadPath,
 } from "../../src/local-legacy-report-storage.js";
-import { configureLocalIndexSshPolling, createLocalIndexBackend } from "../../src/local-index-backend.js";
+import { configureLocalIndexSshPolling, createLocalIndexBackend, readLocalSshConfiguration } from "../../src/local-index-backend.js";
 import {createRuntimeModelEvidenceCapture} from '../../src/local-index-runtime-model-evidence.js';
 import {
   createModelPerformanceController,
@@ -1020,6 +1020,7 @@ export function createLocalCompanionServer(options = {}) {
     unknownSpeedPolicyConfiguration,
     ...options,
     environment,
+    sshConfiguration: readLocalSshConfiguration(environment),
     resourceRoot: installation.resourceRoot,
     stateRoot: installation.stateRoot,
     statePaths: installation.paths,
@@ -1035,6 +1036,7 @@ export function createLocalCompanionServer(options = {}) {
 function createPreparedLocalCompanionServer({
   unknownSpeedPolicyConfiguration,
   environment,
+  sshConfiguration,
   resourceRoot,
   stateRoot,
   statePaths,
@@ -1062,7 +1064,8 @@ function createPreparedLocalCompanionServer({
     indexFile: statePaths.localIndexStoreFile,
     secretFile: statePaths.unifiedIndexSecretFile,
     legacyIndexFile: statePaths.unifiedIndexFile,
-    sshPoll: configureLocalIndexSshPolling(environment),
+    sshPoll: configureLocalIndexSshPolling(environment, sshConfiguration),
+    sshQuotaBindings: sshConfiguration.quotaBindings,
   }),
   // The store every index consumer below reads.
   unifiedStoreFile = localIndexBackend.indexFile,
@@ -1091,6 +1094,7 @@ function createPreparedLocalCompanionServer({
     } = {}) => buildLocalCompanionSnapshot({
       root: resourceRoot,
       collectorStateFile: statePaths.collectorStateFile,
+      sshQuotaBindings: sshConfiguration.quotaBindings,
       unifiedIndexFile: unifiedStoreFile,
       codexHome,
       unifiedProjectionMode: ["startup", "quick"].includes(purpose)
@@ -1156,6 +1160,7 @@ function createPreparedLocalCompanionServer({
       })
     ),
     refreshAccounting: localIndexBackend.refreshAccounting,
+    projectAccountingTime: localIndexBackend.projectAccountingTime,
     projectWeeklyIntervals: localIndexBackend.projectWeeklyIntervals,
     // Advance the index by its cursors on every foreground refresh: an
     // ordinary pass reads only the bytes the rollout corpus grew.
@@ -1200,8 +1205,7 @@ function createPreparedLocalCompanionServer({
     modelPerformanceController ??= createModelPerformanceController({
       directory: join(stateRoot, "inference-timing-v2"),
       codexHome,
-      sshTargets: environment.USAGE_MONITOR_CODEX_SSH_TARGETS,
-      sshSystemRoot: environment.SystemRoot,
+      sshConfiguration,
       onSettled: status => progressEvents.publish({ kind: "model_performance", status }),
     });
     return modelPerformanceController.read(period, options);
@@ -1264,7 +1268,10 @@ function createPreparedLocalCompanionServer({
   let runtimeShutdown = null;
   const shutdownRuntime = () => {
     // Publish the shutdown fence before awaiting anything asynchronous.
-    runtimeShutdown ??= Promise.resolve().then(async()=>{await runtimeModelEvidence.close();return releaseInstanceLock();});
+    runtimeShutdown ??= Promise.resolve().then(async () => {
+      await Promise.all([runtimeModelEvidence.close(), localIndexBackend.closeRemotePolling?.()]);
+      return releaseInstanceLock();
+    });
     return runtimeShutdown;
   };
   // Single-instance exclusion is cheap (one lock file) and must still be

@@ -1616,7 +1616,7 @@ export function createLocalCollectorRefreshRunner({
         if (accounting !== null && unifiedIndexFile !== null && stateFile !== null) {
           try {
             accounting = await timing.measure("accounting_time_projection", () => projectAccountingTime({
-              indexFile: unifiedIndexFile, cache: accounting, expectedGeneration: unifiedIndex.generation,
+              indexFile: unifiedIndexFile, stateFile, cache: accounting, expectedGeneration: unifiedIndex.generation,
               now: clock, declaredSpeedBaselines, signal, onTiming, monotonicClock,
             }));
             const after = await calculationReuse.readProof({ generation: unifiedIndex.generation,
@@ -2058,6 +2058,13 @@ function publicUnifiedIndexResult(value) {
     };
   }
   const counts = {};
+  const coverage = value.sshCoverage;
+  const sshCoverage = ["configuration_invalid", "partial", "no_reported_gap"].includes(coverage?.status)
+    && Number.isSafeInteger(coverage.deferred) && coverage.deferred >= 0
+    ? { status: coverage.status, deferred: coverage.deferred,
+      lastSuccessfulDiscoveryAtMs: Number.isSafeInteger(coverage.lastSuccessfulDiscoveryAtMs)
+        && coverage.lastSuccessfulDiscoveryAtMs >= 0 ? coverage.lastSuccessfulDiscoveryAtMs : null }
+    : null;
   for (const key of [
     "sources",
     "sourcesSkipped",
@@ -2079,6 +2086,7 @@ function publicUnifiedIndexResult(value) {
     status: "ingested",
     unchanged: value.unchanged === true,
     generation,
+    ...(sshCoverage === null ? {} : { sshCoverage }),
     ...counts,
     wallMs: Number.isFinite(value.wallMs) && value.wallMs >= 0
       ? Math.round(value.wallMs)

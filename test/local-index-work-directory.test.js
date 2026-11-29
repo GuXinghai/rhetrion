@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { refreshLocalIndex } from "../src/local-index-refresh.js";
+import { openLocalIndexStore } from "../src/local-index-store.js";
 import { extractRolloutWorkContexts } from "../src/local-index-extract.js";
 import { appendSyntheticCodexEvents } from "../src/synthetic-codex-rollout-corpus.js";
 import {
@@ -78,7 +78,7 @@ test("stored working directories equal the metadata traversal for every event", 
     };
     await refreshLocalIndex(options);
 
-    const database = new DatabaseSync(file, { readOnly: true });
+    const database = openLocalIndexStore(file, { readOnly: true });
     const rows = database.prepare(`
       SELECT s.path AS source_path, u.source_offset, w.path AS cwd
       FROM usage_event u

@@ -7,7 +7,8 @@ import { stableJson } from "../../src/export/canonical-json.js";
 import { loadWindowsLegacyStateReadBinding } from "../../src/platform/index.js";
 import {
   LOCAL_INDEX_STORE_APPLICATION_ID, LOCAL_INDEX_STORE_USER_VERSION, LOCAL_INDEX_STORE_FAMILY,
-  LOCAL_INDEX_WORK_CONTEXT_USER_VERSION, hasLocalIndexResponseWork,
+  hasLocalIndexResponseWork, LOCAL_INDEX_WORK_CONTEXT_USER_VERSION, LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION,
+  LOCAL_INDEX_SSH_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_SOURCE_USER_VERSION,
 } from "../../src/local-index-store.js";
 import { LOCAL_COLLECTOR_STATE_SCHEMA_VERSION } from "../../src/local-collector-state.js";
 
@@ -138,9 +139,13 @@ export async function verifyColdLocalStateBackup(options) {
     connections.push(database);
     database.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;");
     database.enableDefensive?.(true);
-    const responseWork = family === "index" && hasLocalIndexResponseWork(database);
+    const userVersion = database.prepare("PRAGMA user_version").get().user_version;
+    const responseWork = family === "index" && hasLocalIndexResponseWork(database, userVersion);
+    const typedSourceStore = family === "index"
+      && [LOCAL_INDEX_TYPED_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION].includes(userVersion);
+    const sshGenerationStore = typedSourceStore || family === "index" && userVersion === LOCAL_INDEX_SSH_SOURCE_USER_VERSION;
     if (database.prepare("PRAGMA application_id").get().application_id !== definition.applicationId
-        || database.prepare("PRAGMA user_version").get().user_version !== definition.userVersion && !responseWork) fail("DATABASE_UNSUPPORTED");
+        || userVersion !== definition.userVersion && !sshGenerationStore && !responseWork) fail("DATABASE_UNSUPPORTED");
     const marker = family === "index"
       ? database.prepare("SELECT value AS marker FROM meta WHERE key='family'").get()?.marker
       : database.prepare("SELECT value_json AS marker FROM meta WHERE key='schema_version'").get()?.marker;
@@ -149,13 +154,16 @@ export async function verifyColdLocalStateBackup(options) {
     cancelled();
     if (database.prepare("PRAGMA foreign_key_check").get() !== undefined) fail("FOREIGN_KEY_FAILED");
     const counts = {};
-    for (const table of [...definition.tables, ...(responseWork ? ["response_work_context"] : [])]) {
+    const tables = [...definition.tables, ...(sshGenerationStore ? ["ssh_source_generation"] : []),
+      ...(typedSourceStore ? ["ssh_source_origin", "ssh_quota_receipt", "ssh_response_turn"] : []),
+      ...(responseWork ? ["response_work_context"] : [])];
+    for (const table of tables) {
       // All SQL identifiers are fixed reviewed definitions, never file input.
       const count = database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count;
       if (!Number.isSafeInteger(count) || count < 0) fail("COUNTS_INVALID");
       counts[table] = count; cancelled();
     }
-    return counts;
+    return { userVersion, counts };
   }
   try {
     sourceGuard = native.acquireLegacyStateDirectoryGuard(sourceRoot);
@@ -181,9 +189,11 @@ export async function verifyColdLocalStateBackup(options) {
       try {
         if (header.subarray(0, 16).toString("binary") !== "SQLite format 3\0"
             || ![1, 2].includes(header[18]) || header[18] !== header[19]) fail("HEADER_INVALID");
+        const userVersion = header.readUInt32BE(60);
         if (header.readUInt32BE(68) !== definition.applicationId
-            || header.readUInt32BE(60) !== definition.userVersion
-              && !(family === "index" && header.readUInt32BE(60) === LOCAL_INDEX_WORK_CONTEXT_USER_VERSION)) fail("DATABASE_UNSUPPORTED");
+            || userVersion !== definition.userVersion
+              && !(family === "index" && [LOCAL_INDEX_SSH_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_SOURCE_USER_VERSION,
+                LOCAL_INDEX_WORK_CONTEXT_USER_VERSION, LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION].includes(userVersion))) fail("DATABASE_UNSUPPORTED");
       } finally { header.fill(0); }
     }
     let saltSha256 = null;
@@ -198,8 +208,8 @@ export async function verifyColdLocalStateBackup(options) {
     }
     const databaseSha256 = await hashFile(source);
     if (await hashFile(backup) !== databaseSha256) fail("BYTES_MISMATCH");
-    const sourceCounts = inspectDatabase(source), backupCounts = inspectDatabase(backup);
-    if (stableJson(sourceCounts) !== stableJson(backupCounts)) fail("COUNTS_MISMATCH");
+    const sourceDatabase = inspectDatabase(source), backupDatabase = inspectDatabase(backup);
+    if (stableJson(sourceDatabase) !== stableJson(backupDatabase)) fail("COUNTS_MISMATCH");
     // Close SQLite before releasing ANY frozen handle, even on failure.
     if (!closeConnections()) fail("CLOSE_FAILED");
     if (await hashFile(source) !== databaseSha256 || await hashFile(backup) !== databaseSha256) fail("SOURCE_CHANGED");
@@ -211,9 +221,9 @@ export async function verifyColdLocalStateBackup(options) {
       held.push({ lease }); fail("SIDECAR_CHANGED");
     }
     cancelled();
-    const tables = Object.freeze(sourceCounts);
+    const tables = Object.freeze(sourceDatabase.counts);
     const report = Object.freeze({ schemaVersion: PROFILE_SQLITE_BACKUP_REPORT_SCHEMA, family,
-      applicationId: definition.applicationId, userVersion: definition.userVersion,
+      applicationId: definition.applicationId, userVersion: sourceDatabase.userVersion,
       bytes: source.before.size, databaseSha256, saltSha256,
       sourceIdentitySha256: identitySha(source.before), backupIdentitySha256: identitySha(backup.before), tables });
     result = Object.freeze({ report, summary: Object.freeze({ status: "cold_sqlite_pair_verified",

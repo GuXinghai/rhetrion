@@ -7,12 +7,11 @@ import { SEVEN_DAY_WINDOW_MINUTES, QUOTA_RESET_CLASSIFICATION_POLICY } from "@ap
 import { describeLocalIndexGeneration, readLocalIndexGenerationIdentity } from "./local-index-companion-source.js";
 import { openLocalIndexCalibrationCorpus } from "./local-index-calibration.js";
 import { iterateLocalIndexUsageGroups, readLocalIndexReportMetadata } from "./local-index-report.js";
-import { SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
 import {
   EVENT_FLAG_CACHE_WRITE_ASSUMED_ZERO,
   EVENT_FLAG_PARTIAL,
   LOCAL_INDEX_PARSER_VERSION,
-  LOCAL_INDEX_STORE_USER_VERSION,
+  localIndexSshSourceExpression,
   openLocalIndexStore,
   readCalculationRevision,
   withReadSnapshot,
@@ -24,7 +23,6 @@ import {
   refreshReplaySafeAccountingCache,
   projectReplaySafeAccountingTime,
 } from "./replay-safe-accounting-cache.js";
-
 import { buildWeeklyApiIntervals } from "./weekly-api-intervals.js";
 
 // The replay-safe accounting cache, built from the v2 local index store.
@@ -206,7 +204,7 @@ export function createLocalIndexAccountingScan({
                  u.total_input_context, u.flags,
                  u.tokens_in_uncached, u.tokens_in_cache_read, u.tokens_in_cache_write,
                  u.tokens_out_text, u.tokens_out_reasoning, u.tokens_out_combined,
-                 s.source_local, s.source_ordinal, s.path GLOB '${SSH_ROLLOUT_SOURCE_PREFIX}*' AS ssh_rollout,
+                 s.source_local, s.source_ordinal, ${localIndexSshSourceExpression(database)} AS ssh_rollout,
                  m.model_id,
                  t.billing_surface, t.codex_speed_mode, t.api_service_tier, t.tier_source,
                  c.surface, c.thread_source, c.agent_scope, c.lineage_disposition
@@ -423,7 +421,7 @@ export function createLocalIndexAccountingScan({
         const capabilities = capabilitiesFor(coverage);
         const scanned = {
           readerVersion: LOCAL_INDEX_ACCOUNTING_SOURCE_VERSION,
-          schemaVersion: String(LOCAL_INDEX_STORE_USER_VERSION),
+          schemaVersion: generation.schemaVersion,
           parserVersion: LOCAL_INDEX_PARSER_VERSION,
           contractVersion: CONTRACT_VERSION,
           generationId: generation.id,
@@ -481,12 +479,12 @@ async function withReadSnapshotAsync(database, work) {
  * The calibration source the builder takes: Layer C's corpus, fenced to the
  * commit sequence the cache is bound to.
  */
-export function localIndexCalibrationSource({ indexFile }) {
+export function localIndexCalibrationSource({ indexFile, stateFile, sshQuotaBindings }) {
   return {
     // A store with no usage, or no weekly snapshots, yields null; the builder
     // then fails closed with `accounting_calibration_corpus_unavailable`.
     open: async ({ expectedGeneration, ...options }) => {
-      const corpus = await openLocalIndexCalibrationCorpus({ indexFile, ...options });
+      const corpus = await openLocalIndexCalibrationCorpus({ indexFile, ...options, stateFile, sshQuotaBindings });
       if (corpus === null) return null;
       if (expectedGeneration !== null && expectedGeneration !== undefined
           && String(corpus.commitSeq) !== String(expectedGeneration)) {
@@ -551,7 +549,7 @@ function weeklyChartHasNewEvidence(database, previous, endMs, staleFromMs, revis
  * same bounded corpus as a scheduled rebuild and runs only interval pricing.
  */
 export async function projectLocalIndexWeeklyApiIntervals({
-  indexFile, codexHome, previous, expectedGeneration,
+  indexFile, stateFile, sshQuotaBindings, codexHome, previous, expectedGeneration,
   endMs, calculationRevision, previousCalculationRevision, staleFromMs = null,
   declaredSpeedBaselines = [], signal = null, onTiming = null, monotonicClock,
 }) {
@@ -588,7 +586,7 @@ export async function projectLocalIndexWeeklyApiIntervals({
     }
   };
   checkRuntimeMemory();
-  const corpus = await localIndexCalibrationSource({ indexFile }).open({
+  const corpus = await localIndexCalibrationSource({ indexFile, stateFile, sshQuotaBindings }).open({
     expectedGeneration: expectedGeneration.id, endMs, limits: transitionResourceLimits(null), declaredSpeedBaselines,
     signal, checkRuntimeMemory, onTiming, monotonicClock,
   });
@@ -619,10 +617,13 @@ export async function buildLocalIndexAccountingCache({
   indexFile,
   expectedGeneration,
   contextBehavior,
+  stateFile,
+  sshQuotaBindings,
   ...options
 } = {}) {
   return buildReplaySafeAccountingCache({
     ...options,
+    stateFile,
     sourceMode: "unified",
     expectedGeneration,
     ...(contextBehavior === undefined ? {} : { contextBehavior }),
@@ -630,16 +631,16 @@ export async function buildLocalIndexAccountingCache({
       indexFile,
       contextBehavior: contextBehavior ?? "source_native",
     }),
-    calibrationSource: localIndexCalibrationSource({ indexFile }),
+    calibrationSource: localIndexCalibrationSource({ indexFile, stateFile, sshQuotaBindings }),
   });
 }
 
 // Refresh moving windows without rebuilding historical calibration or ledgers.
 export async function projectLocalIndexAccountingTime({ indexFile, cache, expectedGeneration,
-  contextBehavior = "source_native", ...options } = {}) {
+  contextBehavior = "source_native", stateFile, sshQuotaBindings, ...options } = {}) {
   return projectReplaySafeAccountingTime({ ...options, cache, expectedGeneration,
     scan: createLocalIndexAccountingScan({ indexFile, contextBehavior }),
-    calibrationSource: localIndexCalibrationSource({ indexFile }),
+    calibrationSource: localIndexCalibrationSource({ indexFile, stateFile, sshQuotaBindings }),
   });
 }
 
@@ -653,6 +654,7 @@ export async function refreshLocalIndexAccountingCache({
   indexFile,
   expectedGeneration,
   contextBehavior,
+  sshQuotaBindings,
   ...options
 } = {}) {
   return refreshReplaySafeAccountingCache({
@@ -664,6 +666,8 @@ export async function refreshLocalIndexAccountingCache({
     buildCache: (buildOptions) => buildLocalIndexAccountingCache({
       ...buildOptions,
       indexFile,
+      stateFile,
+      sshQuotaBindings,
     }),
   });
 }

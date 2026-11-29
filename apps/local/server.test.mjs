@@ -758,6 +758,20 @@ test("loopback server exposes only fixed API, static, and report routes", async 
   }
 });
 
+test("invalid optional SSH configuration leaves the companion listening", async t => {
+  const files = await fixture();
+  t.after(() => rm(files.root, { recursive: true }));
+  const app = await startLocalCompanionServer({ ...files, port: 0, dataStore: fakeStore(),
+    refreshRunner: async () => ({}),
+    environment: { SystemRoot: "C:\\Windows", USAGE_MONITOR_CODEX_SSH_TARGETS: "synthetic," } });
+  try {
+    const response = await fetch(`http://127.0.0.1:${app.port}/api/local/health`);
+    assert.equal(response.status, 200);
+  } finally {
+    await app.close();
+  }
+});
+
 test("loopback schedule honors disabled startup and live interval changes without adding a route", async () => {
   const files = await fixture();
   const app = await startLocalCompanionServer({
@@ -2461,9 +2475,6 @@ test("production root environment rejects unsafe roots before listen", async () 
   const resourceLink = join(files.root, "resource-link");
   const stateTarget = join(files.root, "state-target");
   const stateLink = join(files.root, "state-link");
-  await symlink(files.resourceRoot, resourceLink);
-  await mkdir(stateTarget, { mode: 0o700 });
-  await symlink(stateTarget, stateLink);
   const assertInvalid = async (environment) => {
     await assert.rejects(
       startLocalCompanionServer({
@@ -2481,6 +2492,14 @@ test("production root environment rejects unsafe roots before listen", async () 
     );
   };
   try {
+    // Windows junctions exercise the same linked-directory refusal without
+    // requiring the current account to have SeCreateSymbolicLinkPrivilege.
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await mkdir(stateTarget, { mode: 0o700 });
+    await symlink(files.resourceRoot, resourceLink, linkType);
+    await symlink(stateTarget, stateLink, linkType);
+    assert.equal((await lstat(resourceLink)).isSymbolicLink(), true);
+    assert.equal((await lstat(stateLink)).isSymbolicLink(), true);
     await assertInvalid({
       HOME: join(files.root, "home"),
       USAGE_MONITOR_RESOURCE_ROOT: "relative-resource",

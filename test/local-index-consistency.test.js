@@ -9,6 +9,7 @@ import { test } from "node:test";
 
 import { auditPairing } from "../src/local-index-pairing.js";
 import { refreshLocalIndex } from "../src/local-index-refresh.js";
+import { openLocalIndexStore } from "../src/local-index-store.js";
 import { auditRollups } from "../src/local-index-rollup.js";
 import { auditWorkRollups } from "../src/local-index-work-rollup.js";
 import { SEGMENT_BYTES, WINDOW_BYTES } from "../src/local-index-source-digest.js";
@@ -62,7 +63,7 @@ function largestSource(workspace) {
 
 /** Every derived table must equal its definition over the committed facts. */
 function assertDerivedTablesExact(file, label) {
-  const database = new DatabaseSync(file, { readOnly: true });
+  const database = openLocalIndexStore(file, { readOnly: true });
   try {
     assert.equal(auditRollups(database), 0, `${label}: usage rollup`);
     assert.equal(auditWorkRollups(database), 0, `${label}: work rollup`);
@@ -246,26 +247,17 @@ test("an aborted lane build leaves no visible provisional facts and completes on
       secretFile: workspace.secretFile, workerCount: 3,
     };
     const controller = new AbortController();
-    let aborted = false;
-    const watcher = setInterval(() => {
-      try {
-        const database = new DatabaseSync(live, { readOnly: true });
-        const count = Number(database.prepare("SELECT COUNT(*) AS n FROM usage_event").get().n);
-        database.close();
-        if (count > 150 && !aborted) {
-          aborted = true;
+    let stoppedAt = null;
+    await assert.rejects(
+      refreshLocalIndex({ ...options, signal: controller.signal, onProgress(progress) {
+        if (stoppedAt === null && progress.sourcesScanned > 0 && progress.sourcesScanned < progress.sources) {
+          stoppedAt = progress;
           controller.abort();
         }
-      } catch {
-        // The store may not exist or may be mid-creation; poll again.
-      }
-    }, 2);
-    await assert.rejects(
-      refreshLocalIndex({ ...options, signal: controller.signal }),
+      } }),
       (error) => error?.code === "local_index_aborted" || error?.name === "AbortError",
     );
-    clearInterval(watcher);
-    assert.ok(aborted, "the build was interrupted mid-load");
+    assert.ok(stoppedAt, "the build was interrupted after a source commit and before finishing");
 
     // Reopening removes anything beyond a cursor, then the retry completes.
     const retried = await refreshLocalIndex(options);
@@ -287,7 +279,7 @@ test("rediscovered unchanged sources restore coverage without replaying retained
     const options = { codexHome: workspace.codexHome, indexFile,
       secretFile: workspace.secretFile, workerCount: 1 };
     const state = () => {
-      const database = new DatabaseSync(indexFile, { readOnly: true });
+      const database = openLocalIndexStore(indexFile, { readOnly: true });
       try {
         return {
           ...database.prepare("SELECT commit_seq, calculation_revision FROM store_state").get(),
@@ -330,7 +322,7 @@ test("a vanished source keeps its facts and is marked absent", async () => {
     await refreshLocalIndex(options);
     const before = v2Facts(live).events.size;
     const victim = listSources(workspace)[0];
-    const removed = new DatabaseSync(live, { readOnly: true });
+    const removed = openLocalIndexStore(live, { readOnly: true });
     const victimEvents = Number(removed.prepare(`
       SELECT COUNT(*) AS n FROM usage_event u JOIN source s ON s.id = u.source_id
       WHERE s.path = ?`).get(victim).n);
@@ -340,7 +332,7 @@ test("a vanished source keeps its facts and is marked absent", async () => {
     assert.equal(result.sourcesAbsent, 1);
     assert.equal(v2Facts(live).events.size, before);
     assert.ok(victimEvents > 0);
-    const database = new DatabaseSync(live, { readOnly: true });
+    const database = openLocalIndexStore(live, { readOnly: true });
     assert.equal(
       database.prepare("SELECT presence FROM source WHERE path = ?").get(victim).presence,
       "absent",

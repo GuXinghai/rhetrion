@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { createCachedLocalUnifiedProjectionReader } from "../apps/local/server.js";
 import { buildLocalCompanionSnapshot } from "../src/local-companion-data.js";
 import { createLocalCollectorRefreshRunner } from "../src/local-companion-refresh.js";
-import { createLocalIndexBackend } from "../src/local-index-backend.js";
+import { configureLocalIndexSshPolling, createLocalIndexBackend } from "../src/local-index-backend.js";
 import {
   readLocalIndexCompanionProjection,
   readLocalIndexGenerationIdentity,
@@ -23,6 +23,42 @@ import { writeInitialProtectedFixtureFile } from "./helpers/windows-owner-only-f
 
 const END_MS = Date.parse("2026-09-01T00:00:00.000Z");
 const NOW_MS = END_MS + 3_600_000;
+
+test("rejected SSH configuration preserves local ingestion and surfaces through the backend", async t => {
+  const workspace = createWorkspace({ files: 1, events: 16 });
+  t.after(() => workspace.cleanup());
+  const sshPoll = configureLocalIndexSshPolling({ SystemRoot: "C:\\Windows",
+    USAGE_MONITOR_CODEX_SSH_TARGETS: "synthetic," });
+  const backend = createLocalIndexBackend({ indexFile: join(workspace.state, "index.sqlite"),
+    secretFile: workspace.secretFile, workerCount: 1, sshPoll });
+  const result = await backend.refreshUnifiedIndex({ codexHome: workspace.codexHome });
+  assert.equal(result.status, "ingested");
+  assert.ok(result.generation.usageEvents > 0);
+  assert.deepEqual(result.sshCoverage, { status: "configuration_invalid", deferred: 0,
+    lastSuccessfulDiscoveryAtMs: null });
+});
+
+test("SSH discovery can finish on its own while the local backend commits and reports partial coverage", async t => {
+  const workspace = createWorkspace({ files: 1, events: 16 });
+  t.after(() => workspace.cleanup());
+  const discovery = Promise.withResolvers();
+  const sshPoll = configureLocalIndexSshPolling({ SystemRoot: "C:\\Windows",
+    USAGE_MONITOR_CODEX_SSH_TARGETS: "synthetic" }, undefined, {
+    now: () => NOW_MS, readerFactory: () => ({ discover: () => discovery.promise }),
+  });
+  t.after(() => { discovery.resolve({ status: "discovered", sources: [] }); return sshPoll.close(); });
+  const backend = createLocalIndexBackend({ indexFile: join(workspace.state, "index.sqlite"),
+    secretFile: workspace.secretFile, workerCount: 1, sshPoll });
+  const refresh = () => backend.refreshUnifiedIndex({ codexHome: workspace.codexHome });
+  const first = await refresh();
+  assert.equal(first.status, "ingested");
+  assert.ok(first.generation.usageEvents > 0);
+  assert.equal(first.sshCoverage.status, "partial");
+  discovery.resolve({ status: "discovered", sources: [] });
+  const second = await refresh();
+  assert.equal(second.sshCoverage.status, "no_reported_gap");
+  assert.equal(second.sshCoverage.lastSuccessfulDiscoveryAtMs, NOW_MS);
+});
 
 function comparableWorkProjection(value) {
   const copy = structuredClone(value);

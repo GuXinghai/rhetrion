@@ -44,6 +44,7 @@ import {
 import {
   EVENT_FLAG_RESPONSE_USAGE,
   openLocalIndexStore,
+  localIndexSshSourceExpression,
   readCommitSeq,
 } from "./local-index-store.js";
 import { readCodexLocalThreadUsageRelations } from "./platform/index.js";
@@ -51,9 +52,10 @@ import {
   buildWeeklyApiIntervals,
   unavailableWeeklyApiIntervals,
 } from "./weekly-api-intervals.js";
-import { speedApiPrice } from "./speed-api-cost.js";
+import { weeklyApiUsagePrice } from "./speed-api-cost.js";
 import { createLocalRefreshTimer } from "./local-refresh-timing.js";
-import { declaredSharedSshQuota, SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
+import { createSshQuotaAdmission } from "./local-index-ssh-identity.js";
+import { readSshQuotaLocalHistory } from "./local-index-workload.js";
 
 // ---------------------------------------------------------------------------
 // Layer C over the local index store.
@@ -85,14 +87,16 @@ const LOCAL_INDEX_RESIDENT_ROW_BYTES = 700;
 export async function openLocalIndexCalibrationCorpus({
   indexFile,
   endMs,
-  limits,
+  limits = transitionResourceLimits(null),
   declaredSpeedBaselines = [],
-  sharedSshQuota = declaredSharedSshQuota(),
+  sshQuotaBindings = null,
+  stateFile = null,
   signal = null,
   checkRuntimeMemory = () => {},
   onTiming = null, monotonicClock = undefined,
 }) {
   const timing = createLocalRefreshTimer({onTiming,clock:monotonicClock});
+  const sshQuotaScope = await readSshQuotaLocalHistory({ stateFile, bindings: sshQuotaBindings, nowMs: endMs, signal });
   let database;
   try {
     database = openLocalIndexStore(indexFile, { readOnly: true });
@@ -112,14 +116,12 @@ export async function openLocalIndexCalibrationCorpus({
     const usageGraceMs = endMs + 5 * 60_000;
     const price = createAccountingPricer();
     let weeklyApiOrigins = new Map();
-    const accountRows = database.prepare("SELECT id,status,reason,scope_local FROM account_scope").all();
+    const accountRows = database.prepare("SELECT id,status,scope_local FROM account_scope").all();
     const weeklyApiAccountScopes=new Map(accountRows
       .map(row=>[Number(row.id),row.status==='available'&&row.scope_local!==null?Number(row.id):null]));
-    const linkedSshScopes=new Set(accountRows
-      .filter(row=>row.status==="available"&&row.reason==="ssh_weekly_match"&&row.scope_local!==null)
-      .map(row=>Number(row.id)));
-    const sshSources = new Set(database.prepare("SELECT id FROM source WHERE path GLOB ?")
-      .all(SSH_ROLLOUT_SOURCE_PREFIX + "*").map(row => Number(row.id)));
+    const sshSources = new Set(database.prepare(`SELECT id FROM source s WHERE ${localIndexSshSourceExpression(database)}`)
+      .all().map(row => Number(row.id)));
+    const admitSsh = createSshQuotaAdmission(database, { bindings: sshQuotaBindings, ...sshQuotaScope });
     const planEvidence = calibrationPlanEvidence({ ordered: true, maximum: limits.weeklySnapshots });
     let processed = 0;
     const cadence = async () => {
@@ -441,11 +443,13 @@ export async function openLocalIndexCalibrationCorpus({
       const basisIndex = memoBasis[position];
       const planIndex = memoPlan[position];
       const intervalMs = memoIntervalMs[position];
+      const ssh = sshSources.has(Number(row.source_id));
+      const assurance = ssh ? admitSsh(row.source_id, row.source_offset, observedMs) : null;
       const rawEvent = {
         timestamp: new Date(observedMs).toISOString(),
         planAttribution: {
-          basis: LOCAL_INDEX_ATTRIBUTION_BASES[basisIndex - 1],
-          planType: planIndex < 0 ? null : memoPlanTable[planIndex],
+          basis: assurance ? "same_record" : LOCAL_INDEX_ATTRIBUTION_BASES[basisIndex - 1],
+          planType: assurance?.planType ?? (planIndex < 0 ? null : memoPlanTable[planIndex]),
           planVariant: null,
         },
         usageIntervalStartedAt: Number.isNaN(intervalMs)
@@ -471,21 +475,14 @@ export async function openLocalIndexCalibrationCorpus({
       };
       const event = eventProjection(rawEvent, price);
       if (event === null || event.isSpark) return null;
-      const ssh = sshSources.has(Number(row.source_id));
-      const sshQuotaUnattributed = ssh && !sharedSshQuota && !linkedSshScopes.has(Number(row.account_scope_id));
       event.declaredSpeed = event.speed === "unknown" && !ssh
         ? declaredSpeedModeAt(declaredSpeedBaselines, observedMs) ?? "unknown"
         : "unknown";
       const projected = transitionUsageProjection(rawEvent, event);
-      const apiPrice=speedApiPrice(event.speedPricingEvent,event.speedPricingComponents,event.priced,
-        event.declaredSpeed==='unknown'?'standard':event.declaredSpeed,event.speedPricer);
       const sessionId=Number(row.session_id);
-      // A linked SSH scope is an interval receipt, not a collector account ID.
-      // Unlinked SSH events are handled by sshQuotaUnattributed separately.
+      // Legacy SSH interval receipts have no confirmed collector account.
       const accountScope=ssh ? null : weeklyApiAccountScopes.get(Number(row.account_scope_id))??null;
-      const apiInfo={apiUsd:apiPrice.totalUsd,apiCoverage:apiPrice.coverageStatus,
-        priceCardIds:apiPrice.selectedPriceCardIds??[],
-        unknownSpeed:event.speed==='unknown'&&event.declaredSpeed==='unknown'};
+      const apiInfo = weeklyApiUsagePrice(event);
       // A same-session timestamp can tighten plan context, but a cumulative
       // amount needs its own source's previous retained counter observation.
       const isResponse = (Number(row.flags) & EVENT_FLAG_RESPONSE_USAGE) !== 0;
@@ -495,10 +492,10 @@ export async function openLocalIndexCalibrationCorpus({
       // Process-local metadata only; compact corpus and persisted accounting
       // contracts retain their existing 21 cells.
       Object.defineProperty(projected, "weeklyApiOrigin", { get: () => ({...weeklyApiOrigins.get(sessionId),
-        ...apiInfo,accountScope,sshQuotaUnattributed,
+        ...apiInfo,accountScope,sshQuotaUnattributed:ssh && assurance === null,
+        sshWeeklyResetAtMs: assurance?.resetAtMs ?? null,
         quantityBasis: isResponse ? "reported-increment" : "reconstructed-counter-delta",
         quantityStartMs}) });
-
       return projected;
     }
     const pageSql = (lowerOperator) => database.prepare(`

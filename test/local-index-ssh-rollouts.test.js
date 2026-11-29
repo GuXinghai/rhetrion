@@ -8,9 +8,15 @@ import { mkdtemp, mkdir, writeFile } from "./helpers/windows-source-fixture.js";
 import { refreshLocalIndex } from "../src/local-index-refresh.js";
 import { createLocalIndexSshPoller } from "../src/local-index-ssh-rollouts.js";
 import { createLocalIndexAccountingScan } from "../src/local-index-accounting-cache.js";
-import { createLocalIndexWriter, openLocalIndexStore, readCommitSeq, readPendingModelRecognitionSources } from "../src/local-index-store.js";
+import { openLocalIndexCalibrationCorpus } from "../src/local-index-calibration.js";
+import { buildWeeklyApiIntervals } from "../src/weekly-api-intervals.js";
+import { codexPrimaryAllowanceBasis } from "../src/codex-primary-allowance-basis.js";
+import { createSshQuotaAdmission, readSshQuotaBindings } from "../src/local-index-ssh-identity.js";
+import { commitLocalCollectorState } from "../src/local-collector-state.js";
+import { createLocalIndexWriter, openLocalIndexStore, readCommitSeq, readLocalIndexUserVersion,
+  readPendingModelRecognitionSources } from "../src/local-index-store.js";
 import { readLocalIndexUsage } from "../src/local-index-report.js";
-import { readLocalIndexWorkload } from "../src/local-index-workload.js";
+import { readLocalIndexWorkload, readSshQuotaLocalHistory, readWorkloadQuotaEvidence } from "../src/local-index-workload.js";
 import { auditRollups } from "../src/local-index-rollup.js";
 import { auditWorkRollups } from "../src/local-index-work-rollup.js";
 import { auditWorkloadBuckets } from "../src/local-index-workload-bucket.js";
@@ -33,7 +39,7 @@ test("SSH responses are shared by usage and workload, and replay leaves the gene
     at: now - 120_000, end: 100, tokens: { input_tokens: 500, cached_input_tokens: 200,
       cache_write_input_tokens: null, output_tokens: 100, reasoning_output_tokens: 20, total_tokens: 600 }, evidence };
   let appended = false;
-  let sharedAppend = false;
+  let moreAppended = false;
   let backfillReads = 0;
   const reader = {
     discover: async () => ({ status: "discovered", sources: [
@@ -58,7 +64,7 @@ test("SSH responses are shared by usage and workload, and replay leaves the gene
         status: "page", stat: { ...stat, size: 130 }, offset: 130, bytesRead: 30,
         rows: [{ ...response, responseKey: "f".repeat(64), end: 130 }], carry, anchor: "c".repeat(64), deferred: false,
       };
-      if (sharedAppend && key === keys[0] && offset === 130) return {
+      if (moreAppended && key === keys[0] && offset === 130) return {
         status: "page", stat: { ...stat, size: 180 }, offset: 180, bytesRead: 50, carry,
         anchor: "c".repeat(64), deferred: false,
         rows: [
@@ -70,10 +76,7 @@ test("SSH responses are shared by usage and workload, and replay leaves the gene
       return { status: "unchanged", bytesRead: 0 };
     },
   };
-  const sshPoll = createLocalIndexSshPoller([{ alias: "synthetic-alias", reader }], {
-    now: () => now,
-    quotaProof: { fromMs: now - 150_000, throughMs: now - 30_000, resetAt: now / 1000 + 3600, plan: "pro" },
-  });
+  const sshPoll = createLocalIndexSshPoller([{ alias: "synthetic-alias", reader }], { now: () => now });
   function read() {
     const database = openLocalIndexStore(indexFile, { readOnly: true });
     try {
@@ -140,6 +143,28 @@ test("SSH responses are shared by usage and workload, and replay leaves the gene
     await writeFile(localFile, records.map(line).join(""));
     await refreshLocalIndex({ codexHome, indexFile, sshPoll });
     assert.equal(read().facts, 2, "the same physical response in a later local rollout counts once");
+    const localFirst = join(root, "local-first.sqlite");
+    await refreshLocalIndex({ codexHome, indexFile: localFirst });
+    const overlapPage = evidence => createLocalIndexSshPoller([{ alias: "synthetic-overlap", reader: {
+      discover: async () => ({ status: "discovered", sources: [{ key: keys[0], stat }] }),
+      read: async () => ({ status: "page", stat, offset: 100, bytesRead: 100,
+        rows: [{ ...response, evidence }], carry, anchor: "c".repeat(64), deferred: false }),
+    } }], { now: () => now });
+    await refreshLocalIndex({ codexHome, indexFile: localFirst, sshPoll: overlapPage(evidence) });
+    const known = file => {
+      const db = openLocalIndexStore(file, { readOnly: true });
+      try { return db.prepare(`SELECT m.model_id,t.codex_speed_mode,t.billing_surface
+        FROM usage_event u JOIN model m ON m.id=u.model_id JOIN tier_semantics t ON t.id=u.tier_id
+        WHERE t.codex_speed_mode='standard'`).all(); }
+      finally { db.close(); }
+    };
+    assert.equal(known(localFirst).length, 1);
+    assert.deepEqual(known(localFirst), known(indexFile));
+    const conflict = await refreshLocalIndex({ codexHome, indexFile: localFirst,
+      sshPoll: overlapPage({ ...evidence, model: "gpt-6.2-sol" }) });
+    assert.equal(conflict.status, "refreshed");
+    assert.equal(conflict.sshCoverage.status, "partial");
+    assert.deepEqual(known(localFirst), known(indexFile), "conflicting model evidence cannot replace accepted evidence");
 
     const legacyLine = line({ timestamp: new Date(response.at + 1500).toISOString(), type: "event_msg",
       payload: { type: "token_count", info: { total_token_usage: response.tokens, last_token_usage: response.tokens } } });
@@ -172,28 +197,15 @@ test("SSH responses are shared by usage and workload, and replay leaves the gene
         assert.equal(admitted.length, 2);
         assert.ok(admitted.every(value => value.skipLocalSpeedDeclaration === true));
       }
-      const sharedPoller = createLocalIndexSshPoller([{ alias: "synthetic-alias", reader }],
-        { now: () => now, sharedSubscription: true });
-      const correction = await refreshLocalIndex({ codexHome, indexFile, sshPoll: sharedPoller });
-      assert.equal(correction.unchanged, false);
-      assert.equal(correction.usageEvents, 0);
-      assert.equal(correction.bytesScanned, 0);
-      const priced = read().all;
-      assert.equal(priced.events, 2);
-      assert.equal(priced.bySpeed.standard.events, 2);
-      assert.equal(priced.speedApiPriceEquivalentUsdExact, priced.apiPriceEquivalentUsdExact);
+      moreAppended = true;
+      const growth = await refreshLocalIndex({ codexHome, indexFile, sshPoll });
+      assert.equal(growth.bytesScanned, 50);
+      assert.equal(growth.usageEvents, 2);
+      assert.equal(read().all.bySpeed.unknown.events, 3);
+      assert.equal(read().all.bySpeed.standard.events, 1, "late local evidence enriches the exact remote response once");
       assert.equal(auditRollups(stored), 0);
       assert.equal(auditWorkRollups(stored), 0);
       assert.equal(auditWorkloadBuckets(stored), 0);
-      const stableCorrection = await refreshLocalIndex({ codexHome, indexFile, sshPoll: sharedPoller });
-      assert.equal(stableCorrection.unchanged, true);
-      assert.deepEqual(read().all, priced);
-      sharedAppend = true;
-      const sharedGrowth = await refreshLocalIndex({ codexHome, indexFile, sshPoll: sharedPoller });
-      assert.equal(sharedGrowth.bytesScanned, 50);
-      assert.equal(sharedGrowth.usageEvents, 2);
-      assert.equal(read().all.bySpeed.standard.events, 3);
-      assert.equal(read().all.bySpeed.unknown.events, 1);
       writer.begin();
       const unknown = writer.internModel("unknown", "missing");
       stored.prepare("UPDATE usage_event SET model_id = ?").run(unknown);
@@ -203,5 +215,187 @@ test("SSH responses are shared by usage and workload, and replay leaves the gene
     } finally { stored.close(); }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("scoped SSH quota receipts survive page splits and revoke without losing retained usage", async t => {
+  const root = await mkdtemp(join(tmpdir(), "ssh-quota-admission-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const codexHome = join(root, "codex");
+  await mkdir(codexHome);
+  const indexFile = join(root, "index.sqlite"), stateFile = join(root, "collector.sqlite");
+  const at = Date.parse("2026-11-21T03:45:00Z"), now = at + 180_000, resetAtMs = at + 86_400_000;
+  const scopeId = "synthetic-quota-account", accountScopeToken = createHash("sha256").update(scopeId).digest("hex");
+  const quotaRecord = (time, usedPercent) => ({ schemaVersion: "0.3", provider: "openai_codex", kind: "codex_quota_snapshot",
+    eventKey: `synthetic-quota-${time}`, observedAt: new Date(time).toISOString(), source: "app_server_read",
+    accountScope: { status: "available", version: "openai-account-v1", scopeId },
+    windows: [{ planType: "pro", limitId: "codex", slot: "secondary", usedPercent, windowDurationMins: 10080,
+      resetsAt: resetAtMs / 1000 }] });
+  await commitLocalCollectorState({ stateFile, checkpoint: {}, records: [quotaRecord(at - 60_000, 10), quotaRecord(now, 11)],
+    clock: () => now });
+  const sessions = join(codexHome, "sessions");
+  await mkdir(sessions);
+  const localThread = "5e5e5e5e-1000-4000-8000-000000000001";
+  const line = (time, type, payload) => JSON.stringify({ timestamp: new Date(time).toISOString(), type, payload }) + "\n";
+  const rollQuota = (time, used) => line(time, "event_msg", { type: "token_count", rate_limits: {
+    limit_id: "codex", plan_type: "pro", secondary: { used_percent: used, window_minutes: 10080, resets_at: resetAtMs / 1000 },
+  } });
+  await writeFile(join(sessions, `rollout-2026-11-21T03-43-00-${localThread}.jsonl`),
+    line(at - 120_000, "session_meta", { id: localThread, model_provider: "openai" })
+      + rollQuota(at - 60_000, 10) + rollQuota(now, 11));
+  const key = "a".repeat(64), turnKey = "b".repeat(64), threadKey = "c".repeat(64);
+  const evidence = { model: "gpt-6.2-astra", billingSurface: "chatgpt_subscription", tier: "default", effort: null, weeklyQuota: null };
+  const carry = { ...evidence, turnKey, threadKey, settingsModel: null, settingsTier: null };
+  const stat = { device: "1", inode: "2", mtime: "123", ctime: "123", size: 200 };
+  const poller = (alias, responseKey, split, responseAt = at) => createLocalIndexSshPoller([{ alias, reader: {
+    discover: async () => ({ status: "discovered", sources: [{ key, stat }] }),
+    read: async ({ offset = 0 }) => {
+      if (offset === 200) return { status: "unchanged" };
+      const end = split && offset === 0 ? 100 : 200;
+      return { status: "page", stat, offset: end, bytesRead: end - offset, anchor: "d".repeat(64), carry,
+        rows: offset === 0 ? [{ responseKey, threadKey, turnKey, at: responseAt, end: 100, evidence,
+          tokens: { input_tokens: 500, cached_input_tokens: 200, cache_write_input_tokens: null,
+            output_tokens: 100, reasoning_output_tokens: 20, total_tokens: 600 } }] : [],
+        quota: end === 200 ? [{ plan: "pro", at: responseAt + 1000, turnKey, resetAt: resetAtMs / 1000, end: 200 }] : [] };
+    },
+  } }], { now: () => now });
+  const refresh = (sshPoll, sshQuotaBindings) => refreshLocalIndex({ codexHome, indexFile, sshPoll, sshQuotaBindings });
+  const a = poller("host-a", "1".repeat(64), false, at - 21_600_000), b = poller("host-b", "2".repeat(64), true);
+  await refresh(a);
+  await refresh(b);
+  const sources = () => {
+    const db = openLocalIndexStore(indexFile, { readOnly: true });
+    try { return db.prepare(`SELECT s.id,lower(hex(s.source_local)) AS sourceKey
+      FROM source s JOIN ssh_source_origin o ON o.source_id=s.id ORDER BY s.id`).all(); }
+    finally { db.close(); }
+  };
+  const [sourceA, sourceB] = sources();
+  const binding = { alias: "host-b", sourceKey: sourceB.sourceKey, accountScopeToken, planType: "pro",
+    resetAtMs, fromMs: at - 5000, throughMs: at + 5000 };
+  const bindings = readSshQuotaBindings(JSON.stringify([binding]), ["host-b"]);
+  const local = await readSshQuotaLocalHistory({ stateFile, bindings, nowMs: now });
+  assert.equal(local.accountScopeToken, accountScopeToken);
+  const qualify = (id, claims, scope = local) => {
+    const db = openLocalIndexStore(indexFile, { readOnly: true });
+    try { return createSshQuotaAdmission(db, { ...scope, bindings: claims })(id, 100, at); }
+    finally { db.close(); }
+  };
+  assert.equal(qualify(sourceB.id, bindings), null, "the pending page has not supplied same-turn quota evidence");
+  await refresh(b, bindings);
+  assert.deepEqual(qualify(sourceB.id, bindings), { planType: "pro", resetAtMs });
+  assert.equal(qualify(sourceA.id, bindings), null);
+  assert.equal(qualify(sourceA.id, [{ ...binding, sourceKey: sourceA.sourceKey }]), null, "an alias does not adopt older source keys");
+  assert.equal(qualify(sourceB.id, bindings, { ...local, accountScopeToken: "f".repeat(64) }), null);
+  const calibration = await openLocalIndexCalibrationCorpus({ indexFile, endMs: now, stateFile, sshQuotaBindings: bindings });
+  assert.ok(calibration);
+  try {
+    const flags = [];
+    await calibration.forEachRetainedUsage(row => { flags.push(row.weeklyApiOrigin.sshQuotaUnattributed); });
+    assert.deepEqual(flags, [true, false]);
+    const weekly = await buildWeeklyApiIntervals({ corpus: calibration, endMs: now,
+      generation: calibration.commitSeq, fingerprint: `generation-v2-${"a".repeat(64)}` });
+    assert.equal(weekly.rows.reduce((total, row) => total + row.usageEvents, 0), 1);
+  } finally { calibration.dispose(); }
+  const quotaEvidence = await readWorkloadQuotaEvidence({ stateFile, fromMs: at - 60_000, nowMs: now });
+  const readWorkload = sshQuotaBindings => readLocalIndexWorkload({ indexFile, nowMs: now, quotaEvidence,
+    liveSinceMs: at - 60_000, sourceFresh: true, accountScopeToken, sshQuotaBindings, timeZone: "UTC",
+    quotaWindows: [{ limitId: "codex", durationMinutes: 10080, planType: "pro", usedPercent: 11,
+      resetAt: new Date(resetAtMs).toISOString(), observedAt: new Date(now).toISOString() }],
+    capacity: { status: "available", planScope: { planType: "pro" }, accountScopeToken,
+      computedAt: new Date(at - 60_000).toISOString(), selectedScenario: "unresolved_as_standard",
+      scenarios: { unresolved_as_standard: { medianCapacityUsd: 100, cohortId: "a".repeat(64),
+        basisId: codexPrimaryAllowanceBasis("unresolved_as_standard").basisId } } },
+  });
+  assert.ok(readWorkload(bindings).comparison.expectedPp > 0);
+  const revoked = await refresh(null, []);
+  assert.equal(revoked.unchanged, false);
+  assert.equal(qualify(sourceB.id, []), null);
+  assert.equal(readWorkload([]).comparison.expectedPp, null);
+  const db = openLocalIndexStore(indexFile, { readOnly: true });
+  try {
+    assert.equal(db.prepare(`SELECT count(*) AS n FROM usage_event u
+      JOIN ssh_source_origin o ON o.source_id=u.source_id`).get().n, 2);
+  }
+  finally { db.close(); }
+});
+
+test("SSH replacement keeps committed responses and resumes from the replacement cursor after restart", async t => {
+  const root = await mkdtemp(join(tmpdir(), "ssh-index-replacement-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const codexHome = join(root, "codex");
+  await mkdir(codexHome);
+  const indexFile = join(root, "index.sqlite");
+  const now = Date.parse("2026-11-21T03:45:00Z");
+  const key = "a".repeat(64);
+  const threadKey = "b".repeat(64);
+  const evidence = { model: "gpt-6.2-astra", tier: null, effort: "high", billingSurface: "unknown", weeklyQuota: null };
+  const carry = { ...evidence, threadKey, turnKey: "c".repeat(64), settingsModel: null, settingsTier: null };
+  const response = { responseKey: "d".repeat(64), threadKey, at: now - 1000, end: 100,
+    tokens: { input_tokens: 500, cached_input_tokens: 200, cache_write_input_tokens: null,
+      output_tokens: 100, reasoning_output_tokens: 20, total_tokens: 600 }, evidence };
+  const oldStat = { device: "1", inode: "2", ctime: "4", mtime: "1763700000000000000", size: 100 };
+  const newStat = { ...oldStat, inode: "3", size: 180 };
+  let clock = now;
+  let discoveryFails = false;
+  let replaced = false;
+  let conflicting = false;
+  const readOffsets = [];
+  const reader = {
+    discover: async () => discoveryFails ? { status: "transport_unavailable" }
+      : { status: "discovered", sources: [{ key, stat: replaced ? newStat : oldStat }] },
+    read: async ({ offset = 0, previous }) => {
+      readOffsets.push([offset, previous?.inode ?? null]);
+      if (!replaced) return { status: "page", stat: oldStat, offset: 100, bytesRead: 100, rows: [response],
+        carry, anchor: "1".repeat(64), deferred: false };
+      if (previous?.inode === "2") return { status: "replaced" };
+      if (offset === 0) {
+        const row = { ...response, end: 80 };
+        if (conflicting) row.at--;
+        return { status: "page", stat: newStat, offset: 80, bytesRead: 80, rows: [row],
+          carry, anchor: "2".repeat(64), deferred: true };
+      }
+      if (offset === 80) {
+        return { status: "page", stat: newStat, offset: 180, bytesRead: 100,
+          rows: [{ ...response, responseKey: "e".repeat(64), end: 180 }], carry,
+          anchor: "3".repeat(64), deferred: false };
+      }
+      return { status: "unchanged", bytesRead: 0 };
+    },
+  };
+  const poller = () => createLocalIndexSshPoller([{ alias: "synthetic-replacement", reader }], { now: () => clock });
+  const run = sshPoll => refreshLocalIndex({ codexHome, indexFile, sshPoll });
+  assert.equal((await run(poller())).usageEvents, 1);
+  replaced = true;
+  conflicting = true;
+  assert.equal((await run(poller())).sshCoverage.status, "partial");
+  const legacy = openLocalIndexStore(indexFile, { readOnly: true });
+  try { assert.equal(readLocalIndexUserVersion(legacy), 13); }
+  finally { legacy.close(); }
+  conflicting = false;
+  assert.equal((await run(poller())).sshCoverage.status, "partial");
+  const continued = await run(poller());
+  assert.equal(continued.usageEvents, 1);
+  assert.equal(continued.sshCoverage.status, "no_reported_gap");
+  assert.deepEqual(readOffsets, [[0, null], [100, "2"], [0, null], [100, "2"], [0, null], [80, "3"]]);
+  const stablePoller = poller();
+  assert.equal((await run(stablePoller)).usageEvents, 0);
+  clock += 60_000;
+  discoveryFails = true;
+  assert.equal((await run(stablePoller)).sshCoverage.status, "partial");
+  const oldInventory = await run(stablePoller);
+  assert.equal(oldInventory.status, "refreshed");
+  assert.deepEqual(oldInventory.sshCoverage,
+    { status: "partial", deferred: 1, lastSuccessfulDiscoveryAtMs: now });
+  assert.deepEqual(readOffsets.at(-1), [180, "3"]);
+  const database = openLocalIndexStore(indexFile, { readOnly: true });
+  try {
+    assert.equal(readLocalIndexUserVersion(database), 13);
+    assert.equal(database.prepare("SELECT count(*) AS n FROM ssh_source_origin WHERE registration_key IS NOT NULL").get().n, 2);
+    const rows = database.prepare(`SELECT s.presence,s.scanned_bytes,count(u.source_id) AS events
+      FROM source s LEFT JOIN usage_event u ON u.source_id=s.id GROUP BY s.id ORDER BY s.id`).all();
+    assert.deepEqual(rows.map(row => [row.presence, row.scanned_bytes, row.events]),
+      [["absent", 100, 1], ["present", 180, 1]]);
+  } finally {
+    database.close();
   }
 });

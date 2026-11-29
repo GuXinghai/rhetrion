@@ -30,7 +30,7 @@ export function createLocalIndexSshResponseOverlap(database, deviceSalt) {
     LIMIT 1`);
   const localSessions = database.prepare("SELECT id, session_uuid FROM session WHERE session_uuid IS NOT NULL");
   const localLegacySession = database.prepare(
-    "SELECT 1 FROM usage_event u WHERE u.session_id=? AND (flags & 24)=0 AND " + committedPredicate("u") + " LIMIT 1");
+    "SELECT 1 FROM usage_event u WHERE u.session_id=? AND (flags & 24)=0 AND u.observed_at_ms>=? AND " + committedPredicate("u") + " LIMIT 1");
 
   // One classifier is created for each SSH polling pass, after local ingestion.
   // SSH sessions have no raw UUID and cannot change this lookup mid-pass.
@@ -54,7 +54,7 @@ export function createLocalIndexSshResponseOverlap(database, deviceSalt) {
           }
         }
         const localThreadId = knownThreads.get(row.threadKey);
-        return localThreadId !== undefined && localLegacySession.get(localThreadId)
+        return localThreadId !== undefined && localLegacySession.get(localThreadId, row.at)
           ? "thread_overlap_unresolved" : "needs_thread_admission";
       }
       const existing = [found.observed_at_ms, found.tokens_in_uncached, found.tokens_in_cache_read,

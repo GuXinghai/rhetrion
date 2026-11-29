@@ -70,13 +70,9 @@ contained records associated with GPT-6.2 Sol by the initial context probe.
 On repeat metadata checks neither file had changed, so both read zero additional
 payload bytes. Only numeric aggregates left the hosts.
 
-The SSH reader now validates a closed response projection, accepts a complete
-JSONL prefix in pages of up to 4 MiB, and records the byte cursor with staged
-facts in one SQLite transaction. A growing file reads new bytes plus at most
-4 KiB to verify the incoming boundary. An unchanged poll does no payload reads
-and does not write the stage. A repeated canonical response across hosts
-advances the relevant cursor without staging another response. The current
-implementation only stages response-level quantities. In the installed local
+The original experiment validated a closed response projection and staged
+pages of up to 4 MiB. It checked the incoming 4 KiB boundary and attached
+the byte cursor to each staging transaction. In the installed local
 index at generation 478, neither of the sampled remote rollouts had a matching
 committed response fingerprint (701 and 232 distinct responses in the samples).
 The synthetic overlap test exercises identical and conflicting local matches
@@ -90,32 +86,44 @@ fixtures cover checkpoint advancement and duplicate suppression.
 The companion now accepts an explicit comma-separated list of up to two SSH
 aliases through `USAGE_MONITOR_CODEX_SSH_TARGETS`. The normal unified-index
 refresh publishes exact remote response facts and their source cursor in one
-transaction. The full-history report and current workload read the same
+transaction. Transport runs outside the foreground work and a completed page
+can publish on a later index refresh. The full-history report and current workload read the same
 committed facts. Matching local and remote response fingerprints count once.
 Quota comparisons with unverified SSH account attribution remain partial.
 An unchanged remote cursor produces no fact or publication update.
 Each SSH refresh checks the newest discovered rollout before rotating through
 older files. A failed rollout read leaves its cursor in place and does not
 block another file on the same host. A transport failure defers that host.
+An append verifies the whole committed prefix on the host, up to 256 MiB.
+A detected replacement replays from zero into a separate physical generation.
+Ambiguous overlap and reads over the verification budget leave a coverage gap.
 The rollout filename and first matching session header bind the source.
 Copied ancestor headers cannot replace that identity or contribute their
-responses. For an explicitly verified, bounded quota interval, the SSH
-projection may carry a matching weekly reset and plan into the accounting
-index. The companion requires matching local quota observations at both
-boundaries before applying that evidence. Later intervals still require their
-own evidence.
+responses. The SSH projection can carry a weekly reset and plan. Local quota
+attribution requires additional evidence tying the observation to the source
+registration and the local account. Legacy interval receipts and the global
+shared-account setting do not qualify retained SSH facts for local quota.
+
+An owner can declare an exact interval using
+`USAGE_MONITOR_CODEX_SSH_QUOTA_BINDINGS`. The value is a JSON array with at most
+32 entries. Each entry has `alias`, `sourceKey`, `accountScopeToken`, `planType`,
+`resetAtMs`, `fromMs` and `throughMs`. The alias must still be configured.
+The source key is the lowercase hex of `source.source_local` for the confirmed
+generation in the owner-only index. The account scope token is the collector's
+local pseudonym derived by `localCollectorQuotaRecordScopeToken`. Keep both
+values private. Time bounds use UTC epoch milliseconds within one weekly
+cycle, with an exclusive upper bound. A declaration alone never proves shared
+quota. The collector needs direct observations bracketing the interval in one
+account and plan era, and the rollout needs a compatible weekly receipt for
+the same turn. Remove the declaration and refresh to withdraw admission.
 When unverified SSH usage intersects a weekly API-equivalent interval, the
 local quota change and local usage subtotal remain available. The interval
 withholds the extrapolated weekly value until the quota-account alignment is
 known. Local declared speed does not apply to those SSH records.
-The overview accepts the same verified eligibility per usage fact. A quota
-interval with remaining unverified facts stays unclassified. Project-level
-speed pricing also keeps SSH speed unknown when the remote source lacks
-evidence, independently of Standard API-equivalent pricing coverage.
-An explicit owner declaration that the profile's enrolled SSH sources consume
-the local account's quota admits their usage to both quota calculations without
-claiming provider-reported identity evidence or changing retained facts. The
-accounting cache binds the declaration separately from the speed policy.
+Overview also keeps a quota interval with unverified facts unclassified.
+Project-level speed pricing keeps newly collected SSH speed unknown when the
+remote source lacks evidence. Standard API-equivalent pricing remains available
+where the source establishes the model and token components.
 
 The response projection
 now carries reviewed model, speed, reasoning and billing evidence when present

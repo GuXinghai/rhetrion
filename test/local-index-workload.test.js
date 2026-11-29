@@ -14,7 +14,7 @@ import {createWindowsFilesystemAdapter,createWindowsProtectedStateStore} from ".
 const at=Date.parse("2026-09-01T00:00:00Z"),M=60000;
 const line=(atMs,type,payload)=>JSON.stringify({timestamp:new Date(atMs).toISOString(),type,payload})+"\n";
 
-function writeUsageStore(indexFile,rows,{sourcePath="synthetic.jsonl",accountReason=null}={}){
+function writeUsageStore(indexFile,rows,{sourcePath="synthetic.jsonl",accountReason=null,speed="standard"}={}){
   const db=openLocalIndexStore(indexFile,{create:true});
   const writer=createLocalIndexWriter(db);
   try{
@@ -22,7 +22,7 @@ function writeUsageStore(indexFile,rows,{sourcePath="synthetic.jsonl",accountRea
     const sessionId=writer.internSession(Buffer.alloc(32,1),"11111111-1111-4111-8111-111111111111");
     const modelId=writer.internModel("gpt-5.1-codex-max","recognized");
     const tierId=writer.internTier({apiServiceTier:"standard",billingSurface:"chatgpt_subscription",
-      codexSpeedMode:"standard",tierSource:"turn_override",providerTierRaw:"default"});
+      codexSpeedMode:speed,tierSource:"turn_override",providerTierRaw:speed==="unknown"?null:"default"});
     const surfaceId=writer.internSurface({agentScope:"root",surface:"codex",threadSource:"cli",
       lineageDisposition:"standalone"});
     const accountScopeId=writer.internAccountScope({status:"available",reason:accountReason,planType:"pro",
@@ -43,7 +43,41 @@ function writeUsageStore(indexFile,rows,{sourcePath="synthetic.jsonl",accountRea
   }finally{db.close();}
 }
 
-test("overview quota comparison uses verified SSH facts in both raw and bucket reads", t=>{
+test("unknown speed weights workload and persists only matching capacity comparisons", async t => {
+  const w=createWorkspace({files:1,events:1});t.after(()=>w.cleanup());
+  const indexFile=join(w.state,"workload-speed-policy.sqlite");
+  writeUsageStore(indexFile,[{observedAtMs:at+11*M,model:"gpt-6.2-sol",
+    tokensOutText:100,tokensOutReasoning:0,totalInputContext:1000}],{speed:"unknown"});
+  const reset=at+7*86400000;
+  const q=(min,usedPercent)=>({atMs:at+min*M,usedPercent,resetAtMs:reset,
+    planType:"pro",limitId:"codex",resetKey:`${reset}:pro:codex`});
+  const input={indexFile,nowMs:at+20*M,liveSinceMs:at,timeZone:"UTC",
+    quotaWindows:[{limitId:"codex",durationMinutes:10080,planType:"pro",usedPercent:11,
+      observedAt:new Date(at+19*M).toISOString(),resetAt:new Date(reset).toISOString()}],
+    quotaEvidence:{observations:[q(5,10),q(19,11)]}};
+  const measure=(mode,medianCapacityUsd,previous,customFastRatioBps=null)=>{
+    const unknownSpeedPolicy={mode,customFastRatioBps};
+    const scenario=`unresolved_as_${mode}`;
+    return readLocalIndexWorkload({...input,previous,unknownSpeedPolicy,capacity:{
+      status:"available",planScope:{planType:"pro"},computedAt:new Date(at).toISOString(),selectedScenario:scenario,
+      scenarios:{[scenario]:{cohortId:"a".repeat(64),medianCapacityUsd,
+        basisId:codexPrimaryAllowanceBasis(scenario,unknownSpeedPolicy).basisId}},
+    }});
+  };
+  const standard=measure("standard",100);
+  const fast=measure("fast",200,standard);
+  const custom=measure("custom",150,fast,5000);
+  for(const value of [standard,fast,custom])assert.ok(Math.abs(value.comparison.expectedPp-0.003)<1e-12);
+  assert.equal(custom.capacityHistory.length,3);
+  const store=workloadStateStore(indexFile),scope="c".repeat(64);
+  await store.write(scope,workloadState(fast));
+  const storedState=await store.read(scope);
+  assert.equal(storedState.comparison.basisId,fast.capacityHistory[1].basisId);
+  const reopened=readLocalIndexWorkload({...input,storedState,unknownSpeedPolicy:{mode:"fast",customFastRatioBps:null}});
+  assert.equal(reopened.comparison.expectedPp,fast.comparison.expectedPp);
+});
+
+test("legacy SSH receipts cannot qualify overview quota in either raw or bucket reads", t=>{
   const w=createWorkspace({files:1,events:1});t.after(()=>w.cleanup());
   const indexFile=join(w.state,"verified-ssh-workload.sqlite");
   writeUsageStore(indexFile,[{observedAtMs:at+11*M}],
@@ -61,11 +95,10 @@ test("overview quota comparison uses verified SSH facts in both raw and bucket r
     const update=db.prepare("UPDATE projection_watermark SET status=? WHERE projection_name='workload_bucket'");
     for(const status of ["pending","ready"]){
       update.run(status);
-      assert.ok(readLocalIndexWorkload(input).comparison.expectedPp>0);
+      assert.equal(readLocalIndexWorkload(input).comparison.expectedPp,null);
     }
     db.exec("UPDATE account_scope SET reason=NULL WHERE reason='ssh_weekly_match'");
     assert.equal(readLocalIndexWorkload(input).comparison.expectedPp,null);
-    assert.ok(readLocalIndexWorkload({...input,sharedSshQuota:true}).comparison.expectedPp>0);
   }finally{db.close();}
 });
 

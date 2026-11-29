@@ -13,6 +13,7 @@ import { createWorkspace } from "./helpers/local-index-facts.js";
 import { createLocalCollectorRefreshRunner } from "../src/local-companion-refresh.js";
 import { readLocalCollectorAccountingReuse } from "../src/local-collector-state.js";
 import { captureRuntimeModelEvidence } from "../src/local-index-runtime-model-evidence.js";
+import { openLocalIndexStore } from "../src/local-index-store.js";
 
 const NOW = Date.parse("2026-09-01T01:00:00.000Z");
 
@@ -37,7 +38,7 @@ test("process-local semantic reuse recomposes metadata and preserves the evaluat
   const onReuseDiagnostic = value => reasons.push(value);
   const before = await reuse.readProof({ generation: firstGeneration });
   assert.ok(before);
-  const rangeReader = new DatabaseSync(indexFile, { readOnly: true });
+  const rangeReader = openLocalIndexStore(indexFile, { readOnly: true });
   try {
     assert.deepEqual({ ...before.usageRange }, { ...rangeReader.prepare(
       "SELECT MIN(observed_at_ms) AS first,MAX(observed_at_ms) AS last FROM usage_event").get() });
@@ -152,7 +153,7 @@ test("runtime capture during accounting preserves the proof and the next refresh
   const stateFile = join(workspace.state, "collector.sqlite");
   await refreshLocalIndex({ codexHome: workspace.codexHome, indexFile,
     secretFile: workspace.secretFile, workerCount: 1 });
-  const index = new DatabaseSync(indexFile, { readOnly: true });
+  const index = openLocalIndexStore(indexFile, { readOnly: true });
   let sessions;
   try { sessions = index.prepare("SELECT session_uuid FROM session").all(); }
   finally { index.close(); }
@@ -405,7 +406,7 @@ test("cold time-projection failure preserves durable history and never falls thr
   t.after(() => workspace.cleanup());
   const indexFile = join(workspace.state, "index.sqlite"), stateFile = join(workspace.state, "collector.sqlite");
   await refreshLocalIndex({ codexHome: workspace.codexHome, indexFile, secretFile: workspace.secretFile, workerCount: 1 });
-  const db = new DatabaseSync(indexFile, { readOnly: true });
+  const db = openLocalIndexStore(indexFile, { readOnly: true });
   let ids; try { ids = db.prepare("SELECT session_uuid FROM session").all(); } finally { db.close(); }
   const metadata = new DatabaseSync(sourceFixtureFile(join(workspace.codexHome, "state_5.sqlite")));
   try {
@@ -444,7 +445,7 @@ test("cold runner updates time projections without rebuilding and leaves another
   t.after(() => workspace.cleanup());
   const indexFile = join(workspace.state, "index.sqlite"), stateFile = join(workspace.state, "collector.sqlite");
   await refreshLocalIndex({ codexHome: workspace.codexHome, indexFile, secretFile: workspace.secretFile, workerCount: 1 });
-  const db = new DatabaseSync(indexFile, { readOnly: true });
+  const db = openLocalIndexStore(indexFile, { readOnly: true });
   let ids; try { ids = db.prepare("SELECT session_uuid FROM session").all(); } finally { db.close(); }
   const metadata = new DatabaseSync(sourceFixtureFile(join(workspace.codexHome, "state_5.sqlite")));
   try {

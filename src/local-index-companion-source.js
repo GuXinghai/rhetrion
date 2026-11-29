@@ -11,10 +11,10 @@ import {
 } from "./local-index-report.js";
 import {
   LOCAL_INDEX_PARSER_VERSION,
-  LOCAL_INDEX_STORE_USER_VERSION,
   openLocalIndexStore,
   readCalculationRevision,
   readCommitSeq,
+  readLocalIndexUserVersion,
   withReadSnapshot,
 } from "./local-index-store.js";
 import { readLocalIndexWorkUsage } from "./local-index-work-usage.js";
@@ -32,6 +32,7 @@ import { LOCAL_UNIFIED_INDEX_PARSER_VERSION } from "./codex-usage-vocabulary.js"
 const PROJECTION_MODES = new Set(["full", "deferred"]);
 const QUARANTINED_BLOCK_REASON = "codex_rollout_sources_quarantined";
 const TOOL_BLOCK_REASON = "tool_provenance_incomplete";
+const SCAN_BLOCK_REASON = "local_index_source_scan_pending";
 
 function unavailable(status, errorCode = null) {
   return {
@@ -94,14 +95,15 @@ function issueCounts(database) {
 // committed snapshot alone. The report clock changes the usage count (events
 // past the future cutoff), and two readers at different clocks must still
 // agree on the generation, so no clock-dependent count is part of it.
-function generationIdentity(commitSeq, coverage, toolsComplete) {
+function generationIdentity(database, commitSeq, coverage, toolsComplete) {
   const skipped = coverage.skippedSourceCount > 0;
-  const status = skipped || !toolsComplete ? "partial" : "complete";
+  const pending = coverage.pendingLocalSourceCount > 0;
+  const status = skipped || pending || !toolsComplete ? "partial" : "complete";
   const blockReason = skipped
     ? QUARANTINED_BLOCK_REASON
-    : toolsComplete ? null : TOOL_BLOCK_REASON;
+    : pending ? SCAN_BLOCK_REASON : toolsComplete ? null : TOOL_BLOCK_REASON;
   const material = [
-    commitSeq, LOCAL_INDEX_PARSER_VERSION, LOCAL_INDEX_STORE_USER_VERSION,
+    commitSeq, LOCAL_INDEX_PARSER_VERSION, readLocalIndexUserVersion(database),
     coverage.discoveredSourceCount, coverage.indexedSourceCount, coverage.skippedSourceCount,
     status, blockReason ?? "",
   ].join("\u001f");
@@ -116,7 +118,8 @@ function generationIdentity(commitSeq, coverage, toolsComplete) {
 export function describeLocalIndexGeneration(database, report, commitSeq) {
   if (!Number.isSafeInteger(commitSeq) || commitSeq < 1) return null;
   const toolsComplete = report.toolCoverageStatus === "complete";
-  const { status, blockReason, fingerprint } = generationIdentity(commitSeq, report, toolsComplete);
+  const scannedLocalSources = !(report.pendingLocalSourceCount > 0);
+  const { status, blockReason, fingerprint } = generationIdentity(database, commitSeq, report, toolsComplete);
   const committedAtMs = Number(database.prepare(
     "SELECT MAX(committed_at_ms) AS at FROM commit_log WHERE seq <= ?",
   ).get(commitSeq)?.at ?? 0);
@@ -126,7 +129,7 @@ export function describeLocalIndexGeneration(database, report, commitSeq) {
     fingerprint,
     status,
     blockReason,
-    schemaVersion: String(LOCAL_INDEX_STORE_USER_VERSION),
+    schemaVersion: String(readLocalIndexUserVersion(database)),
     parserVersion: LOCAL_INDEX_PARSER_VERSION,
     contractVersion: null,
     startedAtMs: committedAtMs,
@@ -147,9 +150,9 @@ export function describeLocalIndexGeneration(database, report, commitSeq) {
     // is no separate publication step that could leave them unattested.
     discoveryComplete: true,
     diagnosticsComplete: true,
-    usageProvenanceComplete: true,
+    usageProvenanceComplete: scannedLocalSources,
     sourceOrderComplete: true,
-    quotaProvenanceComplete: true,
+    quotaProvenanceComplete: scannedLocalSources,
     toolFacts: report.tools.total,
     toolFactFingerprint: null,
     toolProvenanceComplete: toolsComplete,
@@ -178,7 +181,7 @@ export function readLocalIndexGenerationIdentity({ indexFile } = {}) {
     return withReadSnapshot(database, ({ commitSeq }) => {
       if (!Number.isSafeInteger(commitSeq) || commitSeq < 1) return null;
       const identity = generationIdentity(
-        commitSeq, readLocalIndexCoverage(database), localIndexToolProvenanceComplete(database),
+        database, commitSeq, readLocalIndexCoverage(database), localIndexToolProvenanceComplete(database),
       );
       return { id: commitSeq, fingerprint: identity.fingerprint, calculationRevision: readCalculationRevision(database) };
     });
@@ -235,7 +238,7 @@ export function readLocalIndexPublication(database) {
   const identity = withReadSnapshot(database, ({ commitSeq }) => {
     if (!Number.isSafeInteger(commitSeq) || commitSeq < 1) return null;
     return generationIdentity(
-      commitSeq, readLocalIndexCoverage(database), localIndexToolProvenanceComplete(database),
+      database, commitSeq, readLocalIndexCoverage(database), localIndexToolProvenanceComplete(database),
     );
   });
   if (identity === null) {
@@ -272,7 +275,7 @@ export function readLocalIndexProjectionValidUntil({
   try {
     return withReadSnapshot(database, ({ commitSeq }) => {
       const identity = generationIdentity(
-        commitSeq, readLocalIndexCoverage(database), localIndexToolProvenanceComplete(database),
+        database, commitSeq, readLocalIndexCoverage(database), localIndexToolProvenanceComplete(database),
       );
       if (commitSeq < 1 || identity.fingerprint !== generationFingerprint) return nowMs;
       return readLocalIndexReportValidUntil(database, { nowMs });
@@ -390,8 +393,8 @@ function readSnapshot({ database, nowMs, baselines, signal, size, timing }) {
   }));
   signal?.throwIfAborted();
   if (generation === null) return unavailable("missing");
-  const { commitSeq, buildInProgress, expandedBuckets, readWallMs, ...projection } = report;
-  void commitSeq; void expandedBuckets;
+  const { commitSeq, buildInProgress, expandedBuckets, pendingLocalSourceCount, readWallMs, ...projection } = report;
+  void commitSeq; void expandedBuckets; void pendingLocalSourceCount;
   return {
     ...projection,
     generatedAt: generation.completedAtMs === 0 ? null : new Date(generation.completedAtMs).toISOString(),

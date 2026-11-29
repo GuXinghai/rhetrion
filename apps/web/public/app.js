@@ -1324,13 +1324,15 @@ function historyRefreshFailureMessage(refresh) {
 function refreshResultReceipt(refresh) {
   if (!refresh || typeof refresh !== "object") return null;
   const quota = refresh.result?.quotaRefresh;
-  if (!quota && refresh.status !== "degraded") return null;
+  const sshStatus = refresh.result?.unifiedIndex?.sshCoverage?.status;
+  if (!quota && !sshStatus && refresh.status !== "degraded") return null;
   return JSON.stringify({
     refreshId: typeof refresh.refreshId === "string" ? refresh.refreshId : null,
     status: refresh.status ?? null,
     errorCode: typeof refresh.errorCode === "string" ? refresh.errorCode : null,
     failureCode: typeof refresh.failureCode === "string" ? refresh.failureCode : null,
     quotaRefresh: quota ?? null,
+    sshStatus: sshStatus ?? null,
   });
 }
 
@@ -1349,6 +1351,9 @@ function publishRefreshResultNotice(refresh) {
   const receipt = refreshResultReceipt(refresh);
   if (receipt !== null && receipt === lastRefreshResultReceipt) return;
   if (receipt !== null) lastRefreshResultReceipt = receipt;
+  const sshStatus = refresh.result?.unifiedIndex?.sshCoverage?.status;
+  const sshCopyKey = sshStatus === "partial" ? "refresh.ssh.partialCopy"
+    : sshStatus === "configuration_invalid" ? "refresh.ssh.invalidCopy" : null;
 
   if (refresh.status === "degraded") {
     const unifiedIndex = refresh.result?.unifiedIndex ?? null;
@@ -1387,7 +1392,7 @@ function publishRefreshResultNotice(refresh) {
         : disposition === "no-new"
           ? t("refresh.quota.noNewCopy")
           : "";
-      return [degradedCopy, quotaCopy].filter(Boolean).join(" ");
+      return [degradedCopy, quotaCopy, sshCopyKey ? t(sshCopyKey) : ""].filter(Boolean).join(" ");
     };
     refreshResultNotice = {
       titleKey: usageFailed
@@ -1419,11 +1424,21 @@ function publishRefreshResultNotice(refresh) {
         copyKey: "refresh.quota.noNewCopy",
         kind: "info",
       };
+    if (sshCopyKey !== null) {
+      const { copyKey, copyValues } = refreshResultNotice;
+      refreshResultNotice.copyFn = () => `${t(copyKey, copyValues ?? {})} ${t(sshCopyKey)}`;
+    }
     showConnectionNotice(refreshResultNotice);
     return;
   }
 
-  if (disposition === "written" && refreshResultNotice !== null) {
+  if (sshCopyKey !== null) {
+    refreshResultNotice = { titleKey: "refresh.ssh.title", copyKey: sshCopyKey, kind: "warning" };
+    showConnectionNotice(refreshResultNotice);
+    return;
+  }
+  if ((disposition === "written" || sshStatus === "no_reported_gap"
+      && refreshResultNotice?.titleKey === "refresh.ssh.title") && refreshResultNotice !== null) {
     refreshResultNotice = null;
     renderCurrentObservationConnectionState();
   }

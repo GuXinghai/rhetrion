@@ -20,6 +20,24 @@ export function speedApiPrice(event, components, standardPrice, declaredMode = "
 
 }
 
+// A global configuration reading can request a mode that Codex does not apply
+// to the selected model. Terra has no Codex Ultrafast tier. Keep the event
+// unobserved and use the weekly comparison's existing Standard estimate.
+export function weeklyApiUsagePrice(event) {
+  const declaredSpeed = event.model === "gpt-6.1-terra" && event.declaredSpeed === "ultrafast"
+    ? "unknown" : event.declaredSpeed;
+  const unknownSpeed = event.speed === "unknown" && declaredSpeed === "unknown";
+  const price = speedApiPrice(event.speedPricingEvent, event.speedPricingComponents, event.priced,
+    declaredSpeed === "unknown" ? "standard" : declaredSpeed, event.speedPricer);
+  return {
+    apiUsd: price.totalUsd,
+    apiCoverage: price.coverageStatus,
+    priceCardIds: price.selectedPriceCardIds ?? [],
+    unknownSpeed,
+    ultrafast: event.speed === "ultrafast" || (event.speed === "unknown" && declaredSpeed === "ultrafast"),
+  };
+}
+
 const sums = new WeakMap();
 export function addSpeedApiCost(target, components, priced, weight = 1) {
   let state = sums.get(target);

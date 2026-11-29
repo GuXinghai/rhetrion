@@ -66,6 +66,7 @@ export {
 } from "./windows-filesystem.js";
 export {
   acquireProtectedSqliteFiles,
+  acquireProtectedWalSqlite,
   configureGuardedSqliteConnection,
   prepareProtectedSqliteDatabaseFile,
 } from "./windows-protected-sqlite.js";

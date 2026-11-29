@@ -59,9 +59,9 @@ test("discovery and stat-only polling use the existing host key without transpor
 });
 
 test("an append requests the committed byte and accepts only bounded response evidence", async () => {
-  const row = { responseKey, threadKey: "c".repeat(64), at: 1780000000000, end: after.size, tokens, evidence };
+  const row = { responseKey, threadKey: "c".repeat(64), turnKey: "e".repeat(64), at: 1780000000000, end: after.size, tokens, evidence };
   const page = { status: "page", stat: after, offset: after.size, anchor: "f".repeat(64),
-    bytesRead: 200, verificationBytes: 4096, rows: [row], deferred: false, carry,
+    bytesRead: 200, verificationBytes: 10096, rows: [row], quota: [], deferred: false, carry, prefixDigest: "8".repeat(64), rejectedUsage: 0,
     work: [{ taskKey: "d".repeat(64), kind: "complete", at: row.at, end: 6100, durationMs: 1200 }] };
   const { reader, calls } = harness(() => page);
   assert.deepEqual(await reader.read({ key: sourceKey, offset: before.size, previous: before, anchor: "b".repeat(64) }), page);
@@ -74,7 +74,7 @@ test("an append requests the committed byte and accepts only bounded response ev
 
 test("work replay is limited to the committed prefix and admits no response receipts", async () => {
   const page = { status: "page", stat: after, offset: before.size, anchor: "f".repeat(64),
-    bytesRead: before.size, verificationBytes: 0, rows: [], deferred: false, carry,
+    bytesRead: before.size, verificationBytes: 10096, rows: [], quota: [], deferred: false, carry, prefixDigest: "8".repeat(64), rejectedUsage: 0,
     work: [{ taskKey: "d".repeat(64), kind: "start", at: 1, end: 400, durationMs: null }] };
   const { reader, calls } = harness(() => page);
   const cursor = { key: sourceKey, previous: before, workThrough: before.size, workAnchor: "f".repeat(64) };
@@ -111,7 +111,7 @@ test("bad projections fail closed and omit unexpected payload fields", async () 
       verificationBytes: 4096, deferred: true, carry, rows: [
         { responseKey, threadKey: "c".repeat(64), at: 1780000000000, end: 6100,
           tokens: { ...tokens, output_tokens: -1 }, evidence },
-      ] },
+      ], prefixDigest: "8".repeat(64), rejectedUsage: 0, work: [] },
     { status: "page", cwd: "synthetic private field", rows: [] },
   ];
   for (const reply of invalid) {

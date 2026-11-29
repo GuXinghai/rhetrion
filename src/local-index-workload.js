@@ -1,6 +1,6 @@
 import { analyzeWorkload, normalizeQuotaResetEvent, WORKLOAD_POLICY } from "@app-usagemonitor/quota-analysis";
 import { quotaWeightedApiPriceEquivalent } from "@app-usagemonitor/accounting";
-import { openLocalIndexStore, withReadSnapshot } from "./local-index-store.js";
+import { localIndexSshSourceExpression, openLocalIndexStore, withReadSnapshot } from "./local-index-store.js";
 import { committedPredicate, rollupBasisCurrent, storedContextStarts } from "./local-index-rollup.js";
 import { readWorkProjectionStatuses } from "./local-index-work-projection-backfill.js";
 import { quotaWindowProjection, usageProjection } from "./local-companion-usage-model.js";
@@ -12,10 +12,14 @@ import { declaredSpeedModeAt } from "./codex-speed-baseline.js";
 import { readRuntimeModelEvidenceStatus } from './local-index-runtime-model-evidence.js';
 import { localCollectorQuotaRecordScopeToken } from './local-collector-projection.js';
 import { createLocalRefreshTimer } from "./local-refresh-timing.js";
-import { declaredSharedSshQuota, SSH_ROLLOUT_SOURCE_PREFIX } from "./local-index-ssh-identity.js";
+import { codexPrimaryAllowanceBasis } from "./codex-primary-allowance-basis.js";
+import { DEFAULT_UNKNOWN_SPEED_POLICY, mixUnknownSpeedUsd, unknownSpeedScenario } from "./unknown-speed-policy.js";
+import { createSshQuotaAdmission } from "./local-index-ssh-identity.js";
 
 // Identity is private transport metadata, never part of the evidence DTO.
 const quotaContexts=new WeakMap();
+const workloadBases = new WeakMap();
+const standardBasisId = codexPrimaryAllowanceBasis("unresolved_as_standard").basisId;
 
 const STATE_SCHEMA="overview-workload-state-v3";
 const BUCKET_MS=5*60_000;
@@ -97,6 +101,20 @@ export async function readWorkloadQuotaEvidence({stateFile,fromMs,nowMs,historyF
   quotaContexts.set(evidence,{historyQuota,scopedResetEvents,comparisonQuota,lastIdentity});
   return evidence;
 }
+
+/** Only direct scoped collector observations can support SSH owner claims. */
+export async function readSshQuotaLocalHistory({ stateFile, bindings, nowMs, signal }) {
+  if (!bindings?.length || typeof stateFile !== "string") return {};
+  const fromMs = Math.max(0, Math.min(nowMs, ...bindings.map(row => row.fromMs)) - 7 * 86_400_000);
+  try {
+    const receipt = await readWorkloadQuotaEvidence({ stateFile, fromMs, nowMs, signal });
+    const { historyQuota, lastIdentity } = quotaContexts.get(receipt);
+    return { history: historyQuota, accountScopeToken: lastIdentity };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return {};
+  }
+}
 function validBaseline(b){return b===null||b&&Object.keys(b).length===5
   &&["atMs","usedPercent","resetAtMs","planType","limitId"].every(k=>Object.hasOwn(b,k))
   &&Number.isSafeInteger(b.atMs)&&b.atMs>=0&&Number.isSafeInteger(b.resetAtMs)&&b.resetAtMs>=0
@@ -105,13 +123,17 @@ function validBaseline(b){return b===null||b&&Object.keys(b).length===5
 const validState=validateWorkloadAccountState;
 export function workloadState(result){return{schemaVersion:STATE_SCHEMA,
   comparison:{startedAtMs:result.comparison.startedAtMs,capacityUsd:result.comparison.capacityUsd,
-    planType:result.comparison.planType,baseline:result.comparison.baseline},capacityHistory:result.capacityHistory};}
+    planType:result.comparison.planType,baseline:result.comparison.baseline,
+    ...(workloadBases.has(result) && workloadBases.get(result) !== standardBasisId
+      ? { basisId: workloadBases.get(result) } : {})},capacityHistory:result.capacityHistory};}
 
 /** Own the workload read/compute/persist lifecycle independently of dashboard assembly. */
 export async function buildLocalIndexWorkloadProjection({
   indexFile, stateFile, nowMs, accountScopeToken, previousAccountScopeToken = null,
   previous = null, liveSinceMs = nowMs, sourceFresh = false,
   quotaWindows = [], capacity = null, declaredSpeedBaselines = [],
+  unknownSpeedPolicy = DEFAULT_UNKNOWN_SPEED_POLICY,
+  sshQuotaBindings = null,
   errors = [], signal = null, onTiming = null, monotonicClock = undefined,
 } = {}, {
   store = createWorkloadAccountStateStore(indexFile),
@@ -137,7 +159,7 @@ export async function buildLocalIndexWorkloadProjection({
   }
   const workload = timing.measureSync("snapshot_workload", () => readWorkload({
     indexFile, nowMs, signal, quotaEvidence, accountScopeToken, previousAccountScopeToken,
-    storedState, declaredSpeedBaselines, quotaWindows, capacity, previous, liveSinceMs, sourceFresh,
+    storedState, declaredSpeedBaselines, quotaWindows, capacity, previous, liveSinceMs, sourceFresh, unknownSpeedPolicy, sshQuotaBindings,
   }));
   if (sourceFresh && ["available", "partial"].includes(workload.status)) {
     try { await store.write(accountScopeToken, workloadState(workload)); }
@@ -237,12 +259,19 @@ function completeWorkAncestry(database, rows, ancestors, beforeMs) {
 export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], capacity = null,
   previous = null, storedState = null, liveSinceMs = nowMs, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone,
   sourceFresh = false, declaredSpeedBaselines = [], quotaEvidence = null, signal = null,
-  accountScopeToken = undefined, previousAccountScopeToken = null,
-  sharedSshQuota = declaredSharedSshQuota() } = {}) {
+  unknownSpeedPolicy = DEFAULT_UNKNOWN_SPEED_POLICY,
+  sshQuotaBindings = null,
+  accountScopeToken = undefined, previousAccountScopeToken = null } = {}) {
   let database,stage="index";
   const scoped=accountScopeToken!==undefined;
   const knownScope=typeof accountScopeToken==='string'&&/^[a-f0-9]{64}$/u.test(accountScopeToken);
   const context=quotaContexts.get(quotaEvidence);
+  const basisId = codexPrimaryAllowanceBasis(unknownSpeedScenario(unknownSpeedPolicy), unknownSpeedPolicy).basisId;
+  if (previous && (workloadBases.get(previous) ?? previous.comparison?.basisId ?? standardBasisId) !== basisId) {
+    // Retained capacity evidence is independent of the selected comparison.
+    if (storedState === null && !scoped) storedState = previous;
+    previous = null;
+  }
   // An unknown or different account cannot inherit a last-good comparison.
   if(scoped&&(!knownScope||previousAccountScopeToken!==accountScopeToken))previous=null;
   const liveQuota=liveWeeklyQuota(quotaWindows);
@@ -315,25 +344,28 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
           kind:e.kind,atMs:e.observed_at_ms,durationMs:e.duration_ms,ancestors:ancestors.get(String(e.session_id))??[]}));
 
       const pricer=createAccountingPricer();
-      const sshSessions = new Set(database.prepare("SELECT DISTINCT session_id FROM source WHERE path GLOB ? AND session_id IS NOT NULL")
-        .all(SSH_ROLLOUT_SOURCE_PREFIX + "*").map(row => String(row.session_id)));
-      const linkedSshScopes = new Set(database.prepare(
-        "SELECT id FROM account_scope WHERE status='available' AND reason='ssh_weekly_match' AND scope_local IS NOT NULL")
-        .all().map(row => Number(row.id)));
+      const sshSessions = new Set(database.prepare(`SELECT DISTINCT session_id FROM source s
+        WHERE ${localIndexSshSourceExpression(database)} AND session_id IS NOT NULL`)
+        .all().map(row => String(row.session_id)));
+      const admitSsh = createSshQuotaAdmission(database, { bindings: sshQuotaBindings,
+        history: context?.historyQuota, accountScopeToken: knownScope && context?.lastIdentity === accountScopeToken ? accountScopeToken : null });
       const usage=[],pricingRecords=[];let pricingIssueCount=0,usageRows=0;
-      const pushPriced=(record,atMs,session,accountScope,weight=1)=>{
+      const pushPriced=(record,atMs,session,weight=1,quotaAdmitted=false)=>{
         const ssh = sshSessions.has(session);
-        const quotaUnattributed = ssh && !sharedSshQuota && !linkedSshScopes.has(accountScope);
         const declaredSpeed = ssh ? "unknown" : declaredSpeedModeAt(declaredSpeedBaselines,atMs) ?? "unknown";
         const p=usageProjection(record,declaredSpeed,pricer);
         if(!p || p.isSpark)return;
         const speed=["standard","fast","ultrafast"].includes(p.speed)?p.speed
-          :["standard","fast","ultrafast"].includes(p.declaredSpeed)?p.declaredSpeed:"standard";
-        const weighted=quotaWeightedApiPriceEquivalent({apiPriceEquivalentUsd:p.apiPriceEquivalentUsd,
-          model:p.model,mode:speed,eventTime:record.observedAt,standardPriceCardIds:p.priceCardIds,
-          totalInputContextTokens:record.totalInputContextTokens});
-        const priced=p.pricingCoverageStatus==="fully_priced"&&Number.isFinite(weighted.usd);
-        usage.push({atMs,session,usd:weighted.usd,priced,quotaUnattributed});
+          :["standard","fast","ultrafast"].includes(p.declaredSpeed)?p.declaredSpeed:null;
+        const weightedUsd = mode => quotaWeightedApiPriceEquivalent({
+          apiPriceEquivalentUsd:p.apiPriceEquivalentUsd, model:p.model, mode,
+          eventTime:record.observedAt, standardPriceCardIds:p.priceCardIds,
+          totalInputContextTokens:record.totalInputContextTokens,
+        }).usd;
+        const usd = speed !== null ? weightedUsd(speed)
+          : mixUnknownSpeedUsd(weightedUsd("standard"), weightedUsd("fast"), unknownSpeedPolicy);
+        const priced=p.pricingCoverageStatus==="fully_priced"&&Number.isFinite(usd);
+        usage.push({atMs,session,usd,priced,quotaUnattributed:ssh && !quotaAdmitted});
         if(!priced&&atMs>=from){pricingIssueCount+=weight;if(pricingRecords.length<2000){
           const c=record.components;
           pricingRecords.push({at:record.observedAt,
@@ -353,11 +385,12 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
             input_cache_read_tokens:r.tokens_in_cache_read,input_cache_write_tokens:r.tokens_in_cache_write,
             output_text_tokens:r.tokens_out_text,output_reasoning_tokens:r.tokens_out_reasoning,output_combined_tokens:r.tokens_out_combined},
           tierSemantics:{codexSpeedMode:r.codex_speed_mode,apiServiceTier:r.api_service_tier}},
-        r.observed_at_ms,String(r.session_id),Number(r.account_scope_id),1);
+        r.observed_at_ms,String(r.session_id),1,
+        sshSessions.has(String(r.session_id)) && admitSsh(r.source_id,r.source_offset,r.observed_at_ms) !== null);
       };
       const bucketProjectionReady=readWorkProjectionStatuses(database).workload_bucket?.status==="ready"
         &&rollupBasisCurrent(database);
-      if(!bucketProjectionReady){
+      if(!bucketProjectionReady || sshQuotaBindings?.length && sshSessions.size){
         // The statement is half-open; the reader's window includes nowMs.
         for(const r of rawUsageStmt.iterate(evidenceFrom,nowMs+1))addRawUsage(r);
       }else{
@@ -379,6 +412,16 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
           .all(bucketOf(evidenceFrom),nowMs).map((row)=>Number(row.at)));
         for(const e of events){addBoundary(e.atMs);if(Number.isFinite(e.durationMs))addBoundary(e.atMs-e.durationMs);}
         for(const q of quotaRows){addBoundary(q.observed_at_ms);addBoundary(q.resets_at_ms);}
+        // At a flat balance the analyzer keeps the first reading as its
+        // anchor. Only change anchors need to expand collector-era buckets.
+        if(scoped){
+          let prior;
+          for(const q of quota){
+            if(!prior||q.usedPercent!==prior.usedPercent||q.accountKey!==prior.accountKey
+              ||q.planType!==prior.planType||q.resetAtMs!==prior.resetAtMs||q.atMs===prior.atMs) addBoundary(q.atMs);
+            prior=q;
+          }
+        }
         if(current){addBoundary(Date.parse(current.observedAt));addBoundary(Date.parse(current.resetAt??current.resetsAt));}
         for(const baseline of declaredSpeedBaselines){addBoundary(Date.parse(baseline.firstSeenAt));addBoundary(Date.parse(baseline.lastSeenAt));}
         const dateFormatter=new Intl.DateTimeFormat("en-CA",{timeZone,year:"numeric",month:"2-digit",day:"2-digit"});
@@ -406,7 +449,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
           pushPriced({observedAt:new Date(atMs).toISOString(),model:b.model_name,
             totalInputContextTokens:classIndex<0?null:classIndex===0?0:starts[classIndex-1],
             components:componentsOf(b),tierSemantics:{codexSpeedMode:b.codex_speed_mode,apiServiceTier:b.api_service_tier}},
-          atMs,String(b.session_id),Number(b.account_scope_id),Number(b.events));
+          atMs,String(b.session_id),Number(b.events));
         }
         for(const start of rawBuckets){
           // Half-open: an event on the next bucket's start belongs to exactly
@@ -427,8 +470,8 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
       // A display plan/window selects calculation inputs, not retained evidence.
       const retainedHistory=previousState?.capacityHistory?.filter((c)=>
         validState({schemaVersion:STATE_SCHEMA,comparison:{startedAtMs:0,capacityUsd:null,planType:null,baseline:null},capacityHistory:[c]}))??[];
-      const history=retainedHistory.filter(c=>c.planType===plan);
-      if(selected && Number.isFinite(selected.medianCapacityUsd)) {
+      const history=retainedHistory.filter(c=>c.planType===plan && c.basisId === basisId);
+      if(selected?.basisId === basisId && Number.isFinite(selected.medianCapacityUsd)) {
         const last=history.at(-1);
         if(!last||last.usd!==selected.medianCapacityUsd||last.version!==selected.cohortId){
           const entry={usd:selected.medianCapacityUsd,availableAtMs:Math.min(nowMs,Date.parse(capacity.computedAt)||nowMs),planType:plan,version:selected.cohortId,basisId:selected.basisId};
@@ -443,7 +486,9 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
       const cap=validHistory.at(-1)??null;
       // Scoped comparisons replay the retained current epoch. The old saved
       // baseline has no durable observation order and cannot prove its epoch.
-      const previousComparison=scoped?null:previousState?.comparison;
+      const savedComparison = previousState?.comparison;
+      const previousBasis = workloadBases.get(previousState) ?? savedComparison?.basisId ?? standardBasisId;
+      const previousComparison=scoped || previousBasis !== basisId ? null : savedComparison;
       const comparisonCapacityUsd=previousComparison?.startedAtMs===comparisonFrom&&previousComparison.planType===plan
         ?previousComparison.capacityUsd:null;
       const savedBaseline=previousComparison?.startedAtMs===comparisonFrom&&previousComparison.planType===plan
@@ -531,6 +576,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
       if(malformed>0){state.errors.push({code:"work_record_unsupported",stage:"work",count:malformed});state.status="partial";}
       state.sourceGeneration=commitSeq;
       state.capacityHistory=retainedHistory;
+      workloadBases.set(state, basisId);
       return state;
     });
   } catch(error) {
@@ -540,6 +586,7 @@ export function readLocalIndexWorkload({ indexFile, nowMs, quotaWindows = [], ca
     if(newest&&(!previous?.allowance?.observedAt||newest.atMs>Date.parse(previous.allowance.observedAt))) {
       value.allowance={...value.allowance,remainingPercent:100-newest.usedPercent,observedAt:new Date(newest.atMs).toISOString()};
     }
+    workloadBases.set(value, basisId);
     return value;
   }
   finally { database?.close(); }

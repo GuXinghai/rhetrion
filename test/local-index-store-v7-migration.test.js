@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { refreshLocalIndex } from '../src/local-index-refresh.js';
 import { createWindowsFilesystemAdapter } from '../src/platform/index.js';
-import { createLocalIndexWriter, loadCatalog, LOCAL_INDEX_PARSER_VERSION, LOCAL_INDEX_STORE_USER_VERSION, openLocalIndexStore, openLocalIndexEvidenceStore, readLocalIndexIdentityBeforeMigration } from '../src/local-index-store.js';
+import { createLocalIndexWriter, loadCatalog, LOCAL_INDEX_PARSER_VERSION, LOCAL_INDEX_STORE_USER_VERSION,
+  LOCAL_INDEX_TYPED_SOURCE_USER_VERSION, LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION,
+  openLocalIndexStore, openLocalIndexEvidenceStore,
+  readLocalIndexIdentityBeforeMigration, setLocalIndexSshOrigin } from '../src/local-index-store.js';
 
 function fixture() {
   const root = resolve('.release-build', `local-index-schema11-${randomUUID()}`);
@@ -32,10 +36,83 @@ function seed(file) {
   db.close();
 }
 function durableRows(file) {
+  const native = createWindowsFilesystemAdapter();
+  for (const suffix of ['-wal', '-shm']) {
+    if (!existsSync(file + suffix)) native.createFile(file + suffix, Buffer.alloc(0));
+  }
   const db = new DatabaseSync(file, { readOnly: true });
   try { return { events: db.prepare('SELECT * FROM usage_event').all(), sources: db.prepare('SELECT * FROM source').all(), diagnostics: db.prepare('SELECT * FROM source_diagnostic').all(), sequence: db.prepare('SELECT * FROM store_state').all(), schema: db.prepare("SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all() }; }
   finally { db.close(); }
 }
+
+test('Windows rejects broad index and WAL sidecar ACLs and replays a protected interrupted write', t => {
+  const workspace = fixture();
+  t.after(() => workspace.cleanup());
+  seed(workspace.file);
+  const native = createWindowsFilesystemAdapter();
+  const read = () => {
+    const database = openLocalIndexStore(workspace.file, { readOnly: true });
+    try { return database.prepare("SELECT COUNT(*) AS n FROM usage_event").get().n; }
+    finally { database.close(); }
+  };
+  const crash = () => {
+    const modulePath = new URL('../src/local-index-store.js', import.meta.url).href;
+    const script = `import { openLocalIndexStore } from ${JSON.stringify(modulePath)};
+      const db = openLocalIndexStore(process.argv[1]);
+      db.exec("PRAGMA wal_autocheckpoint=0; BEGIN; CREATE TABLE synthetic_wal_receipt(n); INSERT INTO synthetic_wal_receipt VALUES(5); COMMIT");
+      process.exit(0);`;
+    assert.equal(spawnSync(process.execPath, ['--input-type=module', '--eval', script, workspace.file],
+      { timeout: 15_000 }).status, 0);
+  };
+  const permissions = (file, action) => {
+    assert.equal(spawnSync('icacls.exe', [file, action, action === '/grant' ? '*S-1-1-0:(R)' : '*S-1-1-0'],
+      { timeout: 15_000 }).status, 0);
+  };
+  assert.equal(native.inspectPath(workspace.file).daclProtected, true);
+  assert.equal(read(), 1);
+  crash();
+  for (const file of [workspace.file, `${workspace.file}-wal`, `${workspace.file}-shm`]) {
+    assert.equal(native.inspectPath(file).daclProtected, true);
+    permissions(file, '/grant');
+    assert.throws(() => openLocalIndexStore(workspace.file, { readOnly: true }), { code: 'local_index_file_invalid' });
+    assert.throws(() => openLocalIndexStore(workspace.file), { code: 'local_index_file_invalid' });
+    permissions(file, '/remove:g');
+  }
+  const database = openLocalIndexStore(workspace.file);
+  try {
+    assert.equal(database.prepare('SELECT n FROM synthetic_wal_receipt').get().n, 5);
+    assert.equal(database.prepare('SELECT COUNT(*) AS n FROM usage_event').get().n, 1);
+  } finally { database.close(); }
+  assert.equal(read(), 1);
+});
+
+test('interrupted typed SSH schema publication rolls back and reopens with its prior facts', t => {
+  const workspace = fixture();
+  t.after(() => workspace.cleanup());
+  seed(workspace.file);
+  const saltFile = join(workspace.state, 'local-unified-index-device-salt-v1');
+  const salt = Buffer.alloc(32, 73);
+  createWindowsFilesystemAdapter().createFile(saltFile, salt);
+  const open = () => openLocalIndexStore(workspace.file);
+  const first = open();
+  const source = first.prepare('SELECT id,scanned_bytes FROM source').get();
+  first.exec('BEGIN IMMEDIATE');
+  setLocalIndexSshOrigin(first, source.id, Buffer.alloc(32, 53));
+  first.exec('ROLLBACK');
+  first.close();
+  const retried = open();
+  try {
+    assert.equal(retried.prepare('PRAGMA user_version').get().user_version, 11);
+    assert.equal(retried.prepare("SELECT 1 FROM sqlite_schema WHERE name='ssh_source_origin'").get(), undefined);
+    retried.exec('BEGIN IMMEDIATE');
+    setLocalIndexSshOrigin(retried, source.id, Buffer.alloc(32, 53));
+    retried.exec('COMMIT');
+    assert.equal(retried.prepare('PRAGMA user_version').get().user_version, LOCAL_INDEX_TYPED_SOURCE_USER_VERSION);
+    assert.deepEqual(retried.prepare('SELECT id,scanned_bytes FROM source').get(), source);
+    assert.equal(retried.prepare('SELECT COUNT(*) AS n FROM usage_event').get().n, 1);
+  } finally { retried.close(); }
+  assert.deepEqual(readFileSync(saltFile), salt);
+});
 
 // Ordinary runtime is current-only; the standalone converter owns old copies.
 function predecessor(file, version) {
@@ -95,7 +172,7 @@ test('future store rejects every reader and writer before journal-mode changes',
   const f = fixture();
   try {
     seed(f.file); const db = new DatabaseSync(f.file);
-    db.exec('PRAGMA journal_mode=DELETE; PRAGMA user_version=12'); db.close();
+    db.exec(`PRAGMA journal_mode=DELETE; PRAGMA user_version=${LOCAL_INDEX_TYPED_WORK_CONTEXT_USER_VERSION + 1}`); db.close();
     const before = readFileSync(f.file);
     for (const options of [{ readOnly: true }, {}, { create: true }]) assert.throws(() => openLocalIndexStore(f.file, options), { code: 'local_index_newer_version' });
     assert.throws(() => openLocalIndexEvidenceStore(f.file), { code: 'local_index_newer_version' });

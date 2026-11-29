@@ -152,14 +152,27 @@ test("the v2 work usage is one scope's snapshot of the window, and fails closed"
   const workspace = createWorkspace(CORPUS);
   try {
     const v2File = await buildV2(workspace);
-    const { readWorkUsage } = createLocalIndexUsageExplainerReaders();
+    const { readHealth, readWorkUsage } = createLocalIndexUsageExplainerReaders();
     const actual = await readWorkUsage({
       indexFile: v2File, secretFile: workspace.secretFile, codexHome: workspace.codexHome,
       fromMs: FROM_MS, toMs: TO_MS,
     });
     assert.equal(actual.status, "available");
+    assert.equal(actual.generation.fingerprint, readHealth({ indexFile: v2File }).generation.fingerprint);
     assert.ok(actual.cells.length > 0, "the window must carry work cells");
     assert.ok(Array.isArray(actual.scopes) && actual.scopes.length > 0);
+
+    const writer = openLocalIndexStore(v2File);
+    try {
+      const inFlight = readWorkUsage({
+        indexFile: v2File, secretFile: workspace.secretFile, codexHome: workspace.codexHome,
+        fromMs: FROM_MS, toMs: TO_MS,
+      });
+      writer.exec("UPDATE store_state SET calculation_revision=calculation_revision+1 WHERE id=1");
+      assert.deepEqual(await inFlight, { status: "unavailable" });
+    } finally {
+      writer.close();
+    }
 
     const missing = await readWorkUsage({
       indexFile: join(workspace.state, "absent.sqlite"), secretFile: workspace.secretFile,
@@ -202,6 +215,17 @@ test("the explainer options carry the v2 readers and the service reads the store
     });
     assert.equal(health.status, "available");
     assert.ok(!JSON.stringify(health).includes(workspace.root), "no private path in the result");
+
+    const models = await explainer.query({
+      schemaVersion: "local-usage-explainer-v1", plan: "model_effort_mix", period: "7d", limit: 5,
+    });
+    assert.equal(models.status, "available", models.errorCode);
+    assert.equal(models.coverage.publication.fingerprint, health.coverage.publication.fingerprint);
+    assert.ok(models.items[0]?.tokens > 0, "the window must contain recorded model usage");
+    const evidence = await explainer.evidence({
+      schemaVersion: "local-usage-explainer-v1", selector: models.items[0].selector,
+    });
+    assert.equal(evidence.status, "available", evidence.errorCode);
   } finally {
     workspace.cleanup();
   }

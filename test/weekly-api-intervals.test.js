@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { priceCodexUsageEvent } from '@app-usagemonitor/accounting';
 import { buildPlanAttributionIndex,planAttributionContextKey } from '@app-usagemonitor/quota-analysis';
 import { transitionResourceLimits } from '../src/accounting-calibration.js';
 import {buildWeeklyApiIntervals,validWeeklyApiIntervals} from '../src/weekly-api-intervals.js';
 import {buildCalibrationLayer,openLocalIndexCalibrationCorpus} from '../src/local-index-calibration.js';
 import {createLocalIndexWriter,openLocalIndexStore} from '../src/local-index-store.js';
+import {weeklyApiUsagePrice} from '../src/speed-api-cost.js';
 import {validateWeeklyApiIntervals,createWeeklyApiSmoother,intervalAt} from '../apps/web/public/weekly-api-intervals.js';
 import {createProtectedFixtureDirectory} from './helpers/windows-owner-only-fixture.js';
 
@@ -39,6 +41,7 @@ test('plateaus carry every exact event once; equal endpoints use (a,b] and money
  assert.equal(result.rows[0].weeklyUsd,60);assert.ok(validWeeklyApiIntervals(result));validateWeeklyApiIntervals(result);
  assert.equal(result.rows[0].segment,result.rows[1].segment);
 });
+
 test("cumulative usage that cannot be split invalidates every intersected quota interval", async () => {
   const cumulative = (end, actualStart, contextStart, cost = "9") => {
     const row = usage(end, cost);
@@ -176,6 +179,74 @@ test('intervals use exact speed-specific API prices, not a subscription quota mu
  const result=await build([[0,0],[10,1]],[unpriced,usage(6)]);
  assert.equal(result.rows[0].excludedReviewUsd,null);assert.ok(validWeeklyApiIntervals(result));validateWeeklyApiIntervals(result);
 });
+const recentOffset = (Date.parse('2026-11-27T00:00:00Z') - start) / minute;
+function pricedUsage(min, model, speed, { plan = 'plus', declaredSpeed = 'ultrafast' } = {}) {
+  const row = usage(recentOffset + min, '0', { model, speed, plan });
+  const components = { input_uncached_tokens: 1000, input_cache_read_tokens: 0,
+    input_cache_write_tokens: 0, output_combined_tokens: 0 };
+  const pricingEvent = { model, timestamp: row[0], totalInputContextTokens: 2000,
+    components, tierSemantics: { codexSpeedMode: speed } };
+  const priced = priceCodexUsageEvent(pricingEvent);
+  row[11] = priced.totalUsd;
+  row[12] = priced.coverageStatus;
+  row[18] = priced.selectedPriceCardIds;
+  const info = weeklyApiUsagePrice({ model, speed, declaredSpeed, priced,
+    speedPricingEvent: pricingEvent, speedPricingComponents: components });
+  Object.defineProperty(row, 'weeklyApiOrigin', { value: { ...info, originKnown: true } });
+  return row;
+}
+
+const recentQuota = plan => [[recentOffset, 0, plan, recentOffset + 10080],
+  [recentOffset + 10, 1, plan, recentOffset + 10080]];
+const recentOptions = { endMs: start + (recentOffset + 10) * minute };
+
+test('weekly API pricing ignores a global Ultrafast setting for Terra without an observed tier', async () => {
+  const terra = 'gpt-6.1-terra';
+  const rows = [pricedUsage(5, terra, 'unknown'), pricedUsage(6, terra, 'fast'),
+    pricedUsage(7, 'gpt-6.2-sol', 'unknown')];
+  const { rows: [estimate] } = await build(recentQuota('plus'), rows, recentOptions);
+  assert.equal(estimate.reason, null);
+  assert.equal(estimate.apiUsd, '0.009');
+  assert.equal(estimate.unknownSpeedEvents, 1);
+  assert.equal(estimate.usageEvents, 3);
+  assert.equal(rows[0].weeklyApiOrigin.apiUsd, '0.001');
+  assert.equal(rows[1].weeklyApiOrigin.apiUsd, '0.002');
+  assert.equal(rows[2].weeklyApiOrigin.unknownSpeed, false);
+  assert.ok(rows[2].weeklyApiOrigin.priceCardIds.some(id => id.includes(':ultrafast:')));
+  const { rows: [conflict] } = await build(recentQuota('plus'),
+    [pricedUsage(5, terra, 'ultrafast', { declaredSpeed: 'unknown' })], recentOptions);
+  assert.equal(conflict.reason, 'unpriced');
+  assert.equal(conflict.unknownSpeedEvents, 0);
+});
+
+test('Pro 200 weekly pricing keeps all usage and reserves Ultrafast prices for GPT-6.2 Sol', async () => {
+  const astra = 'gpt-6.2-astra';
+  const sol = 'gpt-6.2-sol';
+  const pro = { plan: 'pro' };
+  const events = [pricedUsage(1, astra, 'ultrafast', pro), pricedUsage(2, astra, 'unknown', pro),
+    pricedUsage(3, sol, 'ultrafast', pro), pricedUsage(4, sol, 'unknown', pro),
+    pricedUsage(5, astra, 'fast', pro), pricedUsage(6, 'gpt-6.1-sol', 'unknown', pro)];
+  const { rows: [result] } = await build(recentQuota('pro'), events, recentOptions);
+  assert.equal(result.reason, null);
+  assert.equal(result.usageEvents, events.length);
+  assert.equal(result.unknownSpeedEvents, 3);
+  assert.equal(result.apiUsd, '0.046');
+  assert.deepEqual(result.priceCardIds.filter(id => id.includes(':ultrafast:')),
+    events[2].weeklyApiOrigin.priceCardIds);
+  assert.ok(result.priceCardIds.includes(events[4].weeklyApiOrigin.priceCardIds[0]));
+
+  const pro500Event = pricedUsage(1, astra, 'ultrafast', { plan: 'promax' });
+  const { rows: [pro500] } = await build(recentQuota('promax'), [pro500Event], recentOptions);
+  assert.equal(pro500.apiUsd, '0.024');
+  assert.equal(pro500.unknownSpeedEvents, 0);
+  assert.deepEqual(pro500.priceCardIds, pro500Event.weeklyApiOrigin.priceCardIds);
+
+  const { rows: [unpriced] } = await build(recentQuota('pro'),
+    [pricedUsage(1, 'unknown', 'unknown', pro)], recentOptions);
+  assert.equal(unpriced.reason, 'unpriced');
+  assert.equal(unpriced.usageEvents, 1);
+  assert.equal(unpriced.weeklyUsd, null);
+});
 test('SSH spend without quota-account proof prevents an equivalent estimate for that interval only',async()=>{
  const remote=usage(5,'9');
  Object.defineProperty(remote,'weeklyApiOrigin',{value:{
@@ -197,6 +268,27 @@ test('mixed context tariffs remain calculable; a revision of one tariff is an ex
  const q=[[0,0],[10,1]];
  assert.equal((await build(q,[priced(3,'synthetic:short-from-2026-01-01'),priced(5,'synthetic:long-from-2026-01-01')])).rows[0].reason,null);
  assert.equal((await build(q,[priced(3,'synthetic:short-from-2026-01-01'),priced(5,'synthetic:short-from-2026-10-01')])).rows[0].reason,'pricing_change');
+});
+test("the official Ultrafast price change preserves spend but breaks weekly comparison", async () => {
+  const cutoff = (Date.parse("2027-03-01T08:00:00Z") - start) / minute;
+  const model = "gpt-6.2-sol";
+  const events = [cutoff - 1, cutoff, cutoff + 1].map(min => {
+    const timestamp = new Date(start + min * minute).toISOString();
+    const price = priceCodexUsageEvent({ timestamp, model, totalInputContextTokens: 2000,
+      components: { input_uncached_tokens: 1000, input_cache_read_tokens: 0,
+        input_cache_write_tokens: 0, output_combined_tokens: 0 } }, { apiServiceTier: "ultrafast" });
+    const row = usage(min, price.totalUsd, { model, speed: "ultrafast" });
+    row[18] = price.selectedPriceCardIds;
+    return row;
+  });
+  const reset = cutoff + 10080;
+  const { rows } = await build([[cutoff - 2, 0, "plus", reset], [cutoff, 1, "plus", reset],
+    [cutoff + 2, 2, "plus", reset]], events, { endMs: start + (cutoff + 2) * minute });
+  assert.equal(rows[0].apiUsd, "0.018");
+  assert.equal(rows[0].weeklyUsd, null);
+  assert.equal(rows[0].reason, "pricing_change");
+  assert.notEqual(rows[0].segment, rows[1].segment);
+  assert.equal(rows[1].weeklyUsd, 1.2);
 });
 test('missing, unpriced, conflicted, pending and resets are explicit, not zero capacity',async()=>{
  assert.equal((await build([[0,0],[10,1]],[])).rows[0].reason,'missing_usage');

@@ -1021,7 +1021,7 @@ function createCompositionFitConsumer({
       }
       return;
     }
-    if (row[20]?.[0] === "conflicted"
+    if (row.weeklyApiOrigin?.sshQuotaUnattributed === true || row[20]?.[0] === "conflicted"
         || association.disposition === "unresolved") {
       excludedBins.add(binStartMs);
       if (planTimelineEvent !== null) {
