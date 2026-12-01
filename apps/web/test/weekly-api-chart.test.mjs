@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mountWeeklyApiChart} from '../public/weekly-api-chart.js';
 import {translate,SUPPORTED_LOCALES} from '../public/localization.js';
-import {normalizeWeeklyApiIntervals,quotaWeeklyUsdAverage} from '../public/weekly-api-intervals.js';
+import {normalizeWeeklyApiIntervals,quotaAxisLayout,quotaWeeklyUsdAverage} from '../public/weekly-api-intervals.js';
 
 class Element {
  constructor(tag){this.tagName=tag;this.children=[];this.attributes=new Map();this.style={};this.dataset={};this.listeners={};this.clientWidth=900;this.value='';this.textContent='';this.isConnected=true;}
@@ -53,7 +53,7 @@ test('sigma is display-only, remembered by period, and explicit off survives swi
  chart.update(data({projection:{status:'available',rows:[...rows]},generatedAt:new Date(start+5*hour).toISOString(),endMs:start+5*hour}));
  assert.equal(chart.reading().sigma,0);
 });
-test('quota uses the actual quota fraction for weekly equivalents and keeps selection within one cycle',()=>{
+test('quota uses the actual quota fraction and selects chronologically across cycles',()=>{
  const {chart,find,calls}=fixture();
  const first=positioned(0,1,8,11,'4.5'),half=positioned(1,1,11,11.5,'0.75'),
   gap=positioned(2,1,11.5,12.5,'1','unpriced'),next=positioned(3,2,8,9,'0');
@@ -65,7 +65,8 @@ test('quota uses the actual quota fraction for weekly equivalents and keeps sele
  assert.equal(chart.root.children[1].children[2].children[0].textContent,'8% → 11%');
  assert.equal(slider.getAttribute('aria-valuetext'),'8% → 11% · 150');
  const bars=svg.children.filter(el=>el.tagName==='rect');
- assert.equal(bars.length,3,'the other cycle does not share the same x-axis');
+ assert.equal(bars.length,4,'both cycles appear in time order');
+ assert.ok(Number(bars[3].getAttribute('x'))>Number(bars[2].getAttribute('x')));
  assert.ok(Math.abs(Number(bars[0].getAttribute('width'))/Number(bars[1].getAttribute('width'))-6)<1e-12);
  assert.equal(bars[0].getAttribute('height'),bars[1].getAttribute('height'));
  assert.equal(bars[1].children[0].textContent,'11% → 11.5% · 150');
@@ -78,9 +79,9 @@ test('quota uses the actual quota fraction for weekly equivalents and keeps sele
  slider.value='979167';slider.oninput();
  find('weekly-api-view-quota').onclick();
  assert.equal(chart.root.children[1].children[0].textContent,'0');
- assert.equal(svg.children.filter(el=>el.tagName==='rect').length,1);
+ assert.equal(svg.children.filter(el=>el.tagName==='rect').length,4);
 });
-test('quota average omits outlier rates and gaps within the shown cycle while preserving the bars',()=>{
+test('quota average covers the time window across cycles and omits outliers and gaps',()=>{
  const {chart,find,documentRef}=fixture();
  const positionedRows=[positioned(0,1,0,1,'2'),positioned(1,2,0,1,'9'),positioned(2,2,1,5,'40'),
   positioned(3,2,5,6,'11'),positioned(4,2,6,7,'12'),positioned(5,2,7,8,'150'),
@@ -94,16 +95,39 @@ test('quota average omits outlier rates and gaps within the shown cycle while pr
  assert.equal(average().children.at(-1).textContent,'平均 1050');
  assert.equal(svg.getAttribute('aria-describedby'),'weekly-api-quota-average');
  const bars=svg.children.filter(e=>e.tagName==='rect');
- assert.equal(bars.length,6);
+ assert.equal(bars.length,7);
  assert.equal(bars.at(-2).children[0].textContent,'7% → 8% · 15000');
  assert.equal(bars.at(-1).getAttribute('class'),'weekly-api-quota-gap');
  assert.ok(Number(bars.at(-2).getAttribute('y'))<Number(average().children[1].getAttribute('y1')));
- const slider=find('weekly-api-time');slider.value='5';slider.oninput();
+ const slider=find('weekly-api-time');slider.value='6';slider.oninput();
  assert.equal(chart.root.children[1].children[0].textContent,'15000');
  assert.equal(average().children.at(-1).textContent,'平均 1050');
  find('weekly-api-view-time').onclick();
  assert.equal(average(),undefined);
  assert.equal(svg.getAttribute('aria-describedby'),null);
+});
+
+test('quota layout preserves reset order, fractional widths and explicit gaps',()=>{
+ const list=[positioned(0,1,95,96,'1'),positioned(1,1,96,97,'1'),
+  positioned(3,2,1,2,'1'),positioned(4,2,2,2.5,'1'),positioned(5,2,3,4,'1','unpriced')];
+ const layout=quotaAxisLayout(list);
+ assert.deepEqual(layout.spans.map(s=>[s.start,s.end,s.breakBefore]),
+  [[0,1,false],[1,2,false],[3,4,true],[4,4.5,false],[5,6,false]]);
+ const {chart,find}=fixture();
+ chart.update(data({period:'all',projection:{status:'available',rows:list},endMs:start+6*hour}));
+ find('weekly-api-view-quota').onclick();
+ const svg=chart.root.children.at(-1).children[0];
+ const labels=svg.children.filter(e=>e.tagName==='text').map(e=>e.textContent);
+ assert.deepEqual(labels.slice(5),['95%','96%','1%','2%','3%','4%']);
+ const pick=position=>svg.listeners.pointerdown({clientX:62+position/layout.end*(900-76)});
+ pick(3.5);assert.equal(chart.root.children[1].children[2].children[0].textContent,'1% → 2%');
+ pick(2.5);assert.equal(chart.root.children[1].children[0].textContent,'—');
+ pick(5.5);assert.equal(chart.root.children[1].children[0].textContent,'—');
+ pick(.5);assert.equal(chart.root.children[1].children[2].children[0].textContent,'95% → 96%');
+ chart.update(data({period:'24h',projection:{status:'available',rows:list},endMs:start+25*hour}));
+ const bars=svg.children.filter(e=>e.tagName==='rect');
+ assert.equal(bars.length,4,'the first interval ends at the window boundary and is excluded');
+ assert.equal(bars[0].children[0].textContent,'96% → 97% · 100');
 });
 
 test('quota average requires four priced intervals and accepts a genuine zero',()=>{

@@ -38,7 +38,11 @@ quota it used. Select a bar to read its weekly equivalent and quota range, or
 open its details for the interval cost. Hatching marks an interval whose quota
 positions are known and whose full amount is unavailable. With at least four
 priced intervals in view, the dashed line averages the weekly equivalents for
-the selected quota cycle after excluding unusually high or low values.
+the displayed intervals after excluding unusually high or low values.
+Quota intervals follow chronological order within the selected time window,
+including intervals across weekly resets. Percentage labels restart with each
+cycle. A small break separates cycles and gaps in time, and bar widths retain
+their observed quota consumption.
 The Time and Quota views share the selected interval when it can be located.
 
 Codex `sessions`, `archived_sessions`, bounded thread metadata in `state_5.sqlite`,

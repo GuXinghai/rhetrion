@@ -60,6 +60,23 @@ function quantile(sorted, fraction) {
   return sorted[lower] + (sorted[Math.ceil(index)] - sorted[lower]) * (index - lower);
 }
 
+export function quotaAxisLayout(rows) {
+  let end = 0;
+  let previous = null;
+  const spans = rows.map(row => {
+    const position = row.quotaPosition;
+    const breakBefore = previous !== null
+      && (previous.quotaPosition.cycleOrdinal !== position.cycleOrdinal || previous.endMs !== row.startMs);
+    if (breakBefore) end += 1;
+    else if (previous) end += position.fromUsedPp - previous.quotaPosition.toUsedPp;
+    const start = end;
+    end += position.toUsedPp - position.fromUsedPp;
+    previous = row;
+    return { row, start, end, breakBefore };
+  });
+  return { spans, end };
+}
+
 export function quotaWeeklyUsdAverage(rows) {
   const rates = rows.filter(row => row.reason === null).map(row => row.weeklyUsd);
   if (rates.length < 4) return null;

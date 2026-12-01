@@ -1,4 +1,4 @@
-import { SIGMAS, createWeeklyApiSmoother, intervalAt, quotaWeeklyUsdAverage, weeklyApiDomain } from './weekly-api-intervals.js';
+import { SIGMAS, createWeeklyApiSmoother, intervalAt, quotaAxisLayout, quotaWeeklyUsdAverage, weeklyApiDomain } from './weekly-api-intervals.js';
 
 export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onDetails,onRetry}){
   const make=(tag,cls,text)=>{const el=documentRef.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el;};
@@ -33,6 +33,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     for(const [k,v]of Object.entries(attrs))el.setAttribute(k,String(v));if(text!==undefined)el.textContent=text;return el;};
   let data=null,rows=[],domain=null,selected=null,selectionScope=null,smoother=null,renderError=null;
   let mode='time',quotaRows=[],quotaRow=null,quotaMarks=[],transition=null;
+  let quotaLayout={spans:[],end:0};
   let width=900,guide=null,publishedAt=null,locale=null,labelLocale=null,loadState='loading';const preferences=new Map();
   const preferenceKey='usagemonitor.weekly-api-sigma';
   try{
@@ -42,8 +43,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
   const currentSigma=()=>Number(sigma.value);
   const latestValid=()=>rows.findLast(r=>r.reason===null);
   const atX=at=>62+(at-domain.start)/(domain.end-domain.start)*(width-76);
-  const positionX=pp=>62+pp/quotaMaximum()*(width-76);
-  const quotaMaximum=()=>Math.min(100,Math.max(4,Math.ceil((quotaRows.at(-1)?.quotaPosition.toUsedPp??0)/4)*4));
+  const positionX=position=>62+position/quotaLayout.end*(width-76);
   const chartBottom=252;
   const pending=code=>/^weekly_api_(source_pending|intervals_unavailable)$/.test(code??'');
   const canSmooth=()=>!renderError||pending(renderError);
@@ -131,16 +131,26 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
       svg.append(ns('line',{x1:62,x2:width-14,y1:yy,y2:yy,class:'weekly-api-grid'}),
         ns('text',{x:54,y:yy+4,'text-anchor':'end'},`$${money.format(amount)}`));
     }
-    const divisions=width<500?2:4;
     const percent=new Intl.NumberFormat(documentRef.documentElement.lang||'en',{style:'percent',maximumFractionDigits:1});
-    for(let i=0;i<=divisions;i++){
-      const pp=quotaMaximum()*i/divisions;
-      svg.append(ns('text',{x:positionX(pp),y:281,'text-anchor':i===0?'start':i===divisions?'end':'middle'},percent.format(pp/100)));
+    let lastTick=-Infinity;
+    const lastSpan=quotaLayout.spans.at(-1);
+    for(const span of quotaLayout.spans){
+      const x=positionX(span.start);
+      if(x-lastTick>=64&&positionX(lastSpan.end)-x>=64){
+        svg.append(ns('text',{x,y:281,'text-anchor':lastTick===-Infinity?'start':'middle'},
+          percent.format(span.row.quotaPosition.fromUsedPp/100)));
+        lastTick=x;
+      }
+      if(span.breakBefore){
+        const xx=positionX(span.start-.5);
+        svg.append(ns('line',{x1:xx,x2:xx,y1:34,y2:252,class:'weekly-api-quota-break'}));
+      }
     }
+    svg.append(ns('text',{x:positionX(lastSpan.end),y:281,'text-anchor':'end'},percent.format(lastSpan.row.quotaPosition.toUsedPp/100)));
     const defs=ns('defs',{}),pattern=ns('pattern',{id:'weekly-api-quota-hatch',width:7,height:7,patternUnits:'userSpaceOnUse',patternTransform:'rotate(40)'});
     pattern.append(ns('line',{x1:0,x2:0,y1:0,y2:7,class:'weekly-api-grid','stroke-width':3}));defs.append(pattern);svg.append(defs);
-    quotaMarks=quotaRows.map(row=>{
-      const left=positionX(row.quotaPosition.fromUsedPp),right=positionX(row.quotaPosition.toUsedPp);
+    quotaMarks=quotaLayout.spans.map(({row,start,end})=>{
+      const left=positionX(start),right=positionX(end);
       const top=row.reason?34:Math.min(y(row.weeklyUsd),chartBottom-1);
       const rect=ns('rect',{x:left,y:top,width:right-left,height:chartBottom-top});
       rect.append(ns('title',{},`${quotaRange(row)} · ${row.reason?t(`allowance.interval.reason.${row.reason}`):formatMoney(row.weeklyUsd)}`));
@@ -175,7 +185,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
       transition?.remove();transition=past;
       past.setAttribute('aria-hidden','true');past.classList.add('weekly-api-outgoing');
       // The axes and grid belong to the new mode immediately. Fade only the old marks.
-      past.querySelectorAll(':scope > defs, :scope > text, :scope > .weekly-api-grid, :scope > .weekly-api-quota-average').forEach(node=>node.remove());
+      past.querySelectorAll(':scope > defs, :scope > text, :scope > .weekly-api-grid, :scope > .weekly-api-quota-average, :scope > .weekly-api-quota-break').forEach(node=>node.remove());
       canvas.append(past);
       past.animate([{opacity:1},{opacity:0}],{duration:180,easing:'ease-out'})
         .onfinish=()=>{past.remove();if(transition===past)transition=null;};
@@ -186,9 +196,8 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     transition?.remove();transition=null;
     svg.replaceChildren();svg.removeAttribute('aria-describedby');guide=null;quotaMarks=[];
     const visible=domain?rows.filter(r=>r.endMs>domain.start&&r.startMs<domain.end):[],valid=visible.filter(r=>r.reason===null);
-    const positioned=visible.filter(r=>r.quotaPosition);
-    const cycle=quotaRow?.quotaPosition.cycleOrdinal??positioned.at(-1)?.quotaPosition.cycleOrdinal;
-    quotaRows=positioned.filter(r=>r.quotaPosition.cycleOrdinal===cycle);
+    quotaRows=visible.filter(r=>r.quotaPosition);
+    quotaLayout=quotaAxisLayout(quotaRows);
     const isQuota=mode==='quota';
     if(!quotaRows.includes(quotaRow))quotaRow=null;
     root.dataset.mode=mode;
@@ -279,9 +288,9 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     if(!domain||slider.disabled)return;const rect=svg.getBoundingClientRect();
     const fraction=Math.max(0,Math.min(1,((event.clientX-rect.left)*width/rect.width-62)/(width-76)));
     if(mode==='quota'){
-      const pp=fraction*quotaMaximum();
-      const row=quotaRows.find(r=>pp>=r.quotaPosition.fromUsedPp&&pp<r.quotaPosition.toUsedPp)
-        ??(pp===quotaRows.at(-1)?.quotaPosition.toUsedPp?quotaRows.at(-1):null);
+      const position=fraction*quotaLayout.end;
+      const row=quotaLayout.spans.find(span=>position>=span.start&&position<span.end)?.row
+        ??(position===quotaLayout.end?quotaRows.at(-1):null);
       readQuota(row,true);
     }else read(domain.start+fraction*(domain.end-domain.start));
   });

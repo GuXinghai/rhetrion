@@ -4176,6 +4176,7 @@ body[data-dashboard-page="allowance"] > .topbar { grid-template-columns:auto aut
 .weekly-api-quota-bar.is-selected { opacity:1; }
 .weekly-api-quota-gap { fill:url(#weekly-api-quota-hatch); }
 .weekly-api-quota-gap.is-selected { stroke:var(--neutral-muted); stroke-dasharray:3 4; }
+.weekly-api-quota-break { stroke:var(--neutral-line); stroke-width:1; stroke-dasharray:3 4; }
 .weekly-api-quota-average { pointer-events:none; }
 .weekly-api-quota-average-line,.weekly-api-quota-average-halo { stroke-dasharray:5 4; }
 .weekly-api-quota-average-line { stroke:var(--neutral-ink); stroke-width:1; }
