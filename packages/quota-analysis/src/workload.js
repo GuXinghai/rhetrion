@@ -3,7 +3,7 @@ import { normalizeQuotaResetEvent } from "./reset-events.js";
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 export const WORKLOAD_POLICY = Object.freeze({
-  version: "task-workload-v20", bucketMs: 5 * MINUTE, historyMs: 168 * HOUR,
+  version: "task-workload-v21", bucketMs: 5 * MINUTE, historyMs: 168 * HOUR,
   // currentMs retains the historical unresolved-task lookback; recent display
   // windows must not change task-boundary detection when their lengths change.
   currentMs: 15 * MINUTE, shortTermMs: 15 * MINUTE, trendMs: 60 * MINUTE,
@@ -416,41 +416,26 @@ function weeklyQuotaTracks(observations, resetEvents, history = false) {
   });
 }
 
-function forecastCycle(observations, latest, nowMs, plan, resetEvents) {
+function forecastSamples(observations, latest, nowMs, plan) {
   const account = latest?.forecastAccountKey;
   if (!account || !latest.direct || latest.conflict || latest.stale || latest.sourcePlanType !== plan
     || latest.resetAtMs <= nowMs) return null;
-  const known = observations.filter(q => q.forecastAccountKey === account && !q.stale);
-  // An explicit different plan or a conflict cuts the history available for
-  // this forecast even if the earlier plan and deadline happen to match again.
-  const boundary = known.findLast(q => q.conflict || (q.sourcePlanType && q.sourcePlanType !== "unknown"
-    && q.sourcePlanType !== plan))?.atMs ?? -1;
-  const candidates = known.filter(q => q.atMs > boundary && q.sourcePlanType === plan
+  // Select historical observations independently of the current reset or plan
+  // period. Consumption pairs are already closed inside a single stage, so
+  // resets, recoveries, conflicts and identity/plan gaps cannot be subtracted
+  // across. Those boundaries do not invalidate earlier independent samples.
+  const candidates = observations.filter(q => q.forecastAccountKey === account && !q.stale && !q.conflict
+    && q.sourcePlanType === plan
     && q.limitId === "codex" && Number.isSafeInteger(q.resetAtMs) && q.atMs < q.resetAtMs
     && q.resetAtMs - q.atMs <= WORKLOAD_POLICY.comparisonWindowMs + WORKLOAD_POLICY.comparisonDeadlineUncertaintyMs);
-  const observed = new Set(candidates.map(q => iso(q.atMs)));
-  let resetBoundary = -1;
-  for (const raw of resetEvents) {
-    const evidence = observedWeeklyReset(raw);
-    if (evidence?.limitId === "codex" && evidence.planType === plan && observed.has(evidence.observedAt)) {
-      resetBoundary = Math.max(resetBoundary, Date.parse(evidence.observedAt));
-    }
-  }
-  // A validated reset remains a forecast boundary when an account gap hid
-  // the preceding reading needed by the ordinary consumption track.
-  const inCycle = candidates.filter(q => q.atMs >= resetBoundary);
-  const tracks = weeklyQuotaTracks(inCycle.map(q => ({ ...q, accountKey: account, evidence: true })), resetEvents);
-  const current = tracks.at(-1);
-  if (inCycle.at(-1) !== latest || current?.comparisonStale) return null;
-  return new Set(inCycle.filter((_, index) => !tracks[index].comparisonStale
-    && tracks[index].resetKey === current.resetKey));
+  return candidates.at(-1) === latest ? new Set(candidates) : null;
 }
 
-function workHoursForecast(nowMs, cycle, latest, measure) {
+function workHoursForecast(nowMs, samples, latest, measure) {
   const windows = FORECAST_DAYS.map(days => ({ from: nowMs - days * 24 * HOUR, pp: 0, workMs: 0 }));
   const bins = new Map();
   function add(a, b, delta, workMs, costs, totalUsd, priced) {
-    if (workMs <= 0 || !cycle?.has(a) || !cycle.has(b)) return;
+    if (workMs <= 0 || !samples?.has(a) || !samples.has(b)) return;
     const eligible = windows.filter(window => a.atMs >= window.from);
     if (!eligible.length) return;
     for (const window of eligible) {
@@ -502,13 +487,13 @@ function workHoursForecast(nowMs, cycle, latest, measure) {
         totals.set(level, sum);
       }
     }
-    const remaining = cycle ? 100 - latest.usedPercent : null;
+    const remaining = samples ? 100 - latest.usedPercent : null;
     function row(level, sample) {
       const rate = sample?.workMs >= WORKLOAD_POLICY.minimumForecastWorkMs ? sample.pp / hours(sample.workMs) : null;
       return { level, hours: ratioHours(remaining, rate) };
     }
     return {
-      resetAt: cycle ? iso(latest.resetAtMs) : null,
+      resetAt: samples ? iso(latest.resetAtMs) : null,
       windows: Object.fromEntries(windows.map((window, index) => [FORECAST_DAYS[index],
         [...LEVELS.map(level => row(level, byWindow.get(window).get(level))), row("composite", window)]])),
     };
@@ -627,7 +612,7 @@ export function analyzeWorkload({ nowMs, events = [], usage = [], quota = [], ca
   // Current balance is independent of the availability of consumption pairs.
   const latest = last?.conflict || last?.direct === true ? last : accepted.at(-1);
   const forecast = forecastWorkHours
-    ? workHoursForecast(nowMs, forecastCycle(allObservations, latest, nowMs, estimatePlan, quotaResetEvents), latest, measure)
+    ? workHoursForecast(nowMs, forecastSamples(allObservations, latest, nowMs, estimatePlan), latest, measure)
     : null;
   let actualPp = 0, actualWorkMs = 0, estimationPp=0, estimationWorkMs=0, estimateInferred=false;
   let segmentPriceMissing=false;

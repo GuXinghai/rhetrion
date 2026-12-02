@@ -412,7 +412,7 @@ source cursor are provisional; recovery and source replacement remove them with
 the other affected facts. Work includes tools and necessary waiting, and parallel
 intervals count once. Inference performance timing remains independent.
 
-Workload policy `task-workload-v20` projects these facts without rewriting them.
+Workload policy `task-workload-v21` projects these facts without rewriting them.
 SSH rollout sources project content-free task starts, completions and aborts.
 An older SSH source with a verified prefix can backfill work with its own
 bounded cursor. A legacy cursor without a whole-prefix digest requires bounded
@@ -549,10 +549,14 @@ inferred markers. Same-day plan groups render separately, and pairing never
 crosses plan-period or reset boundaries. The optional Overview `workHoursByWindow`
 projection supplies rolling 1-, 3-, and 7-day work-hour estimates calculated in
 the same complete refresh. Both endpoints of a sample must fall within the
-requested window and prove the current account, explicit plan, and weekly quota
-cycle. Independent pairs may contribute from either side of an account evidence
-gap. Classification is shared across the three windows and uses their eligible
-current-cycle samples. Sparse samples remain unavailable. The live publishing
+requested window and prove the current account and explicit current plan.
+Independent pairs may contribute across weekly cycles, returns to the same plan,
+and either side of an account evidence gap. Each pair remains within its own
+quota consumption stage: resets, recoveries, plan changes and identity gaps
+cannot be subtracted across. Classification is shared across the three windows
+and uses their eligible historical samples. Rates divide total sampled points
+by total sampled work time, rather than averaging interval rates or forecasts.
+Sparse samples remain unavailable. The live publishing
 path withholds estimates evaluated against a superseded balance or expired cycle.
 The result includes `segmentation` (`quota-recovery-stages-v2`) and `unallocated`.
 Each segmentation plan reports `closedIntervals`, `observedPp`, `dailyPp`,
