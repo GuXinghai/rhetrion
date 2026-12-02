@@ -56,3 +56,18 @@ confirmed current account and weekly cycle. Independently closed pairs from
 different collector epochs can contribute when their account and cycle are
 confirmed. Pairs never span an account gap, plan change, or reset. The three
 windows share classification cuts trained on eligible current-cycle samples.
+The current-cycle and latest-plan-period restrictions in that policy are
+superseded by the owner's 2026-12-02 decision below.
+
+On 2026-12-02 the owner clarified that Pro 200 historical samples need not
+belong to the current quota cycle and approved the cross-cycle repair.
+`task-workload-v21` selects independently closed samples of the current explicit
+plan and confirmed current account within each 1-, 3- or 7-day window, including
+earlier quota cycles and earlier periods of the same plan. A reset, recovery,
+conflict, plan change or identity gap still cuts consumption pairing; it does
+not invalidate earlier independent samples. Each sample preserves its own
+reset and plan-period identity. Composite and classified rates use total sampled
+points divided by total sampled work time. The existing minimum work-time and
+coverage checks remain; no smoothing or maximum-hours clamp is introduced.
+This changes only the derived forecast policy, not source facts, storage schema,
+or the live-balance publication guards.

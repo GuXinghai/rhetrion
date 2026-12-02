@@ -502,7 +502,7 @@ test('reader preserves orphan receipts without extending work into later same-se
       work:db.prepare('SELECT * FROM work_lifecycle_fact ORDER BY source_offset').all(),
       usage:db.prepare('SELECT * FROM usage_event ORDER BY source_offset').all()};}finally{db.close();}};
     const before=facts(),v=readLocalIndexWorkload({indexFile,nowMs:end,timeZone:'UTC'});
-    assert.equal(v.policyVersion,'task-workload-v20');assert.equal(v.coverage.workMs,5*M);
+    assert.equal(v.policyVersion,'task-workload-v21');assert.equal(v.coverage.workMs,5*M);
     assert.equal(v.coverage.estimationPp,0);assert.equal(v.segmentation.plans[0].observedPp,2);
     assert.equal(v.daily.reduce((s,d)=>s+d.light+d.medium+d.heavy+d.unclassified,0),2);
     assert.ok(v.errors.some(e=>e.code==='work_boundary_incomplete'));

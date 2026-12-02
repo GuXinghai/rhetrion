@@ -61,13 +61,15 @@ They remain private iteration/publication metadata, including worker transport,
 and never enter dashboard DTOs. Current quota publication is independent of
 history generation; the overview balance uses the independently published weekly
 `codex` window. A new balance invalidates previously computed remaining-hour
-outputs until analysis recomputes them. `task-workload-v20` retains recovery
+outputs until analysis recomputes them. `task-workload-v21` retains recovery
 stages and applies proven inclusive usage-gap ranges only to intersecting
 receipt windows. Unknown or legacy whole-source gap extents remain unavailable;
 missing usage cannot produce zero expected consumption. Daily classification can
 use a grade shared by both work-time bounds when an open task is the only
 timing gap. This analysis policy uses the existing persisted schema and cache
-format. See
+format. Rolling work-hour estimates aggregate independently closed same-account,
+same-plan samples within each lookback across quota cycles; a reset does not
+discard earlier valid samples. Pairing never crosses a reset or plan boundary. See
 [workload semantics](./local-index-schema.md#source-state).
 
 The local single-account capacity policy permits the selected same-plan

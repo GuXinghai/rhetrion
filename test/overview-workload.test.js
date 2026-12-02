@@ -38,13 +38,13 @@ function forecastFixture() {
   };
 }
 
-test("rolling work hours reuse closed current-cycle epochs and keep both endpoints inside each window",()=>{
+test("rolling work hours reuse closed same-plan cycles and keep both endpoints inside each window",()=>{
   const input=forecastFixture();
   const value=analyzeWorkload(input);
   const hours=days=>value.workHoursByWindow.windows[days].find(row=>row.level==='composite').hours;
   assert.equal(hours(1),34);
   assert.equal(hours(3),68/(8/2.5));
-  assert.equal(hours(7),hours(3));
+  assert.equal(hours(7),68/(20/3.5));
   assert.equal(value.workHours.at(-1).hours,34);
   assert.deepEqual(analyzeWorkload({...input,quota:input.quota.toReversed()}).workHoursByWindow,value.workHoursByWindow);
   assert.doesNotMatch(JSON.stringify(value.workHoursByWindow),/confirmed-account|epoch-before|epoch-after/);
@@ -56,21 +56,72 @@ test("rolling work hours require the current identity, plan, and unexpired reset
   const prior=input.quota.slice(0,-1);
   assert.equal(composite([...prior,{...direct,forecastAccountKey:undefined}]),null);
   assert.equal(composite([...prior,{...direct,resetAtMs:nowMs}]),null);
-  assert.equal(composite([...prior,{...direct,resetAtMs:direct.resetAtMs+30*M}]),null);
+  assert.equal(composite([...prior,{...direct,resetAtMs:direct.resetAtMs+30*M}]),68/(20/3.5));
   const switchPlan=planQuota(150,25,'plus',{accountKey:'another-plan',forecastAccountKey:'confirmed-account',
     resetAtMs:direct.resetAtMs});
-  assert.equal(composite([...input.quota,switchPlan]),34);
+  assert.equal(composite([...input.quota,switchPlan]),68/(20/3.5));
   const foreign=input.quota.map(q=>q.accountKey==='epoch-before'?{...q,forecastAccountKey:'different-account'}:q);
   assert.equal(composite(foreign),34);
 });
 
-test("a confirmed reset during an account gap cuts estimates even with an unchanged deadline",()=>{
+test("a confirmed reset during an account gap preserves independently closed historical samples",()=>{
   const input=forecastFixture(), at=nowMs-120*M, iso=ms=>new Date(ms).toISOString();
   const reset={schemaVersion:'quota-reset-event-v0.1',kind:'unknown_reset',reason:'confirmed_unscheduled_quota_drop',
     provider:'openai_codex',planType:'pro',limitId:'codex',windowDurationMins:10080,precision:'observation_interval',
     occurredAt:iso(at),observedAt:iso(at),intervalStartedAt:iso(at-20*M)};
   const value=analyzeWorkload({...input,quotaResetEvents:[reset]});
-  assert.equal(value.workHoursByWindow.windows[7].at(-1).hours,34);
+  assert.equal(value.workHoursByWindow.windows[7].at(-1).hours,68/(20/3.5));
+});
+
+test("cross-cycle forecasts exclude foreign plans, inferred labels, conflicts and incomplete history",()=>{
+  const input=forecastFixture();
+  const older=q=>q.atMs<nowMs-7000*M;
+  const variants=[
+    {...input,quota:input.quota.map(q=>older(q)?{...q,planType:'plus'}:q)},
+    {...input,quota:input.quota.map(q=>older(q)?{...q,planType:'unknown'}:q)},
+    {...input,quota:[...input.quota,{...input.quota[1],usedPercent:33}]},
+    {...input,usageGaps:[{lowerMs:nowMs-7990*M,upperMs:nowMs-7980*M}]},
+  ];
+  for(const value of variants){
+    assert.equal(analyzeWorkload(value).workHoursByWindow.windows[7].at(-1).hours,68/(8/2.5));
+  }
+});
+
+test("a new cycle's first one-point drop does not replace the same-plan history",()=>{
+  const oldReset=nowMs-120*M,resetAtMs=nowMs+10000*M;
+  const q=(minutes,usedPercent,reset,direct=false)=>planQuota(minutes,usedPercent,'pro',{
+    accountKey:'epoch',forecastAccountKey:'account',resetAtMs:reset,direct,
+  });
+  const input={nowMs,forecastWorkHours:true,events:[
+    event('start',nowMs-240*M,{key:'old'}),event('complete',nowMs-180*M,{key:'old'}),
+    event('start',nowMs-74*M,{key:'new'}),event('complete',nowMs,{key:'new'}),
+  ],quota:[q(240,0,oldReset),q(180,12,oldReset),q(74,0,resetAtMs),q(0,1,resetAtMs,true)]};
+  const result=analyzeWorkload(input);
+  for(const days of [1,3,7])assert.equal(result.workHoursByWindow.windows[days].at(-1).hours,99/(13/(134/60)));
+  const before=analyzeWorkload({...input,quota:[...input.quota.slice(0,-1),q(0,0,resetAtMs,true)]});
+  assert.equal(before.workHoursByWindow.windows[7].at(-1).hours,100/12);
+  const foreign=analyzeWorkload({...input,quota:input.quota.map((row,index)=>index<2
+    ?{...row,forecastAccountKey:'other-account'}:row)});
+  assert.equal(foreign.workHoursByWindow.windows[7].at(-1).hours,99/(1/(74/60)));
+});
+
+test("all workload classes reuse priced samples from both sides of a reset",()=>{
+  const q=(minutes,usedPercent,resetAtMs,direct=false)=>planQuota(minutes,usedPercent,'pro',{
+    accountKey:'epoch',forecastAccountKey:'account',resetAtMs,direct,
+  });
+  const oldReset=nowMs-60*M,currentReset=nowMs+1440*M;
+  const result=analyzeWorkload({nowMs,forecastWorkHours:true,
+    events:[event('start',nowMs-180*M,{key:'old'}),event('complete',nowMs-135*M,{key:'old'}),
+      event('start',nowMs-45*M,{key:'new'}),event('complete',nowMs,{key:'new'})],
+    quota:[q(180,0,oldReset),q(135,12,oldReset),q(45,0,currentReset),q(0,1,currentReset,true)],
+    usage:[180,45].flatMap(minutes=>Array.from({length:9},(_,i)=>({
+      atMs:nowMs-minutes*M+(i+1)*5*M,session:'session',usd:1+Math.floor(i/3),priced:true,
+    }))),
+  });
+  const expected={light:99/(13/3),medium:99/(26/3),heavy:99/13,composite:99/(26/3)};
+  for(const rows of Object.values(result.workHoursByWindow.windows))for(const row of rows){
+    assert.ok(Math.abs(row.hours-expected[row.level])<1e-10,row.level);
+  }
 });
 
 test("all rolling windows share the same classes and allocate only priced sample consumption",()=>{

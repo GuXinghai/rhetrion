@@ -13,6 +13,8 @@ guidance first.
   wherever they affect comparability.
 - Never pool distinct accounts, plans, reset windows, quota families, or pricing
   bases. Never use future reset observations to fit or label an earlier forecast.
+  The owner-approved rolling work-hour policy may aggregate independently closed
+  same-account, same-plan samples across reset windows; pairs never cross resets.
 - Unknown control state, hidden usage, missing coverage, integer-display lag,
   conflicting constraints, wide intervals, and change points remain explicit
   non-identifiability or uncertainty, not cleaned data.
