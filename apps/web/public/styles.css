@@ -4158,9 +4158,6 @@ body[data-dashboard-page="allowance"] > .topbar { grid-template-columns:auto aut
 .weekly-api-primary[data-mode="time"] .weekly-api-quota-qualifier,
 .weekly-api-primary[data-mode="quota"] .weekly-api-time-qualifier,
 .weekly-api-primary[data-mode="quota"] .weekly-api-controls label { visibility:hidden; }
-.weekly-api-modes { display:inline-flex; gap:2px; padding:3px; border:1px solid var(--neutral-line); border-radius:9px; }
-.weekly-api-modes button { min-height:30px; padding:4px 8px; border:0; border-radius:6px; background:transparent; color:var(--neutral-muted); font:inherit; white-space:nowrap; cursor:pointer; }
-.weekly-api-modes button[aria-pressed="true"] { background:var(--neutral-ink); color:var(--neutral-surface); }
 .weekly-api-canvas { position:relative; min-width:0; }
 .weekly-api-canvas svg { width:100%; height:300px; display:block; touch-action:pan-y; }
 .weekly-api-canvas .weekly-api-outgoing { position:absolute; inset:0; pointer-events:none; }

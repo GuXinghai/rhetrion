@@ -28,6 +28,11 @@ Scope: all files under `apps/web/`. Apply the repository root guidance first.
 - Maintain keyboard access, focus order, semantics, reduced-motion behavior,
   contrast, localization expansion, regional formatting, and narrow-screen
   readability as product requirements.
+- Reuse shared control styles (`.segmented-control` for mutually exclusive
+  choices). Surface tokens can become transparent under a custom window
+  background; never use them as inverse text colors. New or changed controls
+  need rendered checks for selected, hover, and keyboard-focus states in light,
+  dark, and custom backgrounds, including explicitly selected white and images.
 - Use the canonical i18n and telemetry mirrors. Edit their source and regenerate;
   do not patch checked-in browser mirrors directly.
 

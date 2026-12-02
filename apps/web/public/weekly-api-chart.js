@@ -9,7 +9,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
   const label=make('label'),labelText=make('span'),sigma=make('select');sigma.id='weekly-api-sigma';
   label.htmlFor=sigma.id;label.append(labelText,sigma);
   const details=make('button','allowance-simple-link');details.type='button';details.id='weekly-api-details';
-  const modes=make('div','weekly-api-modes'),timeMode=make('button'),quotaMode=make('button');
+  const modes=make('div','weekly-api-modes segmented-control'),timeMode=make('button'),quotaMode=make('button');
   modes.setAttribute('role','group');timeMode.type=quotaMode.type='button';
   timeMode.id='weekly-api-view-time';quotaMode.id='weekly-api-view-quota';modes.append(timeMode,quotaMode);
   details.onclick=()=>onDetails(details,mode==='quota'?quotaRow:undefined);controls.append(modes,label,details);head.append(title,controls);
