@@ -34,6 +34,7 @@ async function rendererProbe() {
     window = new BrowserWindow({ show: false, width: 1280, height: 900,
       webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
     await window.loadURL(`http://127.0.0.1:${server.address().port}/`);
+    window.webContents.debugger.attach("1.3");
     await window.webContents.executeJavaScript(`(async () => {
       const {mountWeeklyApiChart} = await import('/weekly-api-chart.js');
       const {translate} = await import('/localization.js');
@@ -62,19 +63,26 @@ async function rendererProbe() {
           })()`);
           for (const mode of ["time", "quota"]) {
             await window.webContents.executeJavaScript(`document.querySelector('#weekly-api-view-${mode}').click()`);
-            // Move over the unselected option to exercise the shared hover rule.
+            window.webContents.focus();
+            for (const type of ["keyDown", "keyUp"]) {
+              await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
+                type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9,
+              });
+            }
+            // Complete focus/layout changes before measuring the pointer target.
+            // Await Chromium's input acknowledgement; sendInputEvent plus a fixed
+            // delay can sample the previous hover in a hidden window.
             const point = await window.webContents.executeJavaScript(`(() => {
+              document.querySelector('#weekly-api-view-${mode}').focus({preventScroll:true});
+              document.getAnimations().forEach(animation=>animation.finish());
               const r=document.querySelector('#weekly-api-view-${mode === "time" ? "quota" : "time"}').getBoundingClientRect();
               return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)};
             })()`);
-            window.webContents.sendInputEvent({ type: "mouseMove", ...point });
-            window.webContents.focus();
-            window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Tab" });
-            window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Tab" });
-            await new Promise(resolve => setTimeout(resolve, 20));
+            // Hidden windows need an explicit frame to commit hit-test geometry.
+            await window.webContents.capturePage();
+            await window.webContents.debugger.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
             const state = await window.webContents.executeJavaScript(`(() => {
               const selected=document.querySelector('#weekly-api-view-${mode}');
-              selected.focus();
               // Finish CSS transitions deterministically, including offscreen
               // windows where Chromium may defer their first rendered frame.
               document.getAnimations().forEach(animation=>animation.finish());
@@ -89,7 +97,6 @@ async function rendererProbe() {
             results.push({ width, theme, background, mode, state });
           }
           if (theme === "light" && background === "white") {
-            await window.webContents.executeJavaScript('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
             fs.writeFileSync(path.join(temporary, `controls-${width}.png`), (await window.webContents.capturePage()).toPNG());
           }
         }

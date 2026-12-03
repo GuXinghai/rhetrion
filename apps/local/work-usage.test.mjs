@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { request as httpRequest } from "node:http";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { writeSourceFixture } from "../../test/helpers/windows-source-fixture.js";
 
 import {
   WORK_USAGE_SCHEMA,
@@ -311,7 +312,7 @@ test("work-usage route searches local saved task names through the real enrichme
     },
   });
   try {
-    await writeFile(join(fixture.root, "codex", "session_index.jsonl"), JSON.stringify({ id: uuid, thread_name: "Review café interface", updated_at: "2026-09-09T00:00:00Z" }) + "\n", { mode: 0o600 });
+    await writeSourceFixture(join(fixture.root, "codex", "session_index.jsonl"), JSON.stringify({ id: uuid, thread_name: "Review café interface", updated_at: "2026-09-09T00:00:00Z" }) + "\n", { mode: 0o600 });
     const request = overrides => jsonRequest({ port: fixture.app.port, headers: localHeaders(), body: requestBody(overrides) });
     const invalid = await request({ search: "x".repeat(101) });
     assert.equal(invalid.status, 400);

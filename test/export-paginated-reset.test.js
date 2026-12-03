@@ -404,7 +404,7 @@ test("prior checkpoint-scan compatibility refuses resume before recovering a pen
   const value = await fixture(t, [source({ paginated: false })]);
   const sourcePlan = await createCodexExportSourcePlan({ codexHome: value.home, startAt: START_AT, endAt: END_AT });
   const compatibility = structuredClone(exportCompatibilityTuple());
-  assert.equal(compatibility.implementation.checkpointScanVersion, "codex-export-checkpoint-scan-v0.9");
+  assert.equal(compatibility.implementation.checkpointScanVersion, "codex-export-checkpoint-scan-v0.11");
   const descriptor = buildExportWorkspaceDescriptor({
     participantId: deriveParticipantId(SECRET), createdAt: END_AT,
     coveredAt: { startAt: START_AT, endAt: END_AT }, compatibility, sourcePlan,

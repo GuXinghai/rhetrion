@@ -3,6 +3,9 @@ import {
   SUPPORTED_QUOTA_WINDOW_DURATIONS,
 } from "./quota-windows.js";
 
+// Shared by SSH quota admission and consumers of its inferred reset evidence.
+export const SSH_QUOTA_RESET_TOLERANCE_MS = 60_000;
+
 const SLOT_VALUES = new Set([
   "primary",
   "secondary",

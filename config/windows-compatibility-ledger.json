@@ -4,9 +4,9 @@
   "entries": [
     {
       "file": "apps/local/server.test.mjs",
-      "win32BranchCount": 2,
+      "win32BranchCount": 3,
       "classification": "posix-only-assertion",
-      "followUp": "Replace omitted owner-mode and development identity assertions with Windows ACL contract tests; the unreadable fixture uses a synthetic EACCES inspector on Windows."
+      "followUp": "Replace omitted owner-mode and development identity assertions with Windows ACL contract tests; the unreadable fixture uses a synthetic EACCES inspector on Windows. Linked-directory refusals use Windows junctions without requiring symbolic-link privilege."
     },
     {
       "file": "test/account-observation-secret.test.js",

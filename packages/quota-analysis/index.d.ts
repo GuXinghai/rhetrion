@@ -1,6 +1,8 @@
 export type IsoInstant = string;
 export type OpaqueId = string;
 
+export const SSH_QUOTA_RESET_TOLERANCE_MS: 60000;
+
 export const CODEX_INCLUDED_ALLOWANCE_SPEED_POLICY: Readonly<{
   version: "codex-included-allowance-speed-v0.1";
   basis: "documented_included_allowance_relative_to_standard";

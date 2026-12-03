@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import test from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { createModelPerformanceController } from "./model-performance-controller
 import { modelPerformanceSourceScope, createModelPerformanceSnapshotStore } from "./model-performance-snapshots.js";
 import { createParser, digest, METHOD, MAX_STATE_BYTES, INFERENCE_TIMING_PARSER_VERSION } from "../../src/providers/codex/logs.js";
 import { openTimingStore, ingestTimingFile, readTimingRows, createWindowsFilesystemAdapter } from "../../src/platform/index.js";
+import { writeSourceFixture } from "../../test/helpers/windows-source-fixture.js";
 
 const BASE = Date.parse("2026-09-01T12:00:00.000Z");
 
@@ -86,7 +87,7 @@ test("unavailable parser-repair sources retain stale measurements", async t => {
   // Node mode bits do not establish its DACL or owner.
   createWindowsFilesystemAdapter().ensureDirectory(directory);
   const source = join(root, "synthetic-retained.jsonl");
-  await writeFile(source, lines([
+  await writeSourceFixture(source, lines([
     record(0, "session_meta", { id: "synthetic-retained-session" }),
     ...completeTurn({ sessionId: "synthetic-retained-session", turnId: "synthetic-retained-turn", start: 0, serviceTier: "standard" }),
   ]), { mode: 0o600 });

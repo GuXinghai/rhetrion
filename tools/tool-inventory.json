@@ -4,6 +4,22 @@
   "scope": "Executable and executable-adjacent sources under root scripts/** and tools/**, legacy root report builders and verifiers..",
   "records": [
     {
+      "classification": "build_release_operation",
+      "owner": "local_index",
+      "canonicalPath": "scripts/recover-historical-ssh-quota.mjs",
+      "stableAlias": null,
+      "stableAliasReason": "Explicit owner-directed inspect, protected-copy rehearsal and apply CLI for enrolled SSH sources; not an ordinary test or shipped product command.",
+      "additionalAliases": [],
+      "callers": [
+        "test/historical-ssh-recovery.test.js",
+        "docs/reference/local-index-schema.md"
+      ],
+      "decision": "retain_as_explicit_historical_ssh_quota_recovery",
+      "provenance": "docs/reference/local-index-schema.md",
+      "provenanceReason": null,
+      "legacyPaths": []
+    },
+    {
       "classification": "reusable_benchmark",
       "owner": "local_refresh_performance",
       "canonicalPath": "scripts/benchmark-codex-history-cutoff.mjs",
@@ -498,7 +514,8 @@
       "additionalAliases": [],
       "callers": [
         "test/agent-guidance.test.js",
-        "test/root-workspace-hygiene.test.js"
+          "test/root-workspace-hygiene.test.js",
+          "test/tool-inventory.test.js"
       ],
       "decision": "retain_and_relocate_after_inventory",
       "provenance": null,

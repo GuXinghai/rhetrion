@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
+import { mkdtempSourceFixtureSync as mkdtempSync } from "./helpers/windows-source-fixture.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";

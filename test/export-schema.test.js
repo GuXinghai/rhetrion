@@ -131,12 +131,22 @@ function privacyReceipt() {
 test("compatibility admits the current export tuple and refuses stale or unknown parser, registry, and package versions", () => {
   const current = exportCompatibilityTuple();
   assert.equal(validateExportRecord("compatibility", current).valid, true);
-  for (const [path, stale] of [
-    [["implementation", "checkpointParserVersion"], "codex-checkpoint-state-v0.2"],
-    [["implementation", "checkpointScanVersion"], "codex-export-checkpoint-scan-v0.5"],
-    [["implementation", "packageVersion"], "0.1.26"],
-    [["providerAdapters", "openaiCodex", "sourceFormats", "rollout", "parserVersion"], "codex-log-scan-v9"],
-    [["registry", "version"], "telemetry-v0.1-registry-2026-09-22.1"],
+  for (const version of ["codex-export-checkpoint-scan-v0.9", "codex-export-checkpoint-scan-v0.10", "codex-export-checkpoint-scan-v0.11"]) {
+    const candidate = structuredClone(current);
+    candidate.implementation.checkpointScanVersion = version;
+    assert.equal(validateExportRecord("compatibility", candidate).valid, true, version);
+  }
+  for (const version of ["codex-log-scan-v13", "codex-log-scan-v14", "codex-log-scan-v15", "codex-log-scan-v16"]) {
+    const candidate = structuredClone(current);
+    candidate.providerAdapters.openaiCodex.sourceFormats.rollout.parserVersion = version;
+    assert.equal(validateExportRecord("compatibility", candidate).valid, true, version);
+  }
+  for (const [path, stale, keyword] of [
+    [["implementation", "checkpointParserVersion"], "codex-checkpoint-state-v0.2", "const"],
+    [["implementation", "checkpointScanVersion"], "codex-export-checkpoint-scan-v0.5", "enum"],
+    [["implementation", "packageVersion"], "0.1.26", "const"],
+    [["providerAdapters", "openaiCodex", "sourceFormats", "rollout", "parserVersion"], "codex-log-scan-v9", "enum"],
+    [["registry", "version"], "telemetry-v0.1-registry-2026-09-22.1", "const"],
   ]) {
     for (const version of [stale, "unreviewed-future-version"]) {
       const candidate = structuredClone(current);
@@ -144,7 +154,7 @@ test("compatibility admits the current export tuple and refuses stale or unknown
       parent[path.at(-1)] = version;
       const result = validateExportRecord("compatibility", candidate);
       assert.equal(result.valid, false);
-      assert.ok(result.errors.some((error) => error.path === `/${path.join("/")}` && error.keyword === "const"));
+      assert.ok(result.errors.some((error) => error.path === `/${path.join("/")}` && error.keyword === keyword));
     }
   }
 });

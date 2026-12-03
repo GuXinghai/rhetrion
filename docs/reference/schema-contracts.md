@@ -222,6 +222,11 @@ reuses a scheduled deadline. Exact duplicate observations retain coverage
 from each contributing dataset. A rolling forecast uses only distinct cycles
 whose last observation precedes the new cycle's first observation.
 
+The quota-analysis public API owns `SSH_QUOTA_RESET_TOLERANCE_MS` (60,000 ms).
+SSH trajectory admission and weekly API projections use this same tolerance
+for inferred reset timestamps; explicit reset evidence retains its exact match
+requirement. This does not change reset classification or persisted formats.
+
 
 ## Local model performance
 

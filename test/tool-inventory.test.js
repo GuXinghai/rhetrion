@@ -25,6 +25,7 @@ import {
   formatToolInventoryReport,
 } from "../tools/operations/check-tool-inventory.mjs";
 import { extractEsmImports } from "../scripts/lib/esm-imports.mjs";
+import { ROOT_WORKSPACE_POLICY } from "../scripts/check-root-workspace-hygiene.mjs";
 
 const REPOSITORY_ROOT = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -165,6 +166,7 @@ function runNode(entrypoint, cwd, arguments_ = []) {
 
 async function sourceFiles(rootDirectory) {
   const files = [];
+  const rootEntries = new Set([...ROOT_WORKSPACE_POLICY.files, ...ROOT_WORKSPACE_POLICY.directories]);
   const extensions = new Set([".js", ".mjs", ".ts", ".mts"]);
   const excludedDirectories = new Set([
     ".git",
@@ -180,6 +182,9 @@ async function sourceFiles(rootDirectory) {
       withFileTypes: true,
     });
     for (const entry of entries) {
+      // Apply the reviewed root boundary while retaining new source files
+      // inside it. Unrelated local evidence is not repository tool code.
+      if (directory === rootDirectory && !rootEntries.has(entry.name)) continue;
       if (excludedDirectories.has(entry.name)) continue;
       const path = join(directory, entry.name);
       if (entry.isDirectory()) {
@@ -294,10 +299,10 @@ test("the checked-in inventory classifies every retained tool entry point and np
     true,
     formatToolInventoryReport(result),
   );
-  // Includes the explicit timing transition command and native-backed helper.
+  // Includes the explicit historical SSH recovery command.
   // Keep exact counts: future executables still require an ownership decision.
-  assert.equal(result.records, 90);
-  assert.equal(result.candidates.length, 91);
+  assert.equal(result.records, 91);
+  assert.equal(result.candidates.length, 92);
   assert.ok(result.aliases >= 25);
 });
 

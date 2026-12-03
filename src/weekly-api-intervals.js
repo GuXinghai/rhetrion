@@ -1,7 +1,7 @@
 import { addUsdStrings, APP_OFFICIAL_PRICE_CARDS } from "@app-usagemonitor/accounting";
-import { SSH_QUOTA_RESET_TOLERANCE_MS } from "./local-index-ssh-identity.js";
 import { classifyUsageAttribution, planEraForInterval,
-  planAttributionContextKey, QUOTA_RESET_CLASSIFICATION_POLICY } from "@app-usagemonitor/quota-analysis";
+  planAttributionContextKey, QUOTA_RESET_CLASSIFICATION_POLICY,
+  SSH_QUOTA_RESET_TOLERANCE_MS } from "@app-usagemonitor/quota-analysis";
 
 export const WEEKLY_API_INTERVAL_VERSION = "weekly-api-interval-v2";
 const contextKey = planAttributionContextKey("openai_codex", "codex");

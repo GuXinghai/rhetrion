@@ -8,7 +8,7 @@ const builder = createRequire(require.resolve('electron-builder/package.json'));
 const app = createRequire(builder.resolve('app-builder-lib/package.json'));
 
 test('builder file inclusion and exclusion retain patched minimatch semantics', () => {
-  assert.equal(app('minimatch/package.json').version, '11.0.1');
+  assert.equal(app('minimatch/package.json').version, '11.0.9');
   const { Minimatch } = app('minimatch');
   const { createFilter } = app('app-builder-lib/out/util/filter.js');
   const root = join(process.cwd(), 'synthetic-app');
@@ -30,8 +30,18 @@ test('builder file inclusion and exclusion retain patched minimatch semantics', 
 test('transitive universal consumer retains its named CommonJS matcher API', () => {
   // Resolve the retained dependency only; never execute another platform's packaging.
   const universal = createRequire(app.resolve('@electron/universal/package.json'));
-  assert.equal(universal('minimatch/package.json').version, '11.0.1');
+  assert.equal(universal('minimatch/package.json').version, '11.0.9');
   const { minimatch } = universal('minimatch');
   assert.equal(minimatch('nested/Info.plist', '*.plist', { matchBase: true }), true);
   assert.equal(minimatch('nested/addon.node', '*.plist', { matchBase: true }), false);
+});
+
+test('escaped literal names retain leading negation and comment characters', () => {
+  const { escape, minimatch } = app('minimatch');
+  for (const literal of ['!private.txt', '#notes.md', 'braces{a,b}.txt']) {
+    const options = { magicalBraces: true };
+    const pattern = escape(literal, options);
+    assert.equal(minimatch(literal, pattern, options), true);
+    assert.equal(minimatch('unrelated.txt', pattern, options), false);
+  }
 });

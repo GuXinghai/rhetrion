@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { SSH_QUOTA_RESET_TOLERANCE_MS } from "@app-usagemonitor/quota-analysis";
 
 export const SSH_ROLLOUT_SOURCE_PREFIX = "codex-ssh-rollout:";
 const HEX = /^[a-f0-9]{64}$/u;
@@ -27,7 +28,6 @@ export function readSshQuotaBindings(raw, aliases) {
   return rows;
 }
 
-export const SSH_QUOTA_RESET_TOLERANCE_MS = 60_000;
 const SAMPLE_GAP = 10 * 60_000;
 const MAX_TRAJECTORY_READINGS = 100_000;
 const sameReset = (a, b) => Math.abs(a - b) <= SSH_QUOTA_RESET_TOLERANCE_MS;

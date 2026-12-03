@@ -375,7 +375,7 @@ test("input/output preflight rejects report aliases with another output", async 
       t.skip("filesystem does not allow the synthetic output-link fixtures");
       return;
     }
-    for (const alias of [hardlinkAlias, symlinkAlias]) {
+    for (const alias of aliases) {
       await assert.rejects(
         assertInputOutputPathsDistinct([], [output, alias]),
         { code: "CLI_PATH_SAFETY_OUTPUT_COLLISION" },

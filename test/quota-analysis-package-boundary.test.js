@@ -9,6 +9,7 @@ const TRACK_EXPORTS = Object.freeze([
   "buildResetEvidence",
   "continuityKey",
   "resetKey",
+  "SSH_QUOTA_RESET_TOLERANCE_MS",
 ]);
 const INCLUDED_ALLOWANCE_SPEED_EXPORTS = Object.freeze([
   "CODEX_INCLUDED_ALLOWANCE_SPEED_POLICY",
@@ -83,7 +84,9 @@ const SOURCE_HASHES = Object.freeze({
   "quota-tracks.js":
     // Reused reset schedules emit distinct cycle keys. Exact copies retain
     // each corroborating dataset when the measured series uses one point.
-    "fe6c4724bb33d08b9cf7d2525c5e4f6b303c006604c87516b95f31556244f8cc",
+    // Add the existing 60-second SSH tolerance to the shared public policy;
+    // the track algorithms are unchanged.
+    "81375cad962e1e2ac50c94319e07d37154bfaea2ec8e43948438fbe9207780a7",
   "quota-windows.js":
     // Re-pinned for the reviewed local-only quota display-name contract:
     // bounded provider copy cannot affect identity, calibration, or export,

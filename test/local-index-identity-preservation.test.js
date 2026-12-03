@@ -84,6 +84,7 @@ test("foreign and newer existing state are refused before salt creation or metad
     for (const [applicationId, code] of [[0, "local_index_family_mismatch"],
       [LOCAL_INDEX_STORE_APPLICATION_ID, "local_index_newer_version"]]) {
       const indexFile = join(workspace.state, `incompatible-${applicationId}.sqlite`);
+      if (process.platform === "win32") writeInitialProtectedFixtureFile(indexFile, "");
       const database = new DatabaseSync(indexFile);
       database.exec(`PRAGMA application_id = ${applicationId}; PRAGMA user_version = 999;
         CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES ('preserved')`);

@@ -303,6 +303,7 @@ async function fixture() {
   const stateRoot = join(root, "state");
   const codexHome = join(root, "home", ".codex");
   const staticRoot = join(resourceRoot, "public");
+  createProtectedFixtureDirectory(resourceRoot);
   createProtectedFixtureDirectory(stateRoot);
   await mkdir(staticRoot, { recursive: true });
   await mkdir(join(codexHome, "sessions"), {
@@ -344,7 +345,7 @@ async function fixture() {
     ["2026-07-24-monitoring-quality-report.html", "Quality detail"],
     ["2026-07-24-codex-work-account-usage-report.html", "Multi-surface detail"],
   ]) {
-    await writeFile(
+    writeInitialProtectedFixtureFile(
       join(resourceRoot, fileName),
       `<!doctype html><title>${title}</title>`,
     );

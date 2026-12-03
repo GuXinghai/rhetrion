@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { copyFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 
 import { maintainLocalIndex } from "../src/local-index-maintenance.js";
@@ -11,6 +13,7 @@ import {
   createLocalIndexWriter, openLocalIndexStore, upgradeLocalIndexV9ToV10,
 } from "../src/local-index-store.js";
 import { createWorkspace } from "./helpers/local-index-facts.js";
+import { writeInitialProtectedFixtureFile } from "./helpers/windows-owner-only-fixture.js";
 
 const IMPACT_TABLES = [
   "publication", "source_change", "change_fact_count", "impact_partition",
@@ -82,23 +85,23 @@ function installLegacyWorkRollupTriggers(file) {
 }
 
 function userVersion(file) {
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = readColdFixture(file);
   try { return Number(db.prepare("PRAGMA user_version").get().user_version); }
   finally { db.close(); }
 }
 
 function copyStore(sourceFile, targetFile) {
-  const db = new DatabaseSync(sourceFile, { readOnly: true });
-  try {
-    const target = targetFile.replaceAll("\\", "/").replaceAll("'", "''");
-    db.exec(`VACUUM INTO '${target}'`);
-  } finally {
-    db.close();
+  // Copy only the closed, checkpointed fixture. VACUUM INTO would create a new
+  // rollback-mode database rather than preserve the production WAL header.
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    assert.equal(existsSync(`${sourceFile}${suffix}`), false, "fixture must be cold before copying");
   }
+  if (process.platform === "win32") writeInitialProtectedFixtureFile(targetFile, readFileSync(sourceFile));
+  else copyFileSync(sourceFile, targetFile);
 }
 
 function counts(file) {
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = readColdFixture(file);
   try {
     return Object.fromEntries([
       "source", "usage_event", "quota_occurrence", "work_lifecycle_fact",
@@ -108,6 +111,12 @@ function counts(file) {
   } finally {
     db.close();
   }
+}
+
+// These synthetic stores are closed and checkpointed before inspection. A raw
+// readOnly WAL connection can create inherited-ACL coordination files on Windows.
+function readColdFixture(file) {
+  return new DatabaseSync(`${pathToFileURL(file).href}?immutable=1&mode=ro`, { readOnly: true });
 }
 
 test("a protected v9 copy upgrades atomically and matches the original facts", async () => {

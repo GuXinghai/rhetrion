@@ -47,6 +47,15 @@ pnpm run product:local:test
 installers, signing and updater availability are separate gates. Report missing
 prerequisites and baseline failures explicitly; do not lower checks for a green run.
 
+Build dependency security resolutions live in `pnpm-workspace.yaml`: cross-spawn
+7.1.2, minimatch 11.0.9 for the reviewed 9/10 consumers, and tar 8.0.2. The
+node-gyp 12.4.0 patch passes its downloaded archive stream through tar's `input`
+option while preserving the checksum pipeline and extraction filter. The OSV
+job runs the installed-consumer regressions before its unsuppressed scan;
+`test/build-dependency-security.test.js` uses synthetic headers and a loopback
+server to check both file and download extraction, checksum rejection, and
+Windows batch argument escaping. These source checks do not qualify an installer.
+
 ## Contracts and generated files
 
 Use reviewed public facades. Keep packages platform-neutral, local HTTP loopback-only,

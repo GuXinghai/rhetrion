@@ -65,7 +65,7 @@
     "test:changed": "node ./scripts/test-lanes.mjs changed",
     "test:changed:full": "node ./scripts/test-lanes.mjs changed --full",
     "test:portable": "node ./scripts/test-lanes.mjs portable",
-    "test:preflight": "npm run tools:root-workspace:check && node ./scripts/test-lanes.mjs preflight",
+    "test:preflight": "pnpm run tools:root-workspace:check && node ./scripts/test-lanes.mjs preflight",
     "tools": "node ./src/cli.js tools",
     "tools:inventory:check": "node ./tools/operations/check-tool-inventory.mjs",
     "tools:root-workspace:check": "node ./scripts/check-root-workspace-hygiene.mjs",

@@ -2,6 +2,7 @@ export {
   buildResetEvidence,
   continuityKey,
   resetKey,
+  SSH_QUOTA_RESET_TOLERANCE_MS,
 } from "./src/quota-tracks.js";
 
 export {

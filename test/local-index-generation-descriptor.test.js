@@ -89,11 +89,20 @@ test("metadata-only descriptors equal full reports for complete, future, provisi
   assert.equal(equalDescriptor(f.indexFile).coveredEndMs, NOW + 300_000);
   assert.equal(equalDescriptor(f.indexFile, NOW + 1).coveredEndMs, NOW + 300_001);
 
-  write(f.indexFile, database => {
-    database.exec("UPDATE source SET scanned_bytes=0 WHERE id=(SELECT MIN(id) FROM source)");
+  const scannedSource = write(f.indexFile, database => {
+    const row = database.prepare("SELECT id, scanned_bytes FROM source ORDER BY id LIMIT 1").get();
+    database.prepare("UPDATE source SET scanned_bytes=0 WHERE id=?").run(row.id);
+    return row;
   });
-  equalDescriptor(f.indexFile);
+  const pendingScan = equalDescriptor(f.indexFile);
+  assert.equal(pendingScan.status, "partial");
+  assert.equal(pendingScan.blockReason, "local_index_source_scan_pending");
+  assert.equal(pendingScan.usageProvenanceComplete, false);
+  assert.equal(pendingScan.toolProvenanceComplete, true);
   write(f.indexFile, database => {
+    // Finish the scan fixture before independently withholding tool provenance.
+    database.prepare("UPDATE source SET scanned_bytes=? WHERE id=?")
+      .run(scannedSource.scanned_bytes, scannedSource.id);
     database.exec(`INSERT INTO source_diagnostic(source_id,code,count)
       VALUES ((SELECT MIN(id) FROM source),'toolRecordsSkipped',1)
       ON CONFLICT(source_id,code) DO UPDATE SET count=1`);

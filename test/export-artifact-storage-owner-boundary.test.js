@@ -271,7 +271,9 @@ test("post-creation inspection preserves the primary error without deleting repl
       ownerStorageConfiguration({
         async directorySync() {
           await unlink(lockPath);
-          await symlink("foreign-secret", lockPath);
+          if (process.platform === "win32") {
+            sharedSyntheticWindowsProtection.filesystem.createFile(lockPath, Buffer.from("foreign-secret"));
+          } else await symlink("foreign-secret", lockPath);
           throw new Error("canary replacement sync");
         },
       }),
@@ -280,7 +282,8 @@ test("post-creation inspection preserves the primary error without deleting repl
       replacement.withExportDestinationLease(directory, async () => "never"),
       (error) => assertNoCanary(error, /directory synchronization failed/u),
     );
-    assert.equal((await lstat(lockPath)).isSymbolicLink(), true);
+    assert.equal((await lstat(lockPath)).isSymbolicLink(), process.platform !== "win32");
+    if (process.platform === "win32") assert.equal(await readFile(lockPath, "utf8"), "foreign-secret");
     await unlink(lockPath);
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -1058,11 +1061,16 @@ test("batch enumeration omits only pinned internal entries and retains the physi
 test("batch enumeration refuses a substituted lock instead of hiding it", async (t) => {
   const { context, destination, directory } = await batchFixture(t);
   const lock = join(directory, ".app-usagemonitor-export.lock");
-  const replacementTarget = `pid=${process.pid};token=00000000-0000-0000-0000-000000000000`;
+  const replacementToken = "00000000-0000-0000-0000-000000000000";
+  const replacementTarget = `pid=${process.pid};token=${replacementToken}`;
+  let enumerated = false;
   await assert.rejects(context.withOwnerOnlyExportDestinationBatch(destination, async (batch) => {
     await rename(lock, join(directory, "retained-lock"));
-    await symlink(replacementTarget, lock);
+    await writeSyntheticDestinationLock(lock, process.pid, replacementToken);
     await assert.rejects(context.enumerateOwnerOnlyExportDestinationEntries(batch), /batch lock changed/u);
+    enumerated = true;
   }));
-  assert.equal(await readlink(lock), replacementTarget);
+  assert.equal(enumerated, true, "the replacement must reach the batch identity check");
+  if (process.platform === "win32") assert.equal(JSON.parse(await readFile(lock, "utf8")).token, replacementToken);
+  else assert.equal(await readlink(lock), replacementTarget);
 });
