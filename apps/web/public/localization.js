@@ -181,7 +181,7 @@ export const WEB_MESSAGES = Object.freeze({
       || key.startsWith("performance.")
       || key.startsWith("dashboard.overview.")
       || key.startsWith("dashboard.views.")
-      || key === "dashboard.notice.details"
+      || key.startsWith("dashboard.notice.")
       || key === "dashboard.freshness.observation"
       || key === "dashboard.freshness.accountingAsOf"
       || key.startsWith("dashboard.recalculate.")

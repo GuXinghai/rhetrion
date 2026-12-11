@@ -24,6 +24,8 @@ current provider support.
 Choose the intended Codex folders, then use Refresh to advance bounded indexing.
 Long histories can need more than one pass. Keep unknown, partial, stale,
 unpriced and unattributed states visible; an unavailable observation is not zero.
+If a refresh reports a failure, select **Details** to view its error codes and
+**Copy** to copy them.
 
 Overview, usage, allowance and model-performance views describe recorded
 observations and estimates. They are not provider-authoritative billing or quota

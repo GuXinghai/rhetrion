@@ -315,6 +315,7 @@ export function createRefreshCoordinator({
       }
       cancelled = outcome === "cancelled";
       if (!cancelled
+          && !finalRefreshState?.errors?.length
           && finalRefreshState?.result?.accounting?.repair?.status === "unavailable") {
         view.notice({
           titleKey: "dashboard.recalculate.failedTitle",
@@ -338,7 +339,8 @@ export function createRefreshCoordinator({
         refreshProgressClock = null;
         view.progress("Loading saved results…");
         await view.reload();
-        view.notice({
+        if (finalRefreshState?.errors?.length) view.publishResult(finalRefreshState);
+        else view.notice({
           titleKey: "refresh.resourceTitle",
           copyKey: "refresh.resourceCopy",
           kind: "warning",
@@ -356,6 +358,11 @@ export function createRefreshCoordinator({
         return;
       }
       if (outcome !== "succeeded") {
+        if (finalRefreshState?.errors?.length) {
+          sidebarResultKey = "refresh.sidebar.failed";
+          view.publishResult(finalRefreshState);
+          return;
+        }
         // The companion stamps failures with a fixed step name and a bounded
         // machine code; carrying them here is the difference between "it did
         // not finish" and something a person can act on.
@@ -512,7 +519,7 @@ export function createRefreshCoordinator({
         if (await view.reload() !== false) {
           if (["failed", "cancelled"].includes(refresh.status)) {
             view.summary(refresh.status === "cancelled" ? "refresh.sidebar.cancelled" : "refresh.sidebar.failed");
-            if (refresh.status === "failed") view.notice({ titleKey: "refresh.failedTitle", copyKey: "refresh.failedCopy", kind: "error" });
+            if (refresh.status === "failed") view.publishResult(refresh);
           } else {
             view.summary(refresh.status === "degraded" ? "refresh.sidebar.partial" : "refresh.stage.complete", { success: refresh.status === "succeeded" });
             view.publishResult(refresh);

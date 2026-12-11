@@ -1001,15 +1001,17 @@ fixed code; observer failures cannot change proof, retry or quarantine.
 | `lineage_dependency_invalid` | A required present ancestor is already quarantined |
 | `lineage_parent_changed`, `lineage_parent_short_read` | Guarded parent state changed, or a positional read returned fewer bytes than requested |
 | `lineage_parent_open_failed`, `lineage_parent_read_failed`, `lineage_parent_close_failed` | The corresponding I/O operation failed; no OS error text or path is projected |
+| `codex_rollout_source_hardlinked`, `codex_rollout_source_symlink`, `codex_rollout_source_not_regular`, `codex_rollout_source_owner_mismatch` | The source failed the corresponding file admission check |
+| `codex_rollout_source_access_denied`, `codex_rollout_source_stat_failed` | The file operation was denied or named file metadata could not be read |
 
 Stable subcodes count selected quarantined logical groups; shared rejected
 cutoffs retain their cause while avoiding repeated prefix reads within a pass.
-Transient subcodes count failed attempts before bounded discovery retry. They
-never establish durable invalid lineage. Cancellation and resource limits
-retain their own control errors. These diagnostics do not enter the database,
-discovery fingerprints or persisted caches. Existing durable reason enums and
-schema versions stay unchanged; old generic receipts cannot prove a subcause
-retroactively.
+The I/O and admission codes count failed attempts without establishing durable
+invalid lineage. At retry exhaustion, a confirmed I/O or admission code becomes
+the index failure code. An observed source race keeps the generic source-change
+code. Cancellation and resource limits retain their own control errors. These
+diagnostics do not enter the database, discovery fingerprints or persisted
+caches.
 
 When a retained API source is explicitly excluded from subscription statistics,
 its open historical gaps may become `superseded`, rather than `repaired`.

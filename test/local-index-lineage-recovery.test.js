@@ -97,6 +97,24 @@ test("discovery retries are bounded and cancellation preserves the prior facts",
   assert.deepEqual(f.facts(), expected);
 });
 
+test("a multiply linked parent reports the originating error and preserves published facts", async t => {
+  const f = await fixture(t), expected = f.facts(), ports = createLocalCodexLogPorts();
+  const scanner = createCodexLogSources({ ...ports, filesystem: { ...ports.filesystem,
+    async openReadOnlyNoFollow(path) {
+      const handle = await ports.filesystem.openReadOnlyNoFollow(path);
+      if (path !== f.parent) return handle;
+      return { close: () => handle.close(), async stat() {
+        const stats = await handle.stat();
+        stats.nlink = 2;
+        return stats;
+      } };
+    },
+  } });
+  await assert.rejects(refreshLocalIndex({ ...f.options, discover: scanner.discoverCodexRolloutInfos }),
+    { code: "codex_rollout_source_hardlinked" });
+  assert.deepEqual(f.facts(), expected);
+});
+
 for (const admitted of [false, true]) test(`verified replay repairs a legacy gap with admitted=${admitted} and remains replay-safe`, async t => {
   const f = await fixture(t), expected = f.facts().usage;
   legacyQuarantine(f, { admitted });

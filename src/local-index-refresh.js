@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 
 import {
+  CODEX_LOG_SOURCE_FAILURE_CODES,
   createLeadingRateLimitGate,
   RESPONSE_MODEL_RECOVERY_VERSION,
 } from "./providers/codex/logs.js";
@@ -696,7 +697,10 @@ export async function refreshLocalIndex({
       } catch (error) {
         if (error?.code !== "codex_log_source_changed") throw error;
         signal?.throwIfAborted();
-        if (discoveryRetries++ >= 2) throw fixedError("codex_rollout_source_changed");
+        if (discoveryRetries++ >= 2) {
+          throw fixedError(CODEX_LOG_SOURCE_FAILURE_CODES.includes(error.failureCode)
+            ? error.failureCode : "codex_rollout_source_changed");
+        }
         continue;
       }
       timing.flush();

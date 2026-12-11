@@ -16,7 +16,7 @@ const source = await readFile(new URL("../public/app.js", import.meta.url), "utf
 
 function productionFunction(name) {
   const match = source.match(new RegExp(
-    `^(?:async )?function ${name}\\([\\s\\S]*?^\\}`, "mu",
+    `^(?:async )?function ${name}\\([\\s\\S]*?^\\}\\r?$`, "mu",
   ));
   assert.ok(match, `${name} is exercised from production source`);
   return match[0];
@@ -796,6 +796,30 @@ test("source changes explain that no new history index was published", () => {
   }
 });
 
+test("refresh details display and copy the exact companion errors", async () => {
+  const { context, calls } = refreshHarness({ refreshStates: [{
+    status: "failed",
+    errorCode: "refresh_failed",
+    errors: ["codex_rollout_source_hardlinked", "app_server_unavailable"],
+  }] });
+  const clipboard = [];
+  context.visibleConnectionNotice = null;
+  context.window.getSelection = () => null;
+  context.navigator = { clipboard: { async writeText(text) { clipboard.push(text); } } };
+  for (const name of ["showConnectionNotice", "renderConnectionNotice", "copyConnectionErrors"]) {
+    runInContext(productionFunction(name), context);
+  }
+  await context.requestRefresh();
+  const expected = "codex_rollout_source_hardlinked\napp_server_unavailable";
+  assert.equal(context.$("#connection-errors").textContent, expected);
+  assert.equal(context.$("#connection-copy").hidden, true);
+  assert.equal(context.$("#connection-copy-errors").hidden, false);
+  assert.equal(calls.includes("diagnostic"), false);
+  await context.copyConnectionErrors();
+  assert.deepEqual(clipboard, [expected]);
+  assert.equal(context.$("#connection-copy-errors").textContent, "Copied");
+});
+
 test("usage failures cannot claim completion, mask accounting failure or claim retries stopped", () => {
   for (const locale of SUPPORTED_LOCALES) {
     for (const [failedStep, result, copyKey] of [
@@ -1549,7 +1573,8 @@ test("real controller timeout ends observation only after its writer settles", a
     assert.equal(harness.context.refreshCoordinator.state().running, false);
     assert.equal(harness.context.refreshCoordinator.state().observing, false);
     assert.equal(harness.context.$("#sidebar-refresh-summary").textContent, "Refresh failed");
-    assert.equal(harness.notices.at(-1).title, translate("refresh.failedTitle", {}, "en-US"));
+    assert.equal(harness.notices.at(-1).titleKey, "refresh.failedTitle");
+    assert.deepEqual(harness.notices.at(-1).errors, ["refresh_timed_out"]);
   } finally {
     work.resolve();
     await controller.whenSettled();

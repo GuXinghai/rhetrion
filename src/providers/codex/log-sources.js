@@ -107,17 +107,37 @@ function createDiscoveryLimiter(limits) {
   };
 }
 
+export const CODEX_LOG_SOURCE_FAILURE_CODES = Object.freeze([
+  "codex_rollout_source_hardlinked",
+  "codex_rollout_source_symlink",
+  "codex_rollout_source_not_regular",
+  "codex_rollout_source_owner_mismatch",
+  "codex_rollout_source_access_denied",
+  "codex_rollout_source_stat_failed",
+  "lineage_parent_open_failed",
+  "lineage_parent_read_failed",
+  "lineage_parent_short_read",
+  "lineage_parent_close_failed",
+]);
+
 export class CodexLogSourceChangedError extends Error {
-  constructor() {
+  constructor(failureCode = null) {
     super("Codex log source changed during scan; retry");
     this.name = "CodexLogSourceChangedError";
     this.code = "codex_log_source_changed";
     this.retryable = true;
+    this.failureCode = CODEX_LOG_SOURCE_FAILURE_CODES.includes(failureCode) ? failureCode : null;
   }
 }
 
-function sourceChanged() {
-  throw new CodexLogSourceChangedError();
+function sourceChanged(failureCode) {
+  throw new CodexLogSourceChangedError(failureCode);
+}
+
+function sourceAccessFailure(error, fallback) {
+  if (error?.code === "EACCES" || error?.code === "EPERM") return "codex_rollout_source_access_denied";
+  if (error?.code === "ELOOP") return "codex_rollout_source_symlink";
+  return fallback;
 }
 
 export function rethrowScannerControlError(error) {
@@ -170,10 +190,8 @@ export function createCodexLogSources({ filesystem, lineReader }) {
     if (!fields.every(field => typeof stats?.[field] === "bigint")
         || typeof stats.nlink !== "bigint") return null;
     if (stats.dev < 0n || stats.dev > UINT64_MAX || stats.ino < 0n || stats.ino > UINT128_MAX
-        || stats.size < 0n || stats.size > BigInt(Number.MAX_SAFE_INTEGER)
-        || !stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1n) sourceChanged();
-    const uid = filesystem.currentUid();
-    if (uid !== null && stats.uid !== BigInt(uid)) sourceChanged();
+        || stats.size < 0n || stats.size > BigInt(Number.MAX_SAFE_INTEGER)) sourceChanged();
+    assertRegularSource(stats, true);
     return fields.map(field => String(stats[field])).join(":");
   }
 
@@ -217,10 +235,18 @@ export function createCodexLogSources({ filesystem, lineReader }) {
     });
   }
 
+  function assertRegularSource(stats, exact = false) {
+    if (stats.isSymbolicLink()) sourceChanged("codex_rollout_source_symlink");
+    if (!stats.isFile()) sourceChanged("codex_rollout_source_not_regular");
+    const oneLink = exact ? 1n : 1;
+    if (stats.nlink > oneLink) sourceChanged("codex_rollout_source_hardlinked");
+    if (stats.nlink !== oneLink) sourceChanged();
+    const uid = filesystem.currentUid();
+    if (uid !== null && stats.uid !== (exact ? BigInt(uid) : uid)) sourceChanged("codex_rollout_source_owner_mismatch");
+  }
+
   function assertActiveSourceStats(stats, expected = null) {
-    if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) sourceChanged();
-    const currentUid = filesystem.currentUid();
-    if (currentUid !== null && stats.uid !== currentUid) sourceChanged();
+    assertRegularSource(stats);
     if (expected && !sameSourceIdentity(stats, expected)) sourceChanged();
   }
 
@@ -228,8 +254,9 @@ export function createCodexLogSources({ filesystem, lineReader }) {
     let stats;
     try {
       stats = await filesystem.lstatPath(path);
-    } catch {
-      sourceChanged();
+    } catch (error) {
+      rethrowScannerControlError(error);
+      sourceChanged(sourceAccessFailure(error, error?.code === "ENOENT" ? null : "codex_rollout_source_stat_failed"));
     }
     assertActiveSourceStats(stats, expected);
     return stats;
@@ -1105,9 +1132,16 @@ export function createCodexLogSources({ filesystem, lineReader }) {
       let proof = null;
       let failure = null;
       let readFailure = "lineage_parent_open_failed";
-      let changedCode = null;
       let pendingError = null;
-      const changed = code => { changedCode = code; sourceChanged(); };
+      function rejectParent(error) {
+        pendingError = error;
+        rethrowScannerControlError(error);
+        const changed = error?.code === "codex_log_source_changed" || error?.code === "codex_rollout_source_changed";
+        const failureCode = changed ? error.failureCode : sourceAccessFailure(error, readFailure);
+        pendingError = new CodexLogSourceChangedError(failureCode);
+        reportLineage(pendingError.failureCode ?? "lineage_parent_changed");
+        throw pendingError;
+      }
       try {
         throwIfAborted(signal);
         resourceGuard?.checkRuntime();
@@ -1117,7 +1151,7 @@ export function createCodexLogSources({ filesystem, lineReader }) {
         const stats = await handle.stat();
         assertActiveSourceStats(stats, parent);
         openedState = stats;
-        if (stats.size !== (parent.physicalSize ?? parent.size)) changed("lineage_parent_changed");
+        if (stats.size !== (parent.physicalSize ?? parent.size)) sourceChanged();
         if (base.endByteOffset > parent.size) {
           historyCutoffProofs.delete(key);
           failure = "lineage_cutoff_out_of_bounds";
@@ -1160,7 +1194,7 @@ export function createCodexLogSources({ filesystem, lineReader }) {
               resourceGuard?.checkRuntime();
               const length = Math.min(buffer.length, base.endByteOffset - bytes);
               const read = await handle.read(buffer, 0, length, bytes);
-              if (read.bytesRead !== length) changed("lineage_parent_short_read");
+              if (read.bytesRead !== length) sourceChanged("lineage_parent_short_read");
               let from = 0;
               for (;;) {
                 const newline = buffer.indexOf(0x0a, from);
@@ -1196,8 +1230,6 @@ export function createCodexLogSources({ filesystem, lineReader }) {
         resourceGuard?.checkRuntime();
       } catch (error) {
         historyCutoffProofs.delete(key);
-        pendingError = error;
-        rethrowScannerControlError(error);
         // An unreadable or changing dependency is not proof of invalid lineage.
         // Refuse this discovery pass before any writer can quarantine its child.
         if (error?.code === "codex_rollout_content_invalid" && openedState !== null) {
@@ -1210,18 +1242,12 @@ export function createCodexLogSources({ filesystem, lineReader }) {
               if (!sameSourceState(openedState, settled) || !sameSourceState(settled, named)) sourceChanged();
             }
           } catch (verificationError) {
-            pendingError = verificationError;
-            rethrowScannerControlError(verificationError);
-            reportLineage(verificationError?.code === "codex_log_source_changed"
-              ? "lineage_parent_changed" : "lineage_parent_read_failed");
-            sourceChanged();
+            rejectParent(verificationError);
           }
           valid = false;
           failure = "lineage_parent_content_invalid";
         } else {
-          reportLineage(changedCode ?? (["codex_log_source_changed", "codex_rollout_source_changed"].includes(error?.code)
-            ? "lineage_parent_changed" : readFailure));
-          sourceChanged();
+          rejectParent(error);
         }
       } finally {
         try { await handle?.close(); }
@@ -1230,8 +1256,10 @@ export function createCodexLogSources({ filesystem, lineReader }) {
           rethrowScannerControlError(pendingError);
           rethrowScannerControlError(error);
           throwIfAborted(signal);
-          reportLineage("lineage_parent_close_failed");
-          sourceChanged();
+          if (pendingError === null) {
+            reportLineage("lineage_parent_close_failed");
+            sourceChanged("lineage_parent_close_failed");
+          }
         }
         if (!valid && failure !== null) rejectedHistoryCutoffs.set(key, failure);
         if (signal?.aborted) { historyCutoffProofs.delete(key); throwIfAborted(signal); }

@@ -3028,6 +3028,7 @@ test("a degraded index failure keeps its fixed HTTP code and a bounded rate-limi
       const {refresh} = await fetch(`${base}/api/local/refresh`).then(r => r.json());
       assert.equal(refresh.failureCode, 'codex_response_usage_legacy_conflict');
       assert.equal(refresh.result.unifiedIndex.errorCode, refresh.failureCode);
+      assert.deepEqual(refresh.errors, [refresh.failureCode]);
       assert.equal(JSON.stringify(refresh).includes('synthetic private payload'), false);
     }
     await waitFor(async () => {

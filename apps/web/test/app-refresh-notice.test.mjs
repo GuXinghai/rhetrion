@@ -4,7 +4,6 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 
 import { createRefreshCoordinator } from "../public/refresh-coordinator.js";
-import { translate } from "../public/localization.js";
 
 const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
 
@@ -40,30 +39,18 @@ function publicationHarness({ refreshStatus, view = {}, events = {}, documentRef
   });
 }
 
-test("overview refresh failures use localized safe copy instead of internal codes", async () => {
-  for (const locale of ["en-US", "zh-Hans", "es"]) {
-    for (const statusName of ["failed", "cancelled"]) {
-      const notices = [];
-      const code = "codex_rollout_generation_ambiguous";
-      const coordinator = publicationHarness({
-        refreshStatus: async () => ({
-          refresh: {
-            finishedAt: `2026-10-19T10:00:0${statusName === "failed" ? "1" : "2"}.000Z`,
-            status: statusName, failureCode: code, errorCode: "local_index_schema_newer",
-          },
-        }),
-        view: { notice: notice => notices.push(notice) },
-      });
-      await coordinator.observeOverviewPublication();
-      assert.equal(notices.length, statusName === "cancelled" ? 0 : 1);
-      if (statusName === "cancelled") continue;
-      assert.equal(notices[0].titleKey, "refresh.failedTitle");
-      assert.equal(translate(notices[0].titleKey, {}, locale), translate("refresh.failedTitle", {}, locale));
-      assert.equal(translate(notices[0].copyKey, {}, locale), translate("refresh.failedCopy", {}, locale));
-      assert.equal(notices[0].kind, "error");
-      assert.equal(translate(notices[0].copyKey, {}, locale).includes(code), false);
-      assert.equal(translate(notices[0].copyKey, {}, locale).includes("local_index_schema_newer"), false);
-    }
+test("automatic refresh passes through the failure receipt once and does not report cancellation as an error", async () => {
+  for (const status of ["failed", "cancelled"]) {
+    const receipts = [];
+    const refresh = { finishedAt: "2026-10-19T10:00:00.000Z", status,
+      ...(status === "failed" ? { errors: ["codex_rollout_source_hardlinked"] } : {}) };
+    const coordinator = publicationHarness({
+      refreshStatus: async () => ({ refresh }),
+      view: { publishResult: receipt => receipts.push(receipt) },
+    });
+    await coordinator.observeOverviewPublication();
+    await coordinator.observeOverviewPublication();
+    assert.deepEqual(receipts, status === "failed" ? [refresh] : []);
   }
 });
 

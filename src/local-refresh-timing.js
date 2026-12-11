@@ -1,4 +1,5 @@
 import { performance } from "node:perf_hooks";
+import { CODEX_LOG_SOURCE_FAILURE_CODES } from "./providers/codex/logs.js";
 
 // A closed, content-free, process-local diagnostic contract. Parent spans are
 // inclusive; concurrent or nested spans must never be summed as total time.
@@ -27,7 +28,9 @@ export const LOCAL_REFRESH_TIMING_STAGES = Object.freeze([
 ]);
 const STAGES = new Set(LOCAL_REFRESH_TIMING_STAGES);
 const REUSE_PHASES = new Set(["proof_before", "lookup", "proof_after", "remember", "index"]);
+const SOURCE_FAILURE_CODES = new Set(CODEX_LOG_SOURCE_FAILURE_CODES);
 const REUSE_CODES = new Set([
+  ...SOURCE_FAILURE_CODES,
   "context_unavailable", "file_unavailable", "session_limit", "generation_changed",
   "origins_unavailable", "origins_unknown", "identity_changed", "proof_available",
   "proof_unavailable", "retained_absent", "inputs_changed", "clock_invalid", "expired",
@@ -43,8 +46,7 @@ const REUSE_CODES = new Set([
   "lineage_parent_missing", "lineage_cutoff_out_of_bounds", "lineage_cutoff_ordinal_invalid",
   "lineage_cutoff_truncated", "lineage_cutoff_boundary_invalid", "lineage_cutoff_line_count_mismatch",
   "lineage_parent_content_invalid", "lineage_physical_cycle", "lineage_logical_cycle", "lineage_dependency_invalid",
-  "lineage_parent_changed", "lineage_parent_short_read", "lineage_parent_open_failed",
-  "lineage_parent_read_failed", "lineage_parent_close_failed",
+  "lineage_parent_changed",
 ]);
 const ORIGIN_CODES = new Set([
   "requested", "known", "unknown", "thread_row_missing", "thread_row_invalid",
@@ -61,7 +63,7 @@ export function reportLocalRefreshOriginDiagnostic(observer, phase, code, count)
 export function reportLocalRefreshReuseDiagnostic(observer, phase, code) {
   if (phase === "index" && typeof code === "string" && /^rescan_[a-z_]+$/u.test(code) && !REUSE_CODES.has(code)) code = "rescan_other";
   if (typeof observer !== "function" || !REUSE_PHASES.has(phase) || !REUSE_CODES.has(code)
-      || code.startsWith("lineage_") && phase !== "index") return;
+      || (code.startsWith("lineage_") || SOURCE_FAILURE_CODES.has(code)) && phase !== "index") return;
   try { Promise.resolve(observer(Object.freeze({ phase, code }))).catch(() => {}); }
   catch { /* Diagnostic observers cannot affect the cache gate. */ }
 }
@@ -137,7 +139,7 @@ export function createLocalRefreshTimingRecorder({ clock = monotonicNow } = {}) 
     recordReuse(value) {
       if (finished || !value || Object.keys(value).sort().join() !== "code,phase"
           || !REUSE_PHASES.has(value.phase) || !REUSE_CODES.has(value.code)
-          || value.code.startsWith("lineage_") && value.phase !== "index") return;
+          || (value.code.startsWith("lineage_") || SOURCE_FAILURE_CODES.has(value.code)) && value.phase !== "index") return;
       const key = `${value.phase}:${value.code}`;
       const row = reuse.get(key) ?? { phase: value.phase, code: value.code, calls: 0 };
       if (row.calls < Number.MAX_SAFE_INTEGER) row.calls++;

@@ -955,6 +955,7 @@ function showConnectionNotice({
   copyKey = null,
   copyFn = null,
   copyValues = null,
+  errors = [],
   kind = "warning",
   showDemo = false,
   showCheck = false,
@@ -963,6 +964,7 @@ function showConnectionNotice({
     copy,
     copyKey,
     copyFn,
+    errors,
     ...(copyValues === null ? {} : { copyValues }),
     kind,
     showCheck,
@@ -981,6 +983,7 @@ function renderConnectionNotice() {
     copyKey,
     copyFn = null,
     copyValues = null,
+    errors = [],
     kind,
     showCheck,
     showDemo,
@@ -997,17 +1000,60 @@ function renderConnectionNotice() {
   } else {
     setProductText($("#connection-title"), title);
   }
-  if (copyFn) {
+  const errorText = Array.isArray(errors) ? errors.join("\n") : "";
+  const errorOutput = $("#connection-errors");
+  const copyButton = $("#connection-copy-errors");
+  if (errorOutput.textContent !== errorText) {
+    setRawText(errorOutput, errorText);
+    setLocalizedText(copyButton, "dashboard.notice.copyErrors");
+  }
+  errorOutput.hidden = !errorText;
+  copyButton.hidden = !errorText;
+  $("#connection-copy").hidden = Boolean(errorText);
+  if (errorText) {
+    $("#connection-copy").textContent = "";
+  } else if (copyFn) {
     setRawText($("#connection-copy"), copyFn());
   } else if (copyKey) {
     setLocalizedText($("#connection-copy"), copyKey, copyValues ?? {});
   } else {
     setProductText($("#connection-copy"), copy);
   }
-  $("#connection-check").hidden = !showCheck;
-  $("#demo-button").hidden = !showDemo;
+  $("#connection-check").hidden = Boolean(errorText) || !showCheck;
+  $("#demo-button").hidden = Boolean(errorText) || !showDemo;
   notice.hidden = false;
   if (notice.open) positionRefreshNotice();
+}
+
+async function copyConnectionErrors() {
+  const output = $("#connection-errors");
+  const text = output.textContent;
+  if (output.hidden || !text) return;
+
+  // A direct user gesture can copy a selection in Electron without granting
+  // the page clipboard permissions. Use the browser API where needed.
+  const selection = window.getSelection();
+  let copied = false;
+  if (selection) {
+    const previous = selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+    const range = document.createRange();
+    range.selectNodeContents(output);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    try { copied = document.execCommand("copy"); }
+    catch { /* Try the browser clipboard API. */ }
+    finally {
+      selection.removeAllRanges();
+      if (previous) selection.addRange(previous);
+    }
+  }
+  if (!copied && navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); copied = true; }
+    catch { /* Report the result through the button label. */ }
+  }
+  if (output.textContent !== text || output.hidden) return;
+  setLocalizedText($("#connection-copy-errors"), copied
+    ? "dashboard.notice.errorsCopied" : "dashboard.notice.copyErrorsFailed");
 }
 
 function hideConnectionNotice() {
@@ -1274,6 +1320,7 @@ function renderObservationConnectionState(data, recency) {
 }
 
 function quotaRefreshDisposition(refresh) {
+  if (refresh?.quota?.errorCode) return "failed";
   const result = refresh?.result?.quotaRefresh;
   if (result === null || typeof result !== "object" || Array.isArray(result)) return null;
   if (typeof result.errorCode === "string" && result.errorCode.length > 0) return "failed";
@@ -1325,12 +1372,13 @@ function refreshResultReceipt(refresh) {
   if (!refresh || typeof refresh !== "object") return null;
   const quota = refresh.result?.quotaRefresh;
   const sshStatus = refresh.result?.unifiedIndex?.sshCoverage?.status;
-  if (!quota && !sshStatus && refresh.status !== "degraded") return null;
+  if (!quota && !sshStatus && !["degraded", "failed"].includes(refresh.status)) return null;
   return JSON.stringify({
     refreshId: typeof refresh.refreshId === "string" ? refresh.refreshId : null,
     status: refresh.status ?? null,
     errorCode: typeof refresh.errorCode === "string" ? refresh.errorCode : null,
     failureCode: typeof refresh.failureCode === "string" ? refresh.failureCode : null,
+    errors: refresh.errors ?? null,
     quotaRefresh: quota ?? null,
     sshStatus: sshStatus ?? null,
   });
@@ -1346,11 +1394,22 @@ function renderCurrentObservationConnectionState() {
 }
 
 function publishRefreshResultNotice(refresh) {
-  if (!refresh || !["succeeded", "degraded"].includes(refresh.status)) return;
+  if (!refresh || !["succeeded", "degraded", "failed"].includes(refresh.status)) return;
   const disposition = quotaRefreshDisposition(refresh);
+  const errors = Array.isArray(refresh.errors) && refresh.errors.length > 0 ? refresh.errors : undefined;
   const receipt = refreshResultReceipt(refresh);
   if (receipt !== null && receipt === lastRefreshResultReceipt) return;
   if (receipt !== null) lastRefreshResultReceipt = receipt;
+  if (refresh.status === "failed") {
+    refreshResultNotice = {
+      titleKey: refresh.errorCode === "refresh_resource_limited" ? "refresh.resourceTitle" : "refresh.failedTitle",
+      copyKey: "refresh.failedCopy",
+      kind: "error",
+      errors,
+    };
+    showConnectionNotice(refreshResultNotice);
+    return;
+  }
   const sshStatus = refresh.result?.unifiedIndex?.sshCoverage?.status;
   const sshCopyKey = sshStatus === "partial" ? "refresh.ssh.partialCopy"
     : sshStatus === "configuration_invalid" ? "refresh.ssh.invalidCopy" : null;
@@ -1366,11 +1425,11 @@ function publishRefreshResultNotice(refresh) {
       ?? null;
     const skipped = finite(unifiedIndex?.generation?.skippedSourceCount, 0);
     const threads = finite(unifiedIndex?.generation?.skippedThreadCount, 0);
-    const historyFailureMessage = historyRefreshFailureMessage(refresh);
-    const failureMessage = quotaRefreshFailureMessage(refresh);
     // Composed on every render, never stored as text: the notice outlives a
     // language switch, and a stored sentence would stay in the old language.
     const composeCopy = () => {
+      const historyFailureMessage = historyRefreshFailureMessage(refresh);
+      const failureMessage = quotaRefreshFailureMessage(refresh);
       const degradedCopy = historyFailureMessage
         ? t(historyFailureMessage.copyKey, historyFailureMessage.copyValues)
         : skipped > 0 && !usageFailed
@@ -1400,7 +1459,8 @@ function publishRefreshResultNotice(refresh) {
         : disposition === "failed"
         ? skipped > 0 ? "refresh.degradedQuotaFailureTitle" : "refresh.quota.failureTitle"
         : "refresh.degradedTitle",
-      copyFn: composeCopy,
+      copyFn: errors ? null : composeCopy,
+      errors,
       kind: usageFailed || disposition === "failed"
         ? "error"
         : historyCoverageNoticeKind({
@@ -1416,7 +1476,7 @@ function publishRefreshResultNotice(refresh) {
     refreshResultNotice = disposition === "failed"
       ? {
         titleKey: "refresh.quota.failureTitle",
-        ...quotaRefreshFailureMessage(refresh),
+        ...(errors ? { errors } : quotaRefreshFailureMessage(refresh)),
         kind: "warning",
       }
       : {
@@ -1424,7 +1484,7 @@ function publishRefreshResultNotice(refresh) {
         copyKey: "refresh.quota.noNewCopy",
         kind: "info",
       };
-    if (sshCopyKey !== null) {
+    if (sshCopyKey !== null && !errors) {
       const { copyKey, copyValues } = refreshResultNotice;
       refreshResultNotice.copyFn = () => `${t(copyKey, copyValues ?? {})} ${t(sshCopyKey)}`;
     }
@@ -1437,7 +1497,7 @@ function publishRefreshResultNotice(refresh) {
     showConnectionNotice(refreshResultNotice);
     return;
   }
-  if ((disposition === "written" || sshStatus === "no_reported_gap"
+  if ((refreshResultNotice?.errors?.length || disposition === "written" || sshStatus === "no_reported_gap"
       && refreshResultNotice?.titleKey === "refresh.ssh.title") && refreshResultNotice !== null) {
     refreshResultNotice = null;
     renderCurrentObservationConnectionState();
@@ -9830,6 +9890,7 @@ $("#setup-refresh").addEventListener("click", () => {
 $("#cancel-refresh").addEventListener("click", cancelLocalAnalysis);
 $("#open-installed-app").addEventListener("click", openInstalledApp);
 $("#connection-check").addEventListener("click", checkLocalSetup);
+$("#connection-copy-errors").addEventListener("click", copyConnectionErrors);
 $("#companion-check").addEventListener("click", checkLocalSetup);
 $("#setup-check-again").addEventListener("click", checkLocalSetup);
 window.addEventListener("usagemonitor:automatic-refresh", handleElectronAutomaticRefresh);

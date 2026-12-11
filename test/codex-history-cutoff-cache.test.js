@@ -219,7 +219,10 @@ test("unsafe or missing named files, failed closes and cancelled proof reads can
     if (kind === "failed_close") f.state.failClose = true;
     if (kind === "cancel") f.state.onNamedStat = () => controller.abort();
     if (kind === "cancel") await assert.rejects(f.discover({ signal: controller.signal }), { name: "AbortError" });
-    else await assert.rejects(f.discover(), { code: "codex_log_source_changed" });
+    else await assert.rejects(f.discover(), { code: "codex_log_source_changed",
+      failureCode: kind === "unsafe_handle" ? "codex_rollout_source_hardlinked"
+        : kind === "unsafe_named" ? "codex_rollout_source_symlink"
+        : kind === "failed_close" ? "lineage_parent_close_failed" : null });
     assert.equal(f.counters.opens, f.counters.closes);
     f.state.unsafeNamed = false; f.state.unsafeHandle = false; f.state.failClose = false; f.state.onNamedStat = null;
     f.reset(); await f.discover(); assert.ok(f.counters.bytes > 0);
@@ -339,31 +342,41 @@ test("graph diagnostics distinguish absent metadata, ambiguous parents, cycles a
   }
 });
 
-test("transient cutoff diagnostics distinguish changed, open, read, short-read and close failures", async t => {
-  for (const kind of ["changed", "open_failed", "read_failed", "short_read", "close_failed"]) await t.test(kind, async () => {
+test("cutoff errors preserve the originating failure without leaking raw errors", async t => {
+  for (const [kind, expected] of [
+    ["changed", "lineage_parent_changed"],
+    ["open_failed", "lineage_parent_open_failed"],
+    ["denied", "codex_rollout_source_access_denied"],
+    ["read_failed", "lineage_parent_read_failed"],
+    ["short_read", "lineage_parent_short_read"],
+    ["close_failed", "lineage_parent_close_failed"],
+    ["short_read_and_close_failed", "lineage_parent_short_read"],
+  ]) await t.test(kind, async () => {
     const f = fixture(), codes = [];
     const first = await f.discover(); f.cacheInspections(first);
     const openOriginal = f.filesystem.openReadOnlyNoFollow;
     const filesystem = { ...f.filesystem, async openReadOnlyNoFollow(path) {
       if (kind === "open_failed") throw Error("synthetic-private-open");
+      if (kind === "denied") throw Object.assign(Error("synthetic-private-open"), { code: "EACCES" });
       const handle = await openOriginal(path);
       if (kind === "read_failed") return { ...handle, async stat() { throw Error("synthetic-private-stat"); } };
-      if (kind === "short_read") return { ...handle, async read(...args) {
+      if (kind.startsWith("short_read")) return { ...handle, async read(...args) {
         const result = await handle.read(...args); return { ...result, bytesRead: result.bytesRead - 1 };
       } };
       return handle;
     } };
     if (kind === "changed") f.state.onRead = file => { file.ctimeNs++; };
-    if (kind === "close_failed") f.state.failClose = true;
+    if (kind.endsWith("close_failed")) f.state.failClose = true;
     // New scanner and cached inspections isolate the cutoff reader from headers.
     const scanner = createCodexLogScanner({ filesystem, lineReader: f.lineReader });
     const options = { codexHome: HOME, startAt: "2026-07-30T10:00:00.000Z",
       inspectionCache: info => first.infos.find(x => x.path === info.path),
       onLineageDiagnostic: code => codes.push(code) };
-    await assert.rejects(scanner.discoverCodexRolloutInfos(options), { code: "codex_log_source_changed" });
-    assert.deepEqual(codes, [`lineage_parent_${kind}`]);
-    assert.doesNotMatch(JSON.stringify(codes), /synthetic|rollout|11111111|22222222/);
-    if (kind !== "open_failed") assert.equal(f.counters.opens, f.counters.closes);
+    await assert.rejects(scanner.discoverCodexRolloutInfos(options), { code: "codex_log_source_changed",
+      failureCode: kind === "changed" ? null : expected });
+    assert.deepEqual(codes, [expected]);
+    assert.doesNotMatch(JSON.stringify(codes), /synthetic|11111111|22222222/);
+    assert.equal(f.counters.opens, f.counters.closes);
   });
 });
 

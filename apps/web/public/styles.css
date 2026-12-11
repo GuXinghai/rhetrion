@@ -3808,6 +3808,7 @@ body[data-dashboard-page] #overview-screen { display: block; }
   box-shadow: 0 8px 24px rgb(0 0 0 / .15); font-size: 14px; line-height: 1.6;
 }
 .refresh-notice-content p { margin: 0; }
+.refresh-notice-content pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .refresh-notice-content .notice-actions:has(button:not([hidden])) { margin-top: 12px; }
 .overview-dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .overview-dialog-heading h2 { margin: 0; font: var(--weight-semibold) 18px var(--sans); }

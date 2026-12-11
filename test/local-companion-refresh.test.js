@@ -1678,7 +1678,7 @@ test("unified mode fails closed when the authoritative generation is missing or 
       },
       expectedUnifiedIndex: {
         status: "failed",
-        errorCode: "local_unified_index_refresh_failed",
+        errorCode: "local_unified_index_file_changed",
       },
       expectedAccountingError: "accounting_unified_source_unavailable",
       expectedCoverage: "unavailable",
@@ -4025,6 +4025,13 @@ test("refresh controller exposes only allowlisted unified-index failure codes", 
       "local_index_secret_unavailable",
       "local_unified_index_legacy_ordinals_unavailable",
       "codex_rollout_source_changed",
+      "codex_rollout_source_hardlinked",
+      "codex_rollout_source_access_denied",
+      "codex_rollout_source_symlink",
+      "lineage_parent_open_failed",
+      "lineage_parent_read_failed",
+      "lineage_parent_short_read",
+      "lineage_parent_close_failed",
     ].map((input) => ({ input, expected: input })),
     {
       input: "local_unified_index_file_changed",
@@ -4064,8 +4071,41 @@ test("refresh controller exposes only allowlisted unified-index failure codes", 
     assert.equal(status.failedStep, "unified_index");
     assert.equal(status.failureCode, fixture.expected);
     assert.equal(status.result.unifiedIndex.errorCode, fixture.expected);
+    assert.deepEqual(status.errors, [fixture.expected]);
     assert.equal(JSON.stringify(status).includes("/Users/private"), false);
   }
+});
+
+test("refresh error details report independent quota and index failures once", async () => {
+  for (const [indexCode, quotaCode] of [
+    [null, "app_server_unavailable"],
+    [null, "authentication_failure"],
+    [null, "request_failed"],
+    ["codex_rollout_source_hardlinked", "request_timeout"],
+  ]) {
+    const controller = new LocalCompanionRefreshController({
+      runner: async () => ({
+        quotaRefresh: { attempted: true, recordWritten: false, errorCode: quotaCode },
+        ...(indexCode ? { unifiedIndex: { status: "failed", errorCode: indexCode } } : {}),
+      }),
+      dataStore: { reload: async () => {} },
+    });
+    assert.equal(controller.start(), true);
+    await controller.whenSettled();
+    assert.deepEqual(controller.getStatus().errors, indexCode ? [indexCode, quotaCode] : [quotaCode]);
+  }
+
+  const quotaRefresh = { attempted: true, recordWritten: true, errorCode: null };
+  const controller = new LocalCompanionRefreshController({
+    runner: async ({ onQuotaReady }) => {
+      await onQuotaReady(quotaRefresh);
+      return { quotaRefresh };
+    },
+    dataStore: { async publishQuota() { throw new Error("synthetic write failure"); }, async reload() {} },
+  });
+  controller.start({ mode: "overview" });
+  await controller.whenSettled();
+  assert.deepEqual(controller.getStatus().errors, ["quota_publication_failed"]);
 });
 
 test("settled index, accounting and quota failures are recorded without changing their partial outcomes", async () => {

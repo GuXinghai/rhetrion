@@ -112,10 +112,12 @@ and browser consumers can still use the local refresh result independently.
 
 `GET /api/local/refresh` exposes content-free lineage subcodes in the existing
 process-local `timing.reuse` list (`phase: "index"`, fixed `code`, aggregate
-`calls`). They distinguish stable structural failures from retryable parent
-I/O or state changes. The [local index reference](local-index-schema.md)
-defines their vocabulary and retry semantics; persisted quarantine reasons
-and discovery receipt fingerprints are unchanged.
+`calls`). On failed or degraded refreshes, `refresh.errors` carries the
+available allowlisted error codes for the settled run, including independently
+failed quota collection. Codes appear once and carry no exception messages,
+paths or session data. The dashboard displays and copies these codes as sent.
+The [local index reference](local-index-schema.md) describes the source checks
+and how the index retains the originating error after bounded retries.
 
 The switch- and cache-continuity impact projections distinguish whole-period
 totals from the priced comparisons that remain usable when coverage is partial.

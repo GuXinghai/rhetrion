@@ -128,6 +128,7 @@ export {
 } from "./log-normalization.js";
 
 export {
+  CODEX_LOG_SOURCE_FAILURE_CODES,
   CodexLogSourceChangedError,
   codexRolloutDiscoveryReceipt,
   parseCodexRolloutFilename,

@@ -24,6 +24,7 @@ import {
 } from "./local-accounting-fast-path.js";
 import { writeLocalCollectorAccountingCache } from "./local-collector-state.js";
 import { EXPORT_RESOURCE_FAILURE_CODES } from "./export/index.js";
+import { CODEX_LOG_SOURCE_FAILURE_CODES } from "./providers/codex/logs.js";
 import {
   ACCOUNTING_CALIBRATION_DEFAULT_HOURS,
   accountingCalibrationDue,
@@ -36,7 +37,11 @@ import {
 
 const PUBLIC_REFRESH_ERROR_CODES = new Set([
   "app_server_unavailable",
+  "authentication_failure",
   "malformed_output",
+  "quota_publication_failed",
+  "request_failed",
+  "request_timeout",
   "temporary_disconnect",
 ]);
 const EARLY_HEADLINE_RECENT_RUN_BYTES = 128 * 1024 * 1024;
@@ -151,6 +156,7 @@ const ACCOUNTING_TERMINAL_FAILURE_CODES = new Set([
 // arbitrary internal string can still be well formed while carrying an
 // unreviewed diagnostic promise.
 const UNIFIED_INDEX_PUBLIC_ERROR_CODES = new Set([
+  ...CODEX_LOG_SOURCE_FAILURE_CODES,
   "local_index_family_mismatch",
   "local_index_newer_version",
   "local_index_file_invalid",
@@ -216,7 +222,7 @@ const DEFAULT_UNIFIED_INDEX_PUBLIC_ERROR_CODE =
   "local_unified_index_refresh_failed";
 const REFRESH_DIAGNOSTIC_CODES = new Set([
   "refresh_failed", "refresh_timed_out", "refresh_resource_limited", "refresh_degraded", "refresh_cancelled",
-  "accounting_rebuild_deferred", "collection_failed", "quota_publication_failed",
+  "accounting_rebuild_deferred", "collection_failed",
   "app_record_checkpoint_unavailable", "collector_invalid_size", "collector_unavailable",
   "local_collector_state_missing", "local_collector_state_unavailable", "local_collector_state_corrupt",
   "local_collector_state_schema_invalid", "local_collector_state_integrity_failed",
@@ -2047,7 +2053,8 @@ function publicUnifiedIndexResult(value) {
   if (value?.status !== "ingested") {
     return {
       status: "failed",
-      errorCode: DEFAULT_UNIFIED_INDEX_PUBLIC_ERROR_CODE,
+      errorCode: value?.status === "failed" ? safeUnifiedIndexPublicErrorCode(value.errorCode)
+        : DEFAULT_UNIFIED_INDEX_PUBLIC_ERROR_CODE,
     };
   }
   const generation = publicUnifiedGeneration(value);
@@ -2120,15 +2127,8 @@ export function publicRefreshResult(result, now = Date.now()) {
   }
   const indexing = publicIndexingResult(result?.indexing);
   if (indexing !== null) projected.indexing = indexing;
-  if (result?.unifiedIndex?.status === "ingested") {
+  if (["ingested", "failed"].includes(result?.unifiedIndex?.status)) {
     projected.unifiedIndex = publicUnifiedIndexResult(result.unifiedIndex);
-  } else if (result?.unifiedIndex?.status === "failed") {
-    projected.unifiedIndex = {
-      status: "failed",
-      errorCode: safeUnifiedIndexPublicErrorCode(
-        result.unifiedIndex.errorCode,
-      ),
-    };
   }
   if (result?.accounting?.status === "replay_safe"
       && safeCanonicalInstant(result.accounting.generatedAt) !== null
@@ -2478,7 +2478,12 @@ export class LocalCompanionRefreshController {
   getStatus() {
     const capabilities = this.#state.mode === null ? null : refreshCapabilities(this.#state.mode);
     const { quota, usage } = this.#subsystemStatuses();
+    const errors = ["failed", "degraded"].includes(this.#state.status) ? [...new Set([
+      this.#state.failureCode ?? this.#state.errorCode,
+      quota.errorCode,
+    ].map(normalizeLocalRefreshDiagnosticCode).filter(Boolean))] : [];
     return structuredClone({ ...this.#state, timing: this.#timing?.snapshot() ?? null, running: this.#inFlight !== null,
+      ...(errors.length > 0 ? { errors } : {}),
       capabilities, reason: this.#reason, repair: this.#repair, quota, usage,
       pending: this.#pendingRequest === null ? null : { mode: this.#pendingRequest.mode,
         repair: this.#pendingRequest.repair,
