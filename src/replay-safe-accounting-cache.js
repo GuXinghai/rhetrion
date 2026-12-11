@@ -201,7 +201,7 @@ export const REPLAY_SAFE_ACCOUNTING_SCHEMA_VERSION =
 
 // Analytic changes invalidate reuse without changing the preserved SQLite
 // artifact format. Advance for new quota fitting or interval attribution rules.
-export const ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION = "local-quota-analysis-v1";
+export const ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION = "local-quota-analysis-v2";
 
 export const REPLAY_SAFE_ACCOUNTING_SOURCE_MODES = Object.freeze([
   "unified",

@@ -464,7 +464,7 @@ test("provider accounting keeps reverted suffix spend and replacement work with 
       onUsage: (event) => events.push(event),
     });
 
-    assert.equal(result.parserVersion, "codex-log-scan-v16");
+    assert.equal(result.parserVersion, "codex-log-scan-v17");
     assert.deepEqual(events.map((event) => event.raw.input_tokens), [
       100,
       50,
@@ -625,7 +625,7 @@ test("a runtime quarantine remains a terminal historical gap after the source ro
   }
 });
 
-test("a descendant of runtime-damaged history also gets a terminal lineage cursor", async () => {
+test("damaged inline-parent history holds child legacy evidence without quarantining the child", async () => {
   const malformed = "{\"timestamp\":\"2026-07-25T00:00:00.500Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"";
   const { root, source } = await rolloutHome([
     sessionMeta(),
@@ -649,11 +649,13 @@ test("a descendant of runtime-damaged history also gets a terminal lineage curso
     ].join("\n"), { mode: 0o600 });
 
     const built = await build(root);
-    assert.equal(built.sourcesQuarantined, 2);
+    assert.equal(built.sourcesQuarantined, 1);
     assert.deepEqual(storeQuarantineCodes(root), [
       "codex_rollout_content_invalid",
-      "codex_rollout_lineage_invalid",
     ]);
+    assert.equal(withReadOnlyStore(storePath(root), db => db.prepare(
+      "SELECT COUNT(*) n FROM source_diagnostic WHERE code='parentReplayProofUnavailable' AND count>0",
+    ).get().n), 1);
 
     const unchanged = await ingest(root);
     assert.equal(unchanged.unchanged, true);
@@ -661,7 +663,7 @@ test("a descendant of runtime-damaged history also gets a terminal lineage curso
 
     await appendFile(source, `${malformed}\n`);
     const stillDamaged = await ingest(root);
-    assert.equal(stillDamaged.sourcesQuarantined, 2);
+    assert.equal(stillDamaged.sourcesQuarantined, 1);
     // A quarantined source is not counted as scanned bytes; the catalog's
     // recorded size proves the changed parent was inspected again.
     const damagedSize = (await stat(source)).size;
@@ -684,7 +686,10 @@ test("a descendant of runtime-damaged history also gets a terminal lineage curso
     ].join("\n"), { mode: 0o600 });
     const repaired = await ingest(root);
     assert.equal(repaired.sourcesQuarantined, 0);
-    assert.equal(repaired.sourcesRescanned, 2);
+    assert.equal(repaired.sourcesRescanned, 1);
+    assert.equal(repaired.deferred.reason, "parent_replay_proof_recovery");
+    const childRepaired = await ingest(root);
+    assert.equal(childRepaired.sourcesRescanned, 1);
     assert.equal(storeEventCount(root), 2);
 
     const healed = await ingest(root);

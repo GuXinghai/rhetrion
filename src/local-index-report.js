@@ -904,6 +904,12 @@ export function readLocalIndexCoverage(database) {
   const unattributedPrefix = prefixCount("cumulativePrefixUnattributed");
   const cumulativePrefixUnattributed = heldLegacy > 0
     ? (unattributedPrefix ?? 0) + heldLegacy : unattributedPrefix;
+  // This source-level gap can withhold legacy usage or tools. It does not
+  // invalidate independently verified response receipts or a generation.
+  const parentReplayProofUnavailableSources = Number(database.prepare(`
+    SELECT COUNT(DISTINCT s.id) AS n
+    FROM source s JOIN source_diagnostic d ON d.source_id = s.id
+    WHERE d.code = 'parentReplayProofUnavailable' AND d.count > 0`).get().n);
   return {
     sourceCount: Number(totals.sources),
     sourceBytes: Number(totals.bytes),
@@ -918,6 +924,7 @@ export function readLocalIndexCoverage(database) {
     rolloutIssueCounts: issues,
     responseUnverifiedPrefixTurns,
     cumulativePrefixUnattributed,
+    parentReplayProofUnavailableSources,
   };
 }
 

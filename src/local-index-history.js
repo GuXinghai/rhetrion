@@ -6,6 +6,7 @@ import {
 import { reviewedModelIdentity } from "@app-usagemonitor/codex-catalog";
 import { forEachRolloutLine, ROLLOUT_LINE_BYTES } from "./rollout-line-reader.js";
 import { withStableRolloutSource } from "./rollout-source-snapshot.js";
+import { parseCodexFactLine, codexRolloutDeclaration, mergeCodexDeclarationField } from "./providers/codex/logs.js";
 
 const MODEL_CONTEXT_MARKER = Buffer.from('"turn_context"');
 const MODEL_SETTINGS_MARKER = Buffer.from('"thread_settings_applied"');
@@ -76,6 +77,7 @@ export function createParentModelResolver(infos, {
     let createdAt = null;
     let valid = true;
     let lastDeclarationAt = -Infinity;
+    let modelState = null;
     const read = await withStableRolloutSource(info, (source) => forEachRolloutLine(source, {
       end: Number(end), maximumLineBytes, signal,
       onLine(line, offset, partial) {
@@ -91,19 +93,17 @@ export function createParentModelResolver(infos, {
             && !line.includes(MODEL_SETTINGS_MARKER)) return;
         if (partial) { valid = false; return; }
         let record;
-        try { record = JSON.parse(line.toString("utf8")); }
+        try { record = parseCodexFactLine(line.toString("utf8")); }
         catch { valid = false; return; }
         if (record.type !== type) return;
         if (type === "session_meta") {
           const timestamp = Date.parse(record.timestamp);
-          if (Number.isFinite(timestamp)) createdAt = timestamp;
+          if (createdAt === null && Number.isFinite(timestamp)) createdAt = timestamp;
           return;
         }
-        const payload = type === "turn_context" ? record.payload
-          : record.payload?.type === "thread_settings_applied"
-            ? record.payload.thread_settings : null;
-        if (!payload || !Object.hasOwn(payload, "model")) return;
-        if (typeof payload.model !== "string") { valid = false; return; }
+        const declaration = codexRolloutDeclaration(record, { owner: info.lineage?.sessionId ?? null });
+        if (!declaration || declaration.model.status === "omitted") return;
+        if (!["observed", "cleared"].includes(declaration.model.status)) { valid = false; return; }
         const at = Date.parse(record.timestamp);
         if (!Number.isFinite(at)) { valid = false; return; }
         // A regressing clock cannot safely order settings against copied
@@ -111,7 +111,8 @@ export function createParentModelResolver(infos, {
         if (at < lastDeclarationAt) { valid = false; return; }
         lastDeclarationAt = at;
         // An explicit unreviewed selection blocks the previous known model.
-        const model = reviewedModelIdentity(payload.model)?.id ?? "unknown";
+        modelState = mergeCodexDeclarationField(modelState, declaration.model, at);
+        const model = reviewedModelIdentity(modelState.value)?.id ?? "unknown";
         if (entries.at(-1)?.model === model && entries.at(-1).at <= at) return;
         if (entries.length >= 4096) { valid = false; return; }
         entries.push({ at, model, offset });
@@ -139,7 +140,7 @@ export function createParentModelResolver(infos, {
         const header = line.toString("utf8", 0, Math.min(line.length, 200));
         if (!/"type"\s*:\s*"session_meta"/u.test(header)) return;
         try {
-          const record = JSON.parse(line.toString("utf8"));
+          const record = parseCodexFactLine(line.toString("utf8"));
           if (record.type === "session_meta" && typeof record.timestamp === "string") {
             const at = Date.parse(record.timestamp);
             if (Number.isFinite(at)) createdAt = at;

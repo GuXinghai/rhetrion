@@ -32,7 +32,7 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
   const ns=(tag,attrs,text)=>{const el=documentRef.createElementNS('http://www.w3.org/2000/svg',tag);
     for(const [k,v]of Object.entries(attrs))el.setAttribute(k,String(v));if(text!==undefined)el.textContent=text;return el;};
   let data=null,rows=[],domain=null,selected=null,selectionScope=null,smoother=null,renderError=null;
-  let mode='time',quotaRows=[],quotaRow=null,quotaMarks=[],transition=null;
+  let mode='time',quotaRows=[],quotaRow=null,quotaMarks=[],transition=null,followLatest=true;
   let quotaLayout={spans:[],end:0};
   let width=900,guide=null,publishedAt=null,locale=null,labelLocale=null,loadState='loading';const preferences=new Map();
   const preferenceKey='usagemonitor.weekly-api-sigma';
@@ -281,11 +281,13 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
   timeMode.onclick=()=>setMode('time');quotaMode.onclick=()=>setMode('quota');
   slider.oninput=()=>{
     if(slider.disabled)return;
+    followLatest=false;
     if(mode==='quota')readQuota(quotaRows[Number(slider.value)-1]??null,true);
     else read(domain.start+Number(slider.value)/1e6*(domain.end-domain.start));
   };
   svg.addEventListener('pointerdown',event=>{
     if(!domain||slider.disabled)return;const rect=svg.getBoundingClientRect();
+    followLatest=false;
     const fraction=Math.max(0,Math.min(1,((event.clientX-rect.left)*width/rect.width-62)/(width-76)));
     if(mode==='quota'){
       const position=fraction*quotaLayout.end;
@@ -314,9 +316,9 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     }
     if(data&&data.projection===next.projection&&selectionScope===scope&&data.endMs===next.endMs
       &&data.startMs===next.startMs&&data.failure===next.failure&&locale===documentRef.documentElement.lang)return;
-    const follow=selected===null||domain&&selected>=Math.min(domain.end,latestValid()?.endMs??domain.end)-.01;
     const priorQuotaRow=selectionScope===scope?quotaRow:null;
-    if(selectionScope!==scope)selected=null;
+    // Manual selection stays pinned until the report scope changes.
+    if(selectionScope!==scope){selected=null;followLatest=true;}
     data=next;selectionScope=scope;publishedAt=next.generatedAt;locale=documentRef.documentElement.lang;
     rows=next.projection?.rows??[];
     labels();
@@ -325,9 +327,11 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     domain=weeklyApiDomain(next.period,next.endMs,next.startMs);
     showError(next.failure??(next.projection?.status==='unavailable'?next.projection.reason:null));
     try{smoother=createWeeklyApiSmoother(rows);}catch(e){smoother=null;showError(e.code??'weekly_api_smoothing_failed');}
-    if(selected===null||follow)selected=Math.min(domain.end,(latestValid()?.endMs??domain.end)-.001);
-    if(priorQuotaRow)quotaRow=rows.find(r=>r.quotaPosition&&r.startMs===priorQuotaRow.startMs&&r.endMs===priorQuotaRow.endMs)??null;
-    else quotaRow=mode==='quota'&&follow?(latestValid()?.quotaPosition?latestValid():null):null;
+    const latest=latestValid();
+    if(selected===null||followLatest)selected=Math.min(domain.end,(latest?.endMs??domain.end)-.001);
+    if(followLatest)quotaRow=mode==='quota'&&latest?.quotaPosition?latest:null;
+    else if(priorQuotaRow)quotaRow=rows.find(r=>r.quotaPosition&&r.startMs===priorQuotaRow.startMs&&r.endMs===priorQuotaRow.endMs)??null;
+    else quotaRow=null;
     draw();
   },reading:()=>({selected,sigma:currentSigma(),failure:renderError})};
 }

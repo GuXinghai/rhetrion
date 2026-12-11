@@ -257,6 +257,30 @@ test("a committed weekly deduction updates the chart on the fast path without fi
     previousCalculationRevision: repairedGeneration.calculationRevision }), corrected);
   assert.equal(await project({ ...repair, previous: corrected, endMs: repairedAt + 1,
     previousCalculationRevision: repairedGeneration.calculationRevision }), null);
+
+  let prior = corrected;
+  let priorRevision = repairedGeneration.calculationRevision;
+  for (const [mode, reason] of [['source_replace', 'session_rescan'],
+    ['range_rescan', 'segment_mismatch'], ['fact_correction', 'response_reconciliation']]) {
+    writer.begin();
+    usage(recoveredAt);
+    writer.recordSourceChange({ sourceId, mode, reason, confidence: 'exact',
+      factCounts: [{ factKind: 'usage', oldCount: 1, newCount: 1,
+        oldMinAtMs: recoveredAt, oldMaxAtMs: recoveredAt,
+        newMinAtMs: recoveredAt, newMaxAtMs: recoveredAt }],
+    });
+    publish();
+    const generation = readLocalIndexGenerationIdentity({ indexFile });
+    const next = await project({ previous: prior, expectedGeneration: generation,
+      endMs: Date.now() + 1, calculationRevision: generation.calculationRevision,
+      previousCalculationRevision: priorRevision, staleFromMs: recoveredAt });
+    assert.ok(next, `${mode} reprices existing intervals without a new quota reading`);
+    assert.equal(next.rows[0].usageEvents, prior.rows[0].usageEvents + 1);
+    assert.equal(next.rows[0].quotaPp, prior.rows[0].quotaPp);
+    assert.ok(next.rows[0].weeklyUsd > prior.rows[0].weeklyUsd);
+    prior = next;
+    priorRevision = generation.calculationRevision;
+  }
 });
 
 test("fast path composes exact windows and timeline after a late fact", async t => {

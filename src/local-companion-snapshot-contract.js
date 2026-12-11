@@ -266,7 +266,7 @@ const timelineUsage = fields("startAt endAt usageEvents totalTokens apiPriceEqui
 const historyCoverage = fields(`status phase errorCode generatedAt sourceCount indexedSourceCount
   pendingSourceCount skippedSourceCount skippedSourceBytes skippedThreadCount sourceBytes indexedBytes
   sourceMode generationMatched responseUsageCoverageStatus responseUnverifiedPrefixTurns
-  cumulativeUsageCoverageStatus cumulativePrefixUnattributed`, { coveredAt });
+  cumulativeUsageCoverageStatus cumulativePrefixUnattributed parentReplayProofUnavailableSources`, { coveredAt });
 const tools = fields("status reason total", { counts: keyed(KNOWN_TOOL_CLASSES, SCALAR) });
 
 const premiumScenario = fields("status reasonCode basisId basisFamilyId quotaWeightedPremiumUsd pricedDrops observedSpeedDrops declaredSpeedDrops assumedSpeedDrops unknownSpeedDrops");

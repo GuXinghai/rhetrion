@@ -30,6 +30,14 @@ observations and estimates. They are not provider-authoritative billing or quota
 formulas. Changing the display period does not delete accumulated evidence.
 Local analysis works offline and the HTTP service binds only to loopback.
 
+Model performance treats completed turns, response-speed samples, TTFT samples
+and full-turn durations separately. A fork can contribute its own proved work;
+copied parent history does not add turns. A missing speed window leaves a speed
+gap while independently proved latency and turn duration remain usable. Parser
+updates replay available history in bounded batches and preserve the previous
+published results until replacement completes. Missing sources remain visible
+as coverage gaps and can be retried when they return.
+
 In Allowance, the Weekly API equivalent chart opens on Time. Switch to Quota
 to see each observed interval as a bar. Its width shows the quota used in
 percentage points and its height shows the weekly API equivalent, calculated
@@ -44,6 +52,11 @@ including intervals across weekly resets. Percentage labels restart with each
 cycle. A small break separates cycles and gaps in time, and bar widths retain
 their observed quota consumption.
 The Time and Quota views share the selected interval when it can be located.
+Conflicting readings leave a gap. When later evidence supports another interval,
+the chart continues at its recorded used percentage in the same cycle; it does
+not restart at zero or fill the missing consumption. New intervals follow the
+latest selection until you select a historical interval yourself. Retaining an
+older interval chart during an update does not freeze independent quota readings.
 
 Codex `sessions`, `archived_sessions`, bounded thread metadata in `state_5.sqlite`,
 local `config.toml` and the app-server methods `account/read`,

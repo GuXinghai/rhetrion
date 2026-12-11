@@ -257,6 +257,108 @@ test("resuming at a complete event retains inherited model attribution determini
   }
 });
 
+test('explicit model and effort clearing blocks ancestor and setting fallback across resume', async t => {
+  const source = await fixture(t);
+  const parent = await source('parent', [meta(0), context(1, 'gpt-5.6-terra')]);
+  const child = await source('child', [
+    meta(10), settings(11, 'gpt-5.6-sol', { reasoning_effort: 'high' }),
+    context(12, 'gpt-5.6-sol', { effort: 'high' }), tokens(13, 10),
+    context(14, null, { effort: null }), tokens(15, 20), tokens(16, 30),
+  ], { parentId: 'parent' });
+  const parentModelAt = await createParentModelResolver([parent, child]).forSource(child);
+  const whole = await extract(child, { parentModelAt });
+  assert.deepEqual(whole.events.map(event => event.model), ['gpt-5.6-sol', 'unknown', 'unknown']);
+  assert.deepEqual(whole.events.map(event => event.reasoningEffort), ['high', 'unknown', 'unknown']);
+  assert.equal(whole.events.reduce((sum, event) => sum + event.totalInputContextTokens, 0), 30);
+  for (const index of [0, 1]) {
+    const prefix = await extract(child, { parentModelAt, size: whole.events[index].sourceOffset });
+    const resumed = await extract(child, { parentModelAt,
+      startOffset: prefix.outcome.read.nextOffset,
+      seedModel: prefix.outcome.finalModel,
+      seedEffort: prefix.outcome.finalEffort,
+      seedTier: prefix.outcome.finalTier,
+      seedTotals: prefix.outcome.finalTotals,
+      seedCompactionPending: prefix.outcome.finalCompactionPending,
+      seedTurnContextPending: prefix.outcome.finalTurnContextPending,
+      seedTurnContextSeen: prefix.outcome.finalTurnContextSeen,
+    });
+    assert.deepEqual([...prefix.events, ...resumed.events], whole.events);
+    assert.equal(resumed.outcome.finalModel, 'unknown');
+    assert.equal(resumed.outcome.finalEffort, 'unknown');
+  }
+});
+
+test('resume reconstructs future declaration times and cannot borrow an ancestor for earlier usage', async t => {
+  const source = await fixture(t);
+  const parent = await source('parent', [meta(0), context(1, 'gpt-5.6-terra')]);
+  const child = await source('child', [meta(5),
+    context(50, 'gpt-5.6-sol', { effort: 'high', service_tier: 'priority' }),
+    tokens(10, 10), tokens(20, 20),
+  ], { parentId: 'parent' });
+  const parentModelAt = await createParentModelResolver([parent, child]).forSource(child);
+  const whole = await extract(child, { parentModelAt });
+  assert.deepEqual(whole.events.map(event => [event.model, event.reasoningEffort, event.tier]),
+    [['unknown', 'unknown', null], ['unknown', 'unknown', null]]);
+  const prefix = await extract(child, { parentModelAt, size: whole.events[0].sourceOffset });
+  const resumed = await extract(child, { parentModelAt, startOffset: prefix.outcome.read.nextOffset,
+    seedModel: prefix.outcome.finalModel, seedEffort: prefix.outcome.finalEffort,
+    seedTotals: prefix.outcome.finalTotals, seedTier: prefix.outcome.finalTier,
+    seedCompactionPending: prefix.outcome.finalCompactionPending,
+    seedTurnContextPending: prefix.outcome.finalTurnContextPending,
+    seedTurnContextSeen: prefix.outcome.finalTurnContextSeen,
+  });
+  assert.deepEqual([...prefix.events, ...resumed.events], whole.events);
+});
+
+test('parent model clearing preserves the proven earlier interval and blocks later inheritance', async t => {
+  const source = await fixture(t);
+  const parent = await source('parent', [meta(0), context(1, 'gpt-5.6-luna'), context(5, null)]);
+  const child = await source('child', [meta(10)], { parentId: 'parent' });
+  const modelAt = await createParentModelResolver([parent, child]).forSource(child);
+  assert.equal(modelAt(at(2)), 'gpt-5.6-luna');
+  assert.equal(modelAt(at(5)), 'unknown');
+  assert.equal(modelAt(at(12)), 'unknown');
+});
+
+test('equal-time own declarations remain unknown across resume and cannot revive a parent model', async t => {
+  const source = await fixture(t);
+  const parent = await source('parent', [meta(0), context(1, 'gpt-5.6-luna')]);
+  const child = await source('child', [meta(5),
+    context(10, 'gpt-5.6-sol', { effort: 'high', service_tier: 'priority' }),
+    context(10, 'gpt-5.6-terra', { effort: 'low', service_tier: 'default' }), tokens(11, 10),
+    context(10, 'gpt-5.6-sol', { effort: 'high', service_tier: 'priority' }), tokens(12, 20),
+    context(13, 'gpt-5.6-sol', { effort: 'high', service_tier: 'priority' }), tokens(14, 30),
+  ], { parentId: 'parent' });
+  const parentModelAt = await createParentModelResolver([parent, child]).forSource(child);
+  const whole = await extract(child, { parentModelAt });
+  assert.deepEqual(whole.events.map(event => event.model), ['unknown', 'unknown', 'gpt-5.6-sol']);
+  assert.deepEqual(whole.events.map(event => event.reasoningEffort), ['unknown', 'unknown', 'high']);
+  for (const event of whole.events.slice(0, 2)) {
+    const prefix = await extract(child, { parentModelAt, size: event.sourceOffset });
+    const resumed = await extract(child, { parentModelAt, startOffset: prefix.outcome.read.nextOffset,
+      seedModel: prefix.outcome.finalModel, seedEffort: prefix.outcome.finalEffort,
+      seedTotals: prefix.outcome.finalTotals, seedTier: prefix.outcome.finalTier,
+      seedCompactionPending: prefix.outcome.finalCompactionPending,
+      seedTurnContextPending: prefix.outcome.finalTurnContextPending,
+      seedTurnContextSeen: prefix.outcome.finalTurnContextSeen,
+    });
+    assert.deepEqual([...prefix.events, ...resumed.events], whole.events);
+  }
+});
+
+test('equal-time parent model conflicts preserve earlier intervals and require a later declaration to resolve', async t => {
+  const source = await fixture(t);
+  const parent = await source('parent', [meta(0), context(1, 'gpt-5.6-luna'),
+    context(5, 'gpt-5.6-sol'), context(5, 'gpt-5.6-terra'), context(5, 'gpt-5.6-sol'),
+    context(8, 'gpt-5.6-sol')]);
+  const child = await source('child', [meta(10)], { parentId: 'parent' });
+  const modelAt = await createParentModelResolver([parent, child]).forSource(child);
+  assert.equal(modelAt(at(2)), 'gpt-5.6-luna');
+  assert.equal(modelAt(at(5)), 'unknown');
+  assert.equal(modelAt(at(7)), 'unknown');
+  assert.equal(modelAt(at(8)), 'gpt-5.6-sol');
+});
+
 test("exact history bases retain their existing model and counter seed without logical fallback", async (t) => {
   const source = await fixture(t);
   const base = await source("base", [meta(0), context(1, "gpt-5.6-terra"), tokens(2, 50)]);

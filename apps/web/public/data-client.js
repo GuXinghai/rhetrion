@@ -3298,6 +3298,9 @@ function normalizeHistoryCoverage(value = {}) {
       && value.cumulativePrefixUnattributed >= 0
     ? value.cumulativePrefixUnattributed
     : null;
+  const parentReplayProofUnavailableSources = Number.isSafeInteger(value?.parentReplayProofUnavailableSources)
+      && value.parentReplayProofUnavailableSources >= 0
+    ? value.parentReplayProofUnavailableSources : null;
   const generatedAt = canonicalInstant(value?.generatedAt);
   const coveredStartAt = canonicalInstant(value?.coveredAt?.startAt);
   const coveredEndAt = canonicalInstant(value?.coveredAt?.endAt);
@@ -3415,6 +3418,7 @@ function normalizeHistoryCoverage(value = {}) {
       ? "unknown"
       : cumulativePrefixUnattributed > 0 ? "partial" : "complete",
     cumulativePrefixUnattributed,
+    parentReplayProofUnavailableSources,
     errorCode,
     coveredAt: {
       startAt: coveredStartAt ?? "",

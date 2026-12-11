@@ -2005,6 +2005,9 @@ function unifiedHistoryState({ cache, unified, cacheErrorCode, generationReady }
     : null;
   const prefixCoveragePartial = responseUnverifiedPrefixTurns > 0
     || cumulativePrefixUnattributed > 0;
+  const parentReplayProofUnavailableSources = Number.isSafeInteger(unified?.parentReplayProofUnavailableSources)
+      && unified.parentReplayProofUnavailableSources >= 0
+    ? unified.parentReplayProofUnavailableSources : null;
   const coveredAt = safeHistoryCoveredAt(history?.coverage?.coveredAt);
   const errorCode = available
     ? null
@@ -2071,6 +2074,7 @@ function unifiedHistoryState({ cache, unified, cacheErrorCode, generationReady }
         ? "unknown"
         : cumulativePrefixUnattributed > 0 ? "partial" : "complete",
       cumulativePrefixUnattributed,
+      parentReplayProofUnavailableSources,
     },
   };
 }
@@ -2683,6 +2687,11 @@ export async function buildLocalCompanionSnapshot({
   if (historyCoverage.cumulativeUsageCoverageStatus === "partial") {
     warnings.push(
       "Historical cumulative usage has unattributed amounts after an initial or inconsistent snapshot. Verified usage remains counted. The missing coverage has no verified request time, model or price.",
+    );
+  }
+  if (historyCoverage.parentReplayProofUnavailableSources > 0) {
+    warnings.push(
+      "Some legacy usage or tool records are withheld because parent-history replay proof is unavailable. Independently verified response usage remains counted.",
     );
   }
   const thirtyDayUsage = usage.find((period) => period.id === "30d");

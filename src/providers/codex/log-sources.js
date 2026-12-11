@@ -4,7 +4,9 @@ import {
   validAbortSignal,
 } from "./log-normalization.js";
 import { classifySessionSurface } from "./surface-classification.js";
-import { isCodexApiSession } from "./tier-normalization.js";
+import { codexSourceHeader, parseCodexFactLine } from './source-facts.js';
+import { normalizeCodexIdentity, parseCodexRolloutFilename } from './rollout-identity.js';
+export { parseCodexRolloutFilename } from './rollout-identity.js';
 
 const MAXIMUM_ACTIVE_APPEND_PROOF_BYTES = 8 * 1024 * 1024;
 const MAXIMUM_ROLLOUT_LINEAGE_BYTES = 1024 * 1024;
@@ -12,12 +14,6 @@ const MAXIMUM_HISTORY_CUTOFF_PROOFS = 2048;
 const MAXIMUM_HISTORY_CUTOFF_KEY_LENGTH = 8192;
 const UINT64_MAX = 0xffff_ffff_ffff_ffffn;
 const UINT128_MAX = 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffffn;
-const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-const UUID_VALUE = new RegExp(`^${UUID}$`, "iu");
-const CANONICAL_ROLLOUT_NAME = new RegExp(
-  `^rollout-(\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2})-(${UUID})(?:_(${UUID}))?\\.jsonl(\\.zst)?$`,
-  "iu",
-);
 const DISCOVERY_RECEIPTS = new WeakMap();
 const DISCOVERY_REASON_CODES = new Set([
   "codex_rollout_compression_unsupported",
@@ -31,32 +27,6 @@ const DISCOVERY_REASON_CODES = new Set([
 function sourceName(path) {
   const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   return path.slice(slash + 1);
-}
-
-function normalizeCodexIdentity(value) {
-  return typeof value === "string" && UUID_VALUE.test(value)
-    ? value.toLowerCase()
-    : value;
-}
-
-/**
- * Parse the two identities Codex encodes in canonical rollout basenames.
- * The first UUID is the stable thread. The optional UUID after `_` is the
- * immutable replacement rollout; an ordinary file uses the thread UUID as
- * its rollout UUID. Compression changes the physical representation, never
- * the immutable rollout identity or logical uncompressed byte offsets.
- */
-export function parseCodexRolloutFilename(path) {
-  if (typeof path !== "string") return null;
-  const match = CANONICAL_ROLLOUT_NAME.exec(sourceName(path));
-  if (match === null) return null;
-  const threadId = match[2].toLowerCase();
-  return Object.freeze({
-    threadId,
-    rolloutId: (match[3] ?? threadId).toLowerCase(),
-    replacement: match[3] !== undefined,
-    compressed: match[4] !== undefined,
-  });
 }
 
 /**
@@ -331,7 +301,7 @@ export function createCodexLogSources({ filesystem, lineReader }) {
         if (!line.trim()) continue;
         let record;
         try {
-          record = JSON.parse(line);
+          record = parseCodexFactLine(line);
         } catch {
           sourceChanged();
         }
@@ -583,15 +553,13 @@ export function createCodexLogSources({ filesystem, lineReader }) {
       if (prefix !== null) resourceGuard?.observeLine(Buffer.byteLength(line));
       if (!line.includes('"session_meta"')) continue;
       try {
-        const record = JSON.parse(line);
+        const record = parseCodexFactLine(line);
         if (record.type !== "session_meta" || !record.payload) continue;
-        const rawSessionId = typeof record.payload.id === "string"
-          ? record.payload.id
-          : (typeof record.payload.session_id === "string" ? record.payload.session_id : null);
+        const header = codexSourceHeader(record.payload);
         const rawParentId = typeof record.payload.forked_from_id === "string"
           ? record.payload.forked_from_id
           : (typeof record.payload.parent_thread_id === "string" ? record.payload.parent_thread_id : null);
-        const sessionId = normalizeCodexIdentity(rawSessionId);
+        const sessionId = header.owner;
         const parentId = normalizeCodexIdentity(rawParentId);
         const surfaceClassification = classifySessionSurface(record.payload);
         const historyMode = record.payload.history_mode === "paginated"
@@ -612,7 +580,7 @@ export function createCodexLogSources({ filesystem, lineReader }) {
           };
         const startOrdinalValid = Number.isSafeInteger(record.ordinal)
           && record.ordinal >= 0;
-        onApiSession?.(isCodexApiSession(record.payload));
+        onApiSession?.(header.api);
         return {
           sessionId,
           parentId,
@@ -1666,7 +1634,7 @@ export function createCodexLogSources({ filesystem, lineReader }) {
         if (!line.trim()) continue;
         let record;
         try {
-          record = JSON.parse(line);
+          record = parseCodexFactLine(line);
         } catch {
           return false;
         }

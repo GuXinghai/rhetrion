@@ -94,11 +94,11 @@ test('compact allowance actions have matching translations in all shipped locale
   }
 });
 
-test('a prior calibration annotation follows its estimate into details instead of labeling the primary chart', () => {
+function allowancePageFixture() {
   class Element {
     constructor(tag = 'div') {
       this.tagName = tag; this.children = []; this.dataset = {}; this.style = {}; this.attributes = new Map();
-      this.className = ''; this.value = ''; this.scrollTop = 0; this.clientWidth = 900;
+      this.className = ''; this.value = ''; this.scrollTop = 0; this.clientWidth = 900; this.listeners = {};
       this.classList = {add: name => {this.className += ` ${name}`;}};
     }
     get childNodes() { return this.children; }
@@ -112,12 +112,18 @@ test('a prior calibration annotation follows its estimate into details instead o
     setAttribute(key, value) { this.attributes.set(key, String(value)); }
     getAttribute(key) { return this.attributes.get(key) ?? null; }
     removeAttribute(key) { this.attributes.delete(key); }
-    addEventListener() {}
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+    querySelectorAll(selector) {
+      const matches = node => selector.startsWith('#') ? node.id === selector.slice(1)
+        : selector.startsWith('.') ? node.className.split(/\s+/).includes(selector.slice(1))
+        : selector === '[data-allowance-open]' ? node.dataset.allowanceOpen !== undefined : node.tagName === selector;
+      return this.children.flatMap(child => [...(matches(child) ? [child] : []), ...child.querySelectorAll(selector)]);
+    }
     querySelector(selector) {
-      return this.children.find(child => selector.startsWith('.') ? child.className.split(/\s+/).includes(selector.slice(1)) : child.tagName === selector)
-        ?? this.children.map(child => child.querySelector(selector)).find(Boolean) ?? null;
+      return this.querySelectorAll(selector)[0] ?? null;
     }
     showModal() { this.open = true; }
+    close() { this.open = false; this.listeners.close?.(); }
   }
   const body = new Element('body'), nodes = new Map();
   const add = (selector, parent = body) => {
@@ -139,11 +145,20 @@ test('a prior calibration annotation follows its estimate into details instead o
     createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag),
     createComment: () => new Element('#comment'), addEventListener() {}, documentElement: {lang: 'en-US'},
     defaultView: {addEventListener() {}, dispatchEvent() {}, localStorage: {getItem: () => null}}};
-  const page = mountAllowancePage({documentRef, t: key => key, formatMoney: String, formatPp: String,
+  const page = mountAllowancePage({documentRef, t: (key, values) => `${key}${values?.value === undefined ? '' : `:${values.value}`}`, formatMoney: String, formatPp: String,
     formatInstant: String, formatPercent: String, formatReset: String, selectTime() {}, stopPlayback() {}});
+  const dialog = root.children.find(node => node.id === 'allowance-detail-dialog');
+  const detail = name => {
+    const visit = node => node.dataset.allowanceDetail === name ? node : node.children.map(visit).find(Boolean);
+    return visit(root);
+  };
+  return {page,root,header,note,capacity,nodes,dialog,detail};
+}
+
+test('a prior calibration annotation follows its estimate into details instead of labeling the primary chart', () => {
+  const {page,header,note,nodes,dialog}=allowancePageFixture();
   assert.equal(header.contains(note), false, 'a stale calibration cannot label the primary interval view');
   assert.equal(note.parentElement.dataset.allowanceDetail, 'estimate');
-  const dialog = root.children.find(node => node.id === 'allowance-detail-dialog');
   assert.equal(dialog.contains(note), false, 'details stay hidden until requested');
   page.open('estimate');
   assert.equal(dialog.open, true);
@@ -151,4 +166,52 @@ test('a prior calibration annotation follows its estimate into details instead o
   assert.equal(dialog.contains(nodes.get('.allowance-equivalent')), true, 'provenance accompanies the retained estimate');
   page.open('complete');
   assert.equal(dialog.contains(note), false, 'the annotation cannot leak into interval-only details');
+});
+
+test('retaining interval evidence preserves its view while independent observations advance and late responses stay refused', () => {
+  const {page,root,capacity,detail}=allowancePageFixture();
+  const start=Date.parse('2026-10-10T00:00:00Z'),hour=3_600_000,iso=offset=>new Date(start+offset*hour).toISOString();
+  const interval={startMs:start,endMs:start+hour,weeklyUsd:100,segment:1,reason:null,
+    quotaPp:1,apiUsd:'1',planType:'pro',quotaPosition:{cycleOrdinal:1,fromUsedPp:38,toUsedPp:39},priceCardIds:[]};
+  const initial={status:'available',generatedAt:iso(1),rows:[interval]};
+  const report=(offset,weeklyApi,remainingPercent)=>({scope:'24h:pro',period:'24h',planType:'pro',
+    generatedAt:iso(offset),startMs:start,endMs:start+offset*hour,weeklyApi,
+    current:{remainingPercent,resetAt:iso(7*24)},observations:[{observedAt:iso(offset),remainingPercent,resetAt:iso(7*24)}],
+    events:[],points:[],comparisonGaps:[],comparisonAvailable:true});
+  page.update(report(2,initial,61));
+  const chart=root.querySelector('#weekly-api-primary'),slider=root.querySelector('#weekly-api-time');
+  const chartValue=()=>chart.querySelector('.weekly-api-value').textContent;
+  const current=capacity.children[0].children[0];
+  const originalSlider=slider.value;
+  const pending={status:'unavailable',reason:'weekly_api_source_pending',rows:[]};
+  page.update(report(3,pending,60));
+  assert.equal(chartValue(),'100');
+  assert.equal(slider.value,originalSlider,'a retained plot keeps the original time domain');
+  assert.equal(current.textContent,'allowance.simple.current:60');
+  assert.equal(detail('records').querySelector('tbody').children[0].children[0].textContent,iso(3));
+  page.update(report(4,pending,59));
+  assert.equal(slider.value,originalSlider,'repeated fallback cannot advance the retained graph timestamp');
+  assert.equal(current.textContent,'allowance.simple.current:59');
+  assert.equal(detail('records').querySelector('tbody').children[0].children[0].textContent,iso(4));
+  const later={status:'available',generatedAt:iso(3.5),rows:[{...interval,weeklyUsd:999}]};
+  page.update(report(3.5,later,1));
+  assert.equal(chartValue(),'100','a response older than the current page cannot replace an older retained graph');
+  assert.equal(slider.value,originalSlider);
+  assert.equal(current.textContent,'allowance.simple.current:59');
+  assert.equal(detail('records').querySelector('tbody').children[0].children[0].textContent,iso(4));
+  page.open('complete');
+  const status=detail('complete').children.find(node=>node.className==='allowance-simple-muted');
+  assert.ok(status.textContent.includes(iso(1)),'details keep the original interval result timestamp');
+  assert.ok(!status.textContent.includes(iso(4)));
+  const mismatch={status:'unavailable',reason:'weekly_api_source_mismatch',rows:[]};
+  page.update(report(5,mismatch,58));
+  assert.equal(chart.dataset.state,'error','a source mismatch is never retained as verified chart evidence');
+  assert.equal(chart.querySelector('svg').children.length,0);
+  assert.equal(current.textContent,'allowance.simple.current:58');
+  assert.equal(detail('records').querySelector('tbody').children[0].children[0].textContent,iso(5));
+  const recovered={status:'available',generatedAt:iso(6),rows:[{...interval,endMs:start+6*hour,weeklyUsd:250}]};
+  page.update(report(6,recovered,57));
+  assert.equal(chart.dataset.state,'ready');
+  assert.equal(chartValue(),'250');
+  assert.equal(current.textContent,'allowance.simple.current:57');
 });

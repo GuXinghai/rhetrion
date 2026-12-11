@@ -50,6 +50,27 @@ test('old single response adds throughput including initial wait without changin
   assert.equal(parse(noTtft)[0].sample_duration, 1200, 'TTFT is not needed and never subtracted');
 });
 
+test('foreign and conflicting token counters cannot alter own or anonymous legacy timing and tool-free baselines', () => {
+  for (const factory of [createParser, createToolFreeParser]) {
+    for (const ownCounter of [false, true]) {
+      const rows = fixture();
+      rows[4].payload.started_at_ms = BASE;
+      rows[5].payload.internal_chat_message_metadata_passthrough = { turn_id: 'turn' };
+      if (ownCounter) for (const row of rows) if (row.payload.type === 'token_count') row.payload.thread_id = 'session';
+      const { offset: expectedOffset, ...expected } = parse(rows, factory)[0];
+      assert.equal(expected.sample_tokens, 120);
+      for (const identity of [{ thread_id: 'synthetic-parent' },
+        { thread_id: 'session', thread_settings: { thread_id: 'synthetic-parent' } }]) {
+        const contaminated = structuredClone(rows), foreign = count(500, 9000, 8000);
+        Object.assign(foreign.payload, identity);
+        contaminated.splice(6, 0, foreign);
+        const { offset: actualOffset, ...actual } = parse(contaminated, factory)[0];
+        assert.deepEqual(actual, expected);
+      }
+    }
+  }
+});
+
 test('known tools, unknown activity and compaction fail closed even without tool outputs', () => {
   for (const type of ['function_call', 'custom_tool_call', 'function_call_output', 'custom_tool_call_output',
     'web_search_call', 'image_generation_call', 'tool_search_call', 'tool_search_output', 'future_tool', 'compaction']) {
@@ -107,6 +128,35 @@ test('modern receipts reconcile independently; their mirror cannot rescue reject
     })]) {
     const rows = modern(); mutate(rows); assert.equal(admitted(rows), false);
   }
+});
+
+test('record ingress preserves line-ingress qualification for unknown activity without retaining content', () => {
+  for (const factory of [createParser, createToolFreeParser]) {
+    for (const activity of [null, rec(600, 'response_item', { type: 'synthetic_future_activity',
+      arguments: 'PRIVATE_CONTENT_SENTINEL' }), event(600, 'synthetic_future_event')]) {
+      const rows = modern();
+      rows[5].payload.content = [{ text: 'PRIVATE_CONTENT_SENTINEL' }];
+      if (activity) rows.splice(5, 0, activity);
+      const expected = parse(rows, factory), received = [];
+      const parser = factory(key, null, row => received.push(row));
+      rows.forEach((row, index) => parser.record(row, index));
+      assert.deepEqual(received, expected);
+      assert.doesNotMatch(JSON.stringify({ received, state: parser.state() }), /PRIVATE_CONTENT_SENTINEL/);
+      if (activity && factory === createToolFreeParser)
+        assert.equal(received[0].sample_method, null, 'unknown records cannot establish tool-free activity');
+    }
+  }
+});
+
+test('a same-turn sparse context after output preserves tool-free qualification', () => {
+  const rows = modern();
+  rows.splice(8, 0, rec(1001, 'turn_context', { turn_id: 'turn', service_tier: 'default' }));
+  const [turn] = parse(rows);
+  assert.equal(turn.model, 'gpt-5.5');
+  assert.equal(turn.effort, 'high');
+  assert.equal(turn.sample_method, 'tool_free');
+  assert.equal(turn.sample_duration, 1200);
+  assert.equal(turn.ttft, 200);
 });
 
 test('malformed and oversized content exclude throughput without retaining private text', () => {

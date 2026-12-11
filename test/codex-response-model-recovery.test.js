@@ -66,7 +66,8 @@ test('malformed, absent and future request-tier evidence remains explicitly unkn
  const fast=setting(1,'gpt-6.1-sol');fast.payload.thread_settings.service_tier='priority';
  assert.equal(replay([meta,fast,response(2)]).responseAt(2).requestTier,null);
  const incomplete=rec(2,'turn_context',{turn_id:turn,service_tier:'priority'});
- assert.equal(replay([meta,standard,ctx(1),incomplete,response(3)]).responseAt(4).requestTier,null);
+ const sparse=replay([meta,standard,ctx(1),incomplete,response(3)]).responseAt(4);
+ assert.equal(sparse.model,'gpt-6.1-sol');assert.equal(sparse.requestTier.rawTier,'priority');
  const futureSetting=structuredClone(standard);futureSetting.timestamp=at(5);
  assert.equal(replay([meta,futureSetting,ctx(1),response(2)]).responseAt(3).requestTier,null);
  const futureContext=ctx(5);futureContext.payload.service_tier='default';

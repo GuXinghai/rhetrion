@@ -1229,6 +1229,7 @@ test("response usage stays exact and exposes an unverified prefix through the pu
     });
     assert.equal(companion.status, "available");
     assert.equal(companion.responseUnverifiedPrefixTurns, 1);
+    assert.equal(companion.parentReplayProofUnavailableSources, 0);
     const total = companion.usage.find((period) => period.id === "all");
     assert.equal(total.events, 2);
     assert.equal(total.totalTokens, 220);
@@ -1253,6 +1254,7 @@ test("response usage stays exact and exposes an unverified prefix through the pu
       warning === "Historical response coverage is partial. Recorded response amounts remain counted; earlier usage remains unavailable."
     )));
     assert.ok(snapshot.overview.warnings.every((warning) => !warning.includes("expand as later foreground refreshes")));
+    assert.ok(snapshot.overview.warnings.every((warning) => !warning.includes("parent-history replay proof")));
 
     // Keep the positive diagnostic from the current parser when a different
     // retained source has not yet been checked by that parser.
@@ -1371,6 +1373,71 @@ test("legacy cumulative prefixes remain unallocated through index, snapshot and 
       assert.equal(coverage.cumulativePrefixUnattributed, null);
       assert.equal(coverage.cumulativeUsageCoverageStatus, "unknown");
     }
+  } finally { await rm(root, { recursive: true }); }
+});
+
+test("a parent replay proof tool gap is visible without blocking independent response usage updates", async () => {
+  const root = await fixtureRoot();
+  try {
+    const stateDirectory = join(root, ".usage-monitor");
+    const indexFile = join(stateDirectory, "parent-proof-index.sqlite");
+    const collectorStateFile = join(stateDirectory, "parent-proof-collector.sqlite");
+    const sessions = join(root, "sessions");
+    await mkdir(sessions);
+    const id = "10000000-0000-4000-8000-000000000001";
+    const parent = "20000000-0000-4000-8000-000000000002";
+    const at = "2026-09-29T12:00:00.000Z";
+    const nowMs = Date.parse("2026-09-29T13:00:00.000Z");
+    const sourcePath = join(sessions, `rollout-2026-09-29T12-00-00-${id}.jsonl`);
+    const rows = [
+      { timestamp: at, type: "session_meta", payload: { id, forked_from_id: parent } },
+      { timestamp: at, type: "event_msg", payload: { type: "task_started", turn_id: "synthetic-own-turn" } },
+      { timestamp: at, type: "turn_context", payload: { thread_id: id, turn_id: "synthetic-own-turn", model: "gpt-6.1-sol" } },
+      { timestamp: at, type: "token_usage_record", payload: {
+        thread_id: id, turn_id: "synthetic-own-turn", response_id: "synthetic-own-response-1",
+        usage: rolloutUsage(100, 10), turn_token_usage: rolloutUsage(100, 10), thread_token_usage: rolloutUsage(100, 10),
+      } },
+      { timestamp: at, type: "response_item", payload: { type: "function_call", name: "shell_command" } },
+      { timestamp: at, type: "event_msg", payload: { type: "token_count", rate_limits: {
+        limit_id: "codex", plan_type: "pro", secondary: { used_percent: 1, window_minutes: 10_080,
+          resets_at: Date.parse("2026-10-03T12:00:00.000Z") / 1000 },
+      } } },
+    ];
+    const refreshOptions = { codexHome: root, indexFile,
+      secretFile: join(stateDirectory, "parent-proof-device-salt"), workerCount: 1 };
+    const warning = "Some legacy usage or tool records are withheld because parent-history replay proof is unavailable. Independently verified response usage remains counted.";
+    const inspect = async (expectedTokens) => {
+      await refreshLocalIndex(refreshOptions);
+      const companion = await readLocalIndexCompanionProjection({ indexFile, nowMs });
+      assert.equal(companion.parentReplayProofUnavailableSources, 1);
+      assert.equal(companion.status, "available");
+      assert.equal(companion.generation.status, "complete");
+      assert.equal(companion.cumulativePrefixUnattributed, 0, "tool-only proof gaps are not cumulative amount gaps");
+      assert.equal(companion.usage.find((period) => period.id === "all").totalTokens, expectedTokens);
+      await refreshLocalIndexAccountingCache({ stateFile: collectorStateFile, indexFile,
+        expectedGeneration: companion.generation, now: () => nowMs });
+      const snapshot = await buildLocalCompanionSnapshot({ root, collectorStateFile,
+        unifiedIndexFile: indexFile, now: () => nowMs });
+      assert.equal(snapshot.overview.accounting.totalTokens, expectedTokens);
+      assert.equal(snapshot.overview.pricing.historyPeriodStatus, "available");
+      assert.equal(snapshot.overview.pricing.historyCoverage.status, "complete");
+      assert.equal(snapshot.overview.pricing.historyCoverage.cumulativeUsageCoverageStatus, "complete");
+      assert.equal(snapshot.overview.pricing.historyCoverage.parentReplayProofUnavailableSources, 1);
+      assert.ok(snapshot.overview.warnings.includes(warning));
+      assert.ok(snapshot.overview.warnings.every((entry) => !entry.startsWith("Historical cumulative usage has unattributed amounts")));
+      const { normalizeDashboardPayload } = await import("../apps/web/public/data-client.js");
+      const browser = normalizeDashboardPayload(snapshot.overview);
+      assert.equal(browser.pricing.historyCoverage.parentReplayProofUnavailableSources, 1);
+      assert.ok(browser.warnings.includes(warning));
+    };
+    await writeFile(sourcePath, `${rows.map(JSON.stringify).join("\n")}\n`);
+    await inspect(110);
+    rows.push({ timestamp: "2026-09-29T12:01:00.000Z", type: "token_usage_record", payload: {
+      thread_id: id, turn_id: "synthetic-own-turn", response_id: "synthetic-own-response-2",
+      usage: rolloutUsage(50, 5), turn_token_usage: rolloutUsage(150, 15), thread_token_usage: rolloutUsage(150, 15),
+    } });
+    await writeFile(sourcePath, `${rows.map(JSON.stringify).join("\n")}\n`);
+    await inspect(165);
   } finally { await rm(root, { recursive: true }); }
 });
 

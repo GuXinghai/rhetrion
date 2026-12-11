@@ -43,6 +43,26 @@ Runtime-neutral packages are accessed through their public facades. Scripts and
 tools consume these APIs in one direction; product code does not import tooling.
 `pnpm run architecture:check` enforces these dependency boundaries.
 
+Codex complete rollout records enter one allowlisted decoder through
+`src/providers/codex/source-facts.js`. That owner defines source binding,
+copied-header and thread ownership, declarations, receipt components and legacy
+replay admission. Accounting, checkpoint export, legacy collection and timing
+consume its facts with separate calculation and measurement qualifications.
+The old index extractor and export checkpoint modules only compose provider
+projections with their existing reader and transaction ports. Local cwd stays
+in a transient local-only metadata channel rather than serializable facts.
+Unrecognized model subjects use the same private annotation boundary: an injected
+export projector produces the existing safe HMAC descriptor before any checkpoint
+or artifact is retained. Accounting and timing cannot recover a raw label from
+serializable facts.
+
+SSH projects closed scalar observations and existing digest identities on the
+remote host. Its Python program does not select owners or inherit model/tier
+state. The application injects the same provider fact projection into the
+platform reader; resume state remains local. Dependency rules prevent projections
+from importing the decoder or private metadata directly, and prevent lower
+layers from importing projections. They do not replace evidence qualification.
+
 Source scanning is composed by `src/local-codex-runtime.js`; the separate
 `src/local-node-runtime.js` composes export workflows. Ingestion consumes the
 scanner context without constructing export workspaces or deletion services.

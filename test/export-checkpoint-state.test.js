@@ -47,10 +47,13 @@ test("empty Codex checkpoint state is closed and independently mutable", () => {
   const second = createEmptyCodexCheckpointState();
   assert.equal(first.schemaVersion, EXPORT_CHECKPOINT_PARSER_VERSION);
   assert.equal(first.currentModel, null);
+  assert.equal(first.currentModelObservedAtMs, null);
   assert.equal(first.previousTotals, null);
   assert.equal(first.previousTotalsPresence, null);
   assert.equal(first.reAnchored, false);
   assert.equal(first.sessionMetaSeen, false);
+  assert.equal(first.ownContextSeen, false);
+  assert.equal(first.tierObservedAtMs, null);
   assert.deepEqual(first.tier, { timelineIndex: 0, speedMode: "unknown", apiServiceTier: "unknown", tierSource: "unobserved" });
   first.pendingToolCounts.mcp = 3;
   assert.equal(second.pendingToolCounts.mcp, 0);
@@ -75,8 +78,11 @@ test("serialization and digest are deterministic across input key order", () => 
     previousTotalsPresence: Object.fromEntries(Object.entries(source.previousTotalsPresence).reverse()),
     previousTotals: Object.fromEntries(Object.entries(source.previousTotals).reverse()),
     sessionMetaSeen: source.sessionMetaSeen,
+    ownContextSeen: source.ownContextSeen,
+    tierObservedAtMs: source.tierObservedAtMs,
     reAnchored: source.reAnchored,
     currentModel: { modelFingerprint: source.currentModel.modelFingerprint, modelRecognition: "unrecognized", modelId: "unknown" },
+    currentModelObservedAtMs: source.currentModelObservedAtMs,
     schemaVersion: EXPORT_CHECKPOINT_PARSER_VERSION,
   };
   assert.equal(serializeCodexCheckpointState(source), serializeCodexCheckpointState(reordered));
@@ -96,6 +102,11 @@ test("closed-shape validation rejects raw identifiers, arbitrary keys, and incon
     { mutate(value) { value.pendingToolCounts.mcp = 1_000_001; } },
     { mutate(value) { value.reAnchored = 1; } },
     { mutate(value) { value.sessionMetaSeen = "yes"; } },
+    { mutate(value) { value.ownContextSeen = "yes"; } },
+    { mutate(value) { value.currentModelObservedAtMs = "0"; } },
+    { mutate(value) { value.tierObservedAtMs = "0"; } },
+    { mutate(value) { delete value.currentModelObservedAtMs; } },
+    { mutate(value) { delete value.ownContextSeen; } },
     { mutate(value) { Object.defineProperty(value, "hidden", { value: "PRIVATE_HIDDEN_CANARY" }); } },
   ];
   for (const { mutate } of cases) {

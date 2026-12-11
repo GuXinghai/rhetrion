@@ -590,6 +590,7 @@ async function scanCodexSafeRecords({
     startAt: bounds.startAt,
     endAt: bounds.endAt,
     codexHome,
+    projectModelDeclaration: value => safeExportModelDeclaration(secret, value),
     sourceScopeForRollout: (rawScope) => deriveSessionScopeId(secret, rawScope),
     sourceOccurrenceScopeForRollout: (rawScope) => (
       deriveSessionScopeId(secret, `codex-rollout-occurrence/v1\0${rawScope}`)

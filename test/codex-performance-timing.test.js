@@ -185,13 +185,15 @@ test('GPT-6 model suffixes remain unknown and generation switches invalidate att
   ]) {
     const unknown = rowFor(performanceFixture({ model: `${current}-unreviewed` }));
     assert.equal(unknown.model, null);
-    assert.equal(unknown.turn_duration, null);
+    assert.equal(unknown.effort, null);
+    assert.equal(unknown.turn_duration, 202000, 'unknown model does not discard an independent task boundary');
+    assert.equal(unknown.ttft, 100);
     const rows = performanceFixture({ model: previous });
     rows.splice(6, 0, context(1001, 'synthetic-turn', current));
     const mixed = rowFor(rows);
     assert.equal(mixed.model, null);
-    assert.equal(mixed.duration, null);
-    assert.equal(mixed.turn_duration, null);
+    assert.equal(mixed.duration, 2000);
+    assert.equal(mixed.turn_duration, 202000);
     assert.equal(mixed.quality, 'mixed_model');
   }
 });
@@ -224,7 +226,7 @@ test('full turn duration remains qualified when response timing windows are abse
   assert.equal(mismatchRow.duration, null);
 });
 
-test('full turn duration refuses an error, invalid boundary, unstable model, or duplicate start', () => {
+test('full turn duration refuses an error, invalid boundary or duplicate start independently of model attribution', () => {
   const cases = [
     ['error', rows => { rows.at(-1).payload.error = true; }],
     ['endpoint skew beyond 2000ms', rows => { rows.at(-1).payload.duration_ms = 204001; }],
@@ -233,7 +235,6 @@ test('full turn duration refuses an error, invalid boundary, unstable model, or 
       rows.at(-1).timestamp = new Date(BASE - 1000).toISOString();
       rows.at(-1).payload.duration_ms = 1000;
     }],
-    ['unstable model', rows => rows.splice(5, 0, context(1000, 'synthetic-turn', 'gpt-5.6-luna'))],
     ['duplicate start', rows => rows.splice(4, 0, event(10, 'task_started', { turn_id: 'synthetic-turn' }))],
   ];
   for (const [label, mutate] of cases) {
@@ -421,21 +422,22 @@ test('missing or corrupt saved tier state invalidates a current turn mode', () =
   assert.deepEqual(fresh.parser.state().tier.timeline, []);
 });
 
-test('regressing, malformed, and equal-time conflicting model context cannot relabel a row', () => {
+test('older model context is ignored and malformed or equal-time conflicts cannot relabel independent timing', () => {
   const cases = [
-    rows => rows.splice(4, 0, context(-1, 'synthetic-turn', 'gpt-6-astra')),
-    rows => rows.splice(4, 0, context(0, 'synthetic-turn', 'gpt-5.6-luna')),
-    rows => rows.splice(4, 0, record(0, 'turn_context', {
+    ['gpt-6-astra', rows => rows.splice(4, 0, context(-1, 'synthetic-turn', 'gpt-6-astra'))],
+    [null, rows => rows.splice(4, 0, context(0, 'synthetic-turn', 'gpt-5.6-luna'))],
+    [null, rows => rows.splice(4, 0, record(0, 'turn_context', {
       turn_id: 'synthetic-turn', model: { private: 'unknown' }, effort: 'high',
-    })),
+    }))],
   ];
-  for (const mutate of cases) {
+  for (const [model, mutate] of cases) {
     const rows = performanceFixture();
     mutate(rows);
     const row = rowFor(rows);
-    assert.equal(row.model, null);
-    assert.equal(row.turn_duration, null);
-    assert.equal(row.duration, null);
+    assert.equal(row.model, model);
+    assert.equal(row.turn_duration, 202000);
+    assert.equal(row.duration, 2000);
+    assert.equal(row.ttft, 100);
   }
 
   const unaffected = [
@@ -569,6 +571,64 @@ test('context-only speed and timing stay invariant across checkpoints on either 
   }
 });
 
+test('same-turn sparse declarations preserve independent model and effort evidence across checkpoints', () => {
+  for (const sparseAt of [0, 1]) {
+    const rows = performanceFixture({ includeSetting: false });
+    rows.splice(3, 0, record(sparseAt, 'turn_context', { turn_id: 'synthetic-turn', service_tier: 'priority' }));
+    const expected = rowFor(rows);
+    assert.equal(expected.model, 'gpt-6-astra');
+    assert.equal(expected.effort, 'high');
+    assert.equal(expected.ttft, 100);
+    assert.equal(expected.turn_duration, 202000);
+    assert.equal(expected.duration, 2000);
+    for (let split = 1; split < rows.length; split++) {
+      const before = parse(rows.slice(0, split));
+      const { offset: expectedOffset, ...expectedFacts } = expected;
+      const { offset: resumedOffset, ...actualFacts } = rowFor(rows.slice(split), structuredClone(before.parser.state()));
+      assert.deepEqual(actualFacts, expectedFacts, `sparse split ${split}`);
+    }
+  }
+});
+
+test('sparse context in a different turn does not borrow fields and explicit clearing affects only its field', () => {
+  const rows = performanceFixture({ includeSetting: false });
+  rows.splice(1, 0, context(-1, 'synthetic-other-turn', 'gpt-5.6-sol'));
+  rows[2] = record(0, 'turn_context', { turn_id: 'synthetic-turn', service_tier: 'priority' });
+  const unknown = rowFor(rows);
+  assert.equal(unknown.model, null);
+  assert.equal(unknown.effort, null);
+  assert.equal(unknown.ttft, 100);
+  assert.equal(unknown.turn_duration, 202000);
+  const clear = performanceFixture({ includeSetting: false });
+  clear.splice(3, 0, record(1, 'turn_context', { turn_id: 'synthetic-turn', effort: null }));
+  const cleared = rowFor(clear);
+  assert.equal(cleared.model, 'gpt-6-astra');
+  assert.equal(cleared.effort, null);
+  assert.equal(cleared.ttft, 100);
+  assert.equal(cleared.turn_duration, 202000);
+  const tierConflict = performanceFixture({ includeSetting: false, contextServiceTier: 'priority' });
+  tierConflict.splice(3, 0, record(0, 'turn_context', { turn_id: 'synthetic-turn', service_tier: 'standard' }));
+  const conflictingMode = rowFor(tierConflict);
+  assert.equal(conflictingMode.model, 'gpt-6-astra');
+  assert.equal(conflictingMode.speed_mode, 'unknown');
+  assert.equal(conflictingMode.ttft, 100);
+  assert.equal(conflictingMode.turn_duration, 202000);
+});
+
+test('field-wise pending context history stays within the persistent state byte budget', () => {
+  const result = [], parser = createCodexPerformanceTimingParser(KEY, null, row => result.push(row));
+  parser.record(record(0, 'session_meta', { id: 'synthetic-session' }), 0);
+  for (let index = 0; index < 520; index++) {
+    parser.record(context(index, `synthetic-pending-${index}`, 'gpt-6.2-astra', 'priority'), index + 1);
+    assert.ok(Buffer.byteLength(JSON.stringify(parser.state())) <= 128 * 1024);
+  }
+  assert.equal(parser.state().contextHistoryPruned, true);
+  parser.record(event(1000, 'task_started', { turn_id: 'synthetic-pending-0' }), 521);
+  parser.record(event(1001, 'task_complete', { turn_id: 'synthetic-pending-0', duration_ms: 1, time_to_first_token_ms: 0 }), 522);
+  assert.equal(result[0].model, null, 'discarded context cannot be replaced with another turn declaration');
+  assert.equal(result[0].turn_duration, 1);
+});
+
 test('empty thread history cannot promote a missing, corrupt or late context mode', () => {
   const rows = performanceFixture({ includeSetting: false, contextServiceTier: 'priority' });
   const original = parse(rows.slice(0, 3)).parser.state();
@@ -580,7 +640,7 @@ test('empty thread history cannot promote a missing, corrupt or late context mod
     saved => { delete saved.contextHistory[turnId]; },
     saved => { saved.turns[turnId].contextModeAt++; },
     saved => { saved.contextHistory[turnId].modeInvalid = true; },
-    saved => { saved.contextHistory[turnId].at++; delete saved.turns[turnId].contextModeAt; },
+    saved => { saved.contextHistory[turnId].at++; delete saved.contextHistory[turnId].modeAt; delete saved.turns[turnId].contextModeAt; },
     saved => { delete saved.tier; },
   ]) {
     const saved = structuredClone(original);
@@ -649,13 +709,17 @@ test('baseline regression: missing, overlapping, duplicate, conflicting, and mix
     rows => { rows[6].payload.started_at_ms = BASE + 500; },
     rows => rows.splice(5, 0, structuredClone(rows[4])),
     rows => { rows[7].payload.turn_token_usage.output_tokens = 999; },
-    rows => rows.splice(6, 0, context(201000, 'synthetic-turn', 'gpt-5.6-luna')),
   ];
   for (const mutate of cases) {
     const rows = baselineFixture();
     mutate(rows);
     assert.equal(parse(rows).result[0].duration, null);
   }
+  const mixed = baselineFixture(); mixed.splice(6, 0, context(201000, 'synthetic-turn', 'gpt-5.6-luna'));
+  const independent = parse(mixed).result[0];
+  assert.equal(independent.model, null);
+  assert.equal(independent.duration, 2000);
+  assert.equal(independent.ttft, 100);
 });
 
 test('baseline regression: TTFT stays independent and missing TTFT is not zero', () => {
@@ -699,7 +763,6 @@ test('baseline regression: partial windows require unique identities and stable 
   for (const mutate of [
     rows => rows.splice(5, 0, structuredClone(rows[4])),
     rows => { rows[7].payload.turn_token_usage.output_tokens = 999; },
-    rows => rows.splice(6, 0, context(201000, 'synthetic-turn', 'gpt-5.6-luna')),
   ]) {
     const rows = baselineFixture();
     mutate(rows);
@@ -785,7 +848,7 @@ test('baseline regression: unattributed model changes invalidate pending attribu
   const rows = baselineLegacyFixture();
   rows.splice(6, 0, context(1100, 'unknown-turn', 'gpt-5.6-luna'));
   const row = parse(rows).result[0];
-  assert.equal(row.sample_duration, null);
+  assert.equal(row.sample_duration, 2000);
   assert.equal(row.model, null);
   const noBaseline = baselineLegacyFixture();
   noBaseline.splice(1, 1);

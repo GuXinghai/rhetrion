@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -7,6 +8,14 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { capturePreservationBaseline, verifyPreservationBaseline } from "../scripts/lib/local-index-preservation.mjs";
 import { parsePreservationArguments, runPreservation } from "../scripts/verify-local-index-preservation.mjs";
+import { assertWindowsOwnerOnly, createProtectedFixtureTempDirectory, writeInitialProtectedFixtureFile } from "./helpers/windows-owner-only-fixture.js";
+
+async function fileFixture(prefix) {
+  const root = await createProtectedFixtureTempDirectory(join(tmpdir(), prefix));
+  const index = join(root, "index.sqlite");
+  if (process.platform === "win32") writeInitialProtectedFixtureFile(index, "");
+  return { root, index, baseline: join(root, "baseline.json") };
+}
 
 function fixture(file = ":memory:") {
   const db = new DatabaseSync(file);
@@ -137,8 +146,7 @@ test("legacy, future, malformed and unknown-field baselines fail closed", () => 
 });
 
 test("CLI uses a read-only snapshot, refuses overwrite, and reports changed records", async () => {
-  const root = await mkdtemp(join(tmpdir(), "preservation-synthetic-"));
-  const index = join(root, "index.sqlite"), baseline = join(root, "baseline.json");
+  const { root, index, baseline } = await fileFixture("preservation-synthetic-");
   const db = fixture(index); db.close();
   try {
     assert.equal((await runPreservation({ mode: "capture", index, baseline })).captured, true);
@@ -157,6 +165,25 @@ test("CLI uses a read-only snapshot, refuses overwrite, and reports changed reco
     assert.equal(command.stdout.includes("tokens_in_uncached"), false);
     await writeFile(baseline, "not JSON");
     await assert.rejects(runPreservation({ mode: "verify", index, baseline }), SyntaxError);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("preservation diagnostics leave a cold WAL database and absent sidecars unchanged", async () => {
+  const { root, index, baseline } = await fileFixture("preservation-cold-wal-");
+  const db = fixture(index);
+  db.exec("PRAGMA journal_mode=WAL");
+  db.close();
+  const digest = async () => createHash("sha256").update(await readFile(index)).digest("hex");
+  try {
+    assert.deepEqual(await readdir(root), ["index.sqlite"]);
+    const before = await digest();
+    for (const mode of ["capture", "verify"]) {
+      const result = await runPreservation({ mode, index, baseline });
+      assert.equal(mode === "capture" ? result.captured : result.allOriginalFactsUnchanged, true);
+      assert.equal(await digest(), before);
+      assert.deepEqual((await readdir(root)).sort(), ["baseline.json", "index.sqlite"]);
+      if (process.platform === "win32") assertWindowsOwnerOnly(index);
+    }
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

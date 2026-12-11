@@ -40,7 +40,19 @@ const LATER_SPEED_FAMILIES = [
 // publishes only the selected scenario. Express that contract with literals in
 // the expected view, never by stripping versions from the actual result. The
 // removed Fast calibration is still checked through the public summary below.
-function currentLayerContract(frozenLayer) {
+function sourceScopedQuotaCountContract(frozenSummary, evidence) {
+  const expected = structuredClone(frozenSummary);
+  const oracle = evidence[expected.windowDurationMinutes];
+  assert.ok(oracle, 'only the two independently counted fixture windows are adapted');
+  for (const population of [expected, ...expected.planPopulations]) {
+    assert.equal(population.sourceCounts.rateLimitSnapshots, oracle.globalRunEndpoints,
+      'the frozen metadata still represents cross-source run compression');
+    population.sourceCounts.rateLimitSnapshots = oracle.sourceRunEndpoints;
+  }
+  return expected;
+}
+
+function currentLayerContract(frozenLayer, evidence) {
   const { weeklyCalibration, ...expected } = structuredClone(frozenLayer);
   void weeklyCalibration;
   const capacity = expected.allowanceCapacityByScenario;
@@ -57,11 +69,19 @@ function currentLayerContract(frozenLayer) {
   capacity.selectedScenario = "unresolved_as_standard";
   expected.planScopedTimeline.schemaVersion = "local-plan-scoped-accounting-timeline-v2";
   expected.planScopedTimeline.encoding = "plan_bucket_v2";
+  capacity.scenarios.unresolved_as_standard.calibration = sourceScopedQuotaCountContract(
+    capacity.scenarios.unresolved_as_standard.calibration, evidence,
+  );
+  expected.fiveHourAllowanceCalibration = sourceScopedQuotaCountContract(expected.fiveHourAllowanceCalibration, evidence);
+  assert.equal(expected.weeklyCalibrationInput.retainedWeeklySnapshots,
+    Object.values(evidence).reduce((sum, window) => sum + window.globalRunEndpoints, 0));
+  expected.weeklyCalibrationInput.retainedWeeklySnapshots = Object.values(evidence)
+    .reduce((sum, window) => sum + window.sourceRunEndpoints, 0);
   return expected;
 }
 
-function desktopWeeklyContract(frozenSummary) {
-  const expected = structuredClone(frozenSummary);
+function desktopWeeklyContract(frozenSummary, evidence) {
+  const expected = sourceScopedQuotaCountContract(frozenSummary, evidence);
   for (const population of [expected, ...expected.planPopulations]) {
     population.status = "insufficient_evidence";
     population.estimate = null;
@@ -121,6 +141,17 @@ test("the historical fixture and public synthetic identity input stay pinned", a
     "c1c98d993313dd391c7cadd01af200feaa5a5cc47a401f1b39f473a29fb33cdd");
   assert.equal((await readViews()).syntheticSalt,
     "807f5447e3dc069353223ccb3034b98c2b3195af9be869a45b8ffd75b5d8f818");
+});
+
+test("raw synthetic occurrences independently justify source-scoped quota endpoint counts", async () => {
+  assert.deepEqual((await readViews()).quotaOccurrenceEvidence, {
+    300: { rawOccurrences: 9428, copiedPrefixRows: 23, invalidSiblingWindowOccurrences: 0,
+      sourceRunEndpoints: 6575, globalRunEndpoints: 6534, sourceOnlyEndpoints: 42, globalOnlyEndpoints: 1,
+      distinctSourceWindows: 185, rawDigest: "2cb8eced3c2e6d2b49dcc4863accaa8f9db4a4a12c69fde161dbb879292eae5d" },
+    10080: { rawOccurrences: 8906, copiedPrefixRows: 22, invalidSiblingWindowOccurrences: 207,
+      sourceRunEndpoints: 353, globalRunEndpoints: 342, sourceOnlyEndpoints: 11, globalOnlyEndpoints: 0,
+      distinctSourceWindows: 91, rawDigest: "62f4354863aa7d27fbd37e5b78d7f913eda713b79742bc2da75b64357051a1b0" },
+  });
 });
 
 test("unchanged Standard report fields remain frozen across reviewed catalog and cache-analysis changes", async () => {
@@ -185,11 +216,11 @@ test("historical calibration stays frozen and remaining layer fields match the e
     const historical = golden.layers[name].weeklyCalibration;
     const { weeklyCalibration: desktop, ...remaining } = actual.layers[name];
     void desktop;
-    expectSame(`Standard calibration (${name})`, historical, actual.standardCalibration[name], 100);
+    expectSame(`Standard calibration (${name})`, sourceScopedQuotaCountContract(historical, actual.quotaOccurrenceEvidence), actual.standardCalibration[name], 100);
     expectSame(`historical Fast calibration (${name})`,
-      golden.layers[name].allowanceCapacityByScenario.scenarios.unresolved_as_fast.calibration,
+      sourceScopedQuotaCountContract(golden.layers[name].allowanceCapacityByScenario.scenarios.unresolved_as_fast.calibration, actual.quotaOccurrenceEvidence),
       actual.historicalFastCalibration[name], 80);
-    expectSame(`remaining calibration layer (${name})`, currentLayerContract(golden.layers[name]), remaining, 200);
+    expectSame(`remaining calibration layer (${name})`, currentLayerContract(golden.layers[name], actual.quotaOccurrenceEvidence), remaining, 200);
   }
 });
 
@@ -197,7 +228,7 @@ test("desktop Standard resolves only unknown speed and retains unavailable obser
   const actual = await readViews();
   for (const name of ["no-ledger", "ledger"]) {
     const current = actual.layers[name].weeklyCalibration;
-    expectSame(`desktop default calibration (${name})`, desktopWeeklyContract(golden.layers[name].weeklyCalibration), current, 100);
+    expectSame(`desktop default calibration (${name})`, desktopWeeklyContract(golden.layers[name].weeklyCalibration, actual.quotaOccurrenceEvidence), current, 100);
     assert.ok(actual.calibrationEvidence[name].observedUltrafastEvents > 0);
     assert.ok(actual.calibrationEvidence[name].unavailableLowerBoundaries > 0);
     assert.equal(current.validation.selectedCostBasis, "speed_lower");
@@ -211,6 +242,25 @@ test("desktop Standard resolves only unknown speed and retains unavailable obser
     assert.equal(actual.standardCalibration[name].validation.selectedCostBasis, "standard_api");
     assert.equal(actual.standardCalibration[name].sourceCounts.qualifyingResetValues, 2);
     assert.equal(actual.standardCalibration[name].status, "estimated");
+  }
+});
+
+test("quota metadata adaptation still rejects changed counts, prices, reset boundaries and unknown fields", async () => {
+  const actual = await readViews();
+  const expected = sourceScopedQuotaCountContract(golden.layers.ledger.weeklyCalibration, actual.quotaOccurrenceEvidence);
+  for (const mutate of [
+    summary => { summary.sourceCounts.rateLimitSnapshots++; },
+    summary => { summary.planPopulations[0].sourceCounts.rateLimitSnapshots++; },
+    summary => { summary.sourceCounts.weeklyTransitions++; },
+    summary => { summary.estimate.medianApiPriceEquivalentUsd++; },
+    summary => { summary.recentResets[0].resetIdentity = "2026-08-13T00:01:00.000Z"; },
+    summary => { summary.unexpectedField = true; },
+  ]) {
+    const changed = structuredClone(actual.standardCalibration.ledger);
+    mutate(changed);
+    const differences = [];
+    compareProjections(expected, changed, "$", differences);
+    assert.ok(differences.length > 0, 'the adapter changes expected metadata without filtering actual fields');
   }
 });
 

@@ -102,10 +102,10 @@
           "const": "g1-r3-candidate-0.5"
         },
         "checkpointParserVersion": {
-          "const": "codex-checkpoint-state-v0.3"
+          "const": "codex-checkpoint-state-v0.4"
         },
         "checkpointScanVersion": {
-          "enum": ["codex-export-checkpoint-scan-v0.9", "codex-export-checkpoint-scan-v0.10", "codex-export-checkpoint-scan-v0.11"]
+          "enum": ["codex-export-checkpoint-scan-v0.9", "codex-export-checkpoint-scan-v0.10", "codex-export-checkpoint-scan-v0.11", "codex-export-checkpoint-scan-v0.12"]
         },
         "packageName": {
           "const": "app-usagemonitor"
@@ -188,7 +188,7 @@
                       "const": "codex-rollout-jsonl"
                     },
                     "parserVersion": {
-                      "enum": ["codex-log-scan-v13", "codex-log-scan-v14", "codex-log-scan-v15", "codex-log-scan-v16"]
+                      "enum": ["codex-log-scan-v13", "codex-log-scan-v14", "codex-log-scan-v15", "codex-log-scan-v16", "codex-log-scan-v17"]
                     },
                     "adapterVersion": {
                       "const": "codex-metadata-export-v6"

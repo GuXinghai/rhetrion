@@ -82,7 +82,7 @@ export const LOCAL_INDEX_MODEL_RECOGNITION_VERSION = 3;
 // Names the shared extractor revision it was built with, so a change to the
 // extractor's semantics cannot leave facts that no reparse will replace.
 // test/local-index-refresh.test.js pins the two together.
-export const LOCAL_INDEX_PARSER_VERSION = "local-index-rollout-typed-v4+unified-rollout-typed-v24";
+export const LOCAL_INDEX_PARSER_VERSION = "local-index-rollout-typed-v4+unified-rollout-typed-v25";
 
 // Append-only: ordinals are the on-disk and wire representation.
 export const REASONING_EFFORTS = Object.freeze([
@@ -109,6 +109,7 @@ const DIAGNOSTIC_CODES = new Set([
   "malformedRateLimitRecords", "partialLines", "salvagedRecords",
   "turnContexts", "tokenCounts", "forkReplayEventsSkipped",
   "unattributedForkReplayEventsSkipped", "cumulativeCounterRegressions",
+  "parentReplayProofUnavailable",
   "cumulativePrefixUnattributed",
   "tierEvents", "modelSeededFromLineage", "tierSeededFromLineage",
   "modelMissing", "oversizedLines", "contradictedLeadingSnapshotsSkipped",

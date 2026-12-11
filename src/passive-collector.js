@@ -18,19 +18,11 @@ import {
   normalizeResetEventContinuity,
 } from "@app-usagemonitor/quota-analysis";
 import {
-  canonicalComponentAvailability,
-  canonicalComponents,
-  canonicalRateLimitWindows,
-  classifyToolCall,
-  normalizeTokenUsage,
-  tokenComponentPresence,
+  codexSourceOwnerFromPath,
+  createCodexCollectorProjection,
+  parseCodexFactLine,
 } from "./providers/codex/logs.js";
 import { localCodexLogScanner } from "./local-codex-runtime.js";
-import {
-  codexTierObservation,
-  normalizeProviderTier,
-  unknownCodexTier,
-} from "./providers/codex/logs.js";
 import {
   stableJson,
 } from "./storage.js";
@@ -78,6 +70,8 @@ const MAX_RELEVANT_ROLLOUT_LINE_BYTES = 64 * 1024;
 // Response-usage records/checkpoint copies deliberately do not enter this
 // legacy token_count stream: neither cumulative totals nor copies are new spend.
 const ROLLOUT_LINE_NEEDLES = Object.freeze([
+  Buffer.from('"session_meta"'),
+  Buffer.from('"token_usage_record"'),
   Buffer.from('"turn_context"'),
   Buffer.from('"token_count"'),
   Buffer.from('"thread_settings_applied"'),
@@ -377,91 +371,37 @@ function trimRecentKeys(checkpoint, recentSet, maximumRecentEventKeys) {
   for (const item of removed) recentSet.delete(item);
 }
 
-function tierUpdateFromRecord(record, diagnostics) {
-  const observation = codexTierObservation(record);
-  if (observation === null) return null;
-  if (observation.status === "omitted") {
-    diagnostics.tierSettingOmissions = (diagnostics.tierSettingOmissions ?? 0) + 1;
-    return null;
-  }
-  if (observation.status === "malformed") {
-    diagnostics.malformedTierSettingEvents = (diagnostics.malformedTierSettingEvents ?? 0) + 1;
-    return null;
-  }
-  const observedAtMs = Date.parse(record.timestamp);
-  if (!Number.isFinite(observedAtMs)) {
-    diagnostics.malformedTierSettingEvents = (diagnostics.malformedTierSettingEvents ?? 0) + 1;
-    return null;
-  }
-  const rawTier = observation.rawTier;
-  if (rawTier !== null && typeof rawTier !== "string") {
-    diagnostics.malformedTierSettingEvents = (diagnostics.malformedTierSettingEvents ?? 0) + 1;
-    return null;
-  }
-  const tier = normalizeProviderTier(rawTier, {
-    billingSurface: "chatgpt_subscription",
-    tierSource: observation.tierSource,
-    tierObservedAt: record.timestamp,
-  });
-  if (rawTier !== null && tier.providerTierRaw === null) {
-    diagnostics.malformedTierSettingEvents = (diagnostics.malformedTierSettingEvents ?? 0) + 1;
-    return null;
-  }
-  diagnostics.tierSettingEvents = (diagnostics.tierSettingEvents ?? 0) + 1;
-  diagnostics.tierSettingCounts ??= {};
-  diagnostics.tierSettingCounts[tier.codexSpeedMode] = (diagnostics.tierSettingCounts[tier.codexSpeedMode] ?? 0) + 1;
-  return { providerTierRaw: tier.providerTierRaw, tierSource: observation.tierSource, observedAt: record.timestamp, observedAtMs };
+// Old v0.3 writers preserve unknown fields while advancing their own cursor.
+// A digest is a continuity anchor, not ownership or account evidence. Binding
+// both old writer state and new evidence makes that round trip detectable.
+function collectorProjectionAnchor(state) {
+  const fields = ["offset", "currentModel", "previousTotals", "tierState", "tailSeeded",
+    "isInlineFork", "ownTurnContextSeen", "lineageDisposition", "surfaceClassification",
+    "currentModelAt", "collectorBlocked", "collectorCopiedHistory"];
+  return createHash("sha256").update("codex-collector-projection-v1\0")
+    .update(stableJson(Object.fromEntries(fields.map((field) => [field, state[field] ?? null])))).digest("hex");
 }
 
-function updateTierState(state, update) {
-  if (!update) return;
-  const priorMs = Date.parse(state.tierState?.observedAt);
-  if (Number.isFinite(priorMs) && priorMs > update.observedAtMs) return;
-  state.tierState = { providerTierRaw: update.providerTierRaw, tierSource: update.tierSource, observedAt: update.observedAt };
+function validCollectorProjectionEvidence(state) {
+  return typeof state.collectorProjectionAnchor === "string"
+    && /^[a-f0-9]{64}$/u.test(state.collectorProjectionAnchor)
+    && (state.currentModelAt === null || Number.isSafeInteger(state.currentModelAt)
+      && state.currentModelAt >= 0 && state.currentModelAt <= 8_640_000_000_000_000)
+    && (state.collectorBlocked === undefined
+      || ["api_session", "source_owner_unavailable"].includes(state.collectorBlocked))
+    && [true, false, null].includes(state.collectorCopiedHistory)
+    && state.collectorProjectionAnchor === collectorProjectionAnchor(state);
 }
 
-function tierForUsage(state, observedAt) {
-  const tierState = state.tierState;
-  const usageMs = Date.parse(observedAt);
-  const tierMs = Date.parse(tierState?.observedAt);
-  if (!tierState || !Number.isFinite(usageMs) || !Number.isFinite(tierMs) || tierMs > usageMs) return unknownCodexTier();
-  return normalizeProviderTier(tierState.providerTierRaw, {
-    billingSurface: "chatgpt_subscription",
-    tierSource: tierState.tierSource ?? "rollout_thread_settings",
-    tierObservedAt: tierState.observedAt,
-  });
-}
-
-function addUsageDelta(current, previous) {
-  const result = {};
-  for (const key of ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"]) {
-    result[key] = current[key] === null
-      || (previous !== null && previous !== undefined && previous[key] == null)
-      ? null
-      : Math.max(0, current[key] - (previous?.[key] ?? 0));
-  }
-  return result;
-}
-
-function nullableTokenUsage(value) {
-  const normalized = normalizeTokenUsage(value);
-  if (normalized === null) return null;
-  const presence = tokenComponentPresence(value);
-  return Object.fromEntries(Object.entries(normalized)
-    .map(([key, quantity]) => [key, presence[key] ? quantity : null]));
-}
-
-function availableUsageComponents(usage) {
-  if (usage === null) return null;
-  const availability = canonicalComponentAvailability(tokenComponentPresence(usage), usage);
-  // The passive v0.3 record has a complete-vector-or-null contract. Preserve
-  // missingness without adding fields or publishing a fabricated zero vector.
-  return Object.values(availability).every(Boolean) ? canonicalComponents(usage) : null;
-}
-
-function sameUsage(left, right) {
-  return ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"]
-    .every((key) => right[key] === null || left[key] === right[key]);
+function discardUnboundCollectorEvidence(state) {
+  const hadProjectionEvidence = ["currentModelAt", "collectorBlocked", "collectorCopiedHistory",
+    "collectorProjectionAnchor"].some((field) => Object.hasOwn(state, field));
+  state.currentModel = null;
+  state.currentModelAt = null;
+  state.tierState = null;
+  state.ownTurnContextSeen = false;
+  delete state.collectorBlocked;
+  state.collectorCopiedHistory = hadProjectionEvidence ? null : false;
 }
 
 function positiveSafeInteger(value, label) {
@@ -653,6 +593,7 @@ async function forEachCompleteLine(path, offset, size, onLine, {
 async function seedCursorFromTail(path, size, {
   maximumBytes = MAX_CURSOR_SEED_BYTES,
   diagnostics = {},
+  ownershipUnknown = false,
 } = {}) {
   const start = Math.max(0, size - maximumBytes);
   const handle = await open(path, "r");
@@ -664,18 +605,21 @@ async function seedCursorFromTail(path, size, {
       const firstNewline = text.indexOf("\n");
       text = firstNewline < 0 ? "" : text.slice(firstNewline + 1);
     }
-    let currentModel = null;
-    let previousTotals = null;
-    const tierState = {};
+    // Only newline-terminated records may seed future attribution.
+    text = text.slice(0, text.lastIndexOf("\n") + 1);
+    const seed = { currentModel: null, currentModelAt: null, previousTotals: null, tierState: null,
+      collectorCopiedHistory: ownershipUnknown ? null : false };
+    const projection = createCodexCollectorProjection({ state: seed, diagnostics,
+      sourceOwner: codexSourceOwnerFromPath(path) });
     let earliestRelevantMs = Number.POSITIVE_INFINITY;
     let latestRelevantMs = Number.NEGATIVE_INFINITY;
     let lastRelevantMs = Number.NEGATIVE_INFINITY;
     let timestampOrderViolated = false;
     for (const line of text.split("\n")) {
-      if (!line.includes('"turn_context"') && !line.includes('"token_count"') && !line.includes('"thread_settings_applied"')) continue;
+      if (!ROLLOUT_LINE_NEEDLES.some((needle) => line.includes(needle.toString()))) continue;
       let record;
       try {
-        record = JSON.parse(line);
+        record = parseCodexFactLine(line);
       } catch {
         continue;
       }
@@ -688,19 +632,10 @@ async function seedCursorFromTail(path, size, {
         latestRelevantMs = Math.max(latestRelevantMs, observedAtMs);
         lastRelevantMs = observedAtMs;
       }
-      if (record.type === "turn_context" && typeof record.payload?.model === "string") {
-        currentModel = record.payload.model;
-      } else if (record.type === "event_msg" && record.payload?.type === "thread_settings_applied") {
-        updateTierState(tierState, tierUpdateFromRecord(record, diagnostics));
-      } else if (record.type === "event_msg" && record.payload?.type === "token_count") {
-        const total = nullableTokenUsage(record.payload?.info?.total_token_usage);
-        if (total) previousTotals = total;
-      }
+      projection.seed(record);
     }
     return {
-      currentModel,
-      previousTotals,
-      tierState: tierState.tierState ?? null,
+      ...seed,
       earliestRelevantAt: Number.isFinite(earliestRelevantMs)
         ? new Date(earliestRelevantMs).toISOString()
         : null,
@@ -785,86 +720,24 @@ function provisionalRolloutAccount({ checkpoint, observedMs, receivedAt, windows
   };
 }
 
-function rolloutRecord({ record, state, receivedAt, checkpoint }) {
-  const observedMs = Date.parse(record.timestamp);
-  if (!Number.isFinite(observedMs)) {
-    checkpoint.diagnostics.malformedTimestamps += 1;
-    return null;
-  }
-  if (record.type === "turn_context") {
-    // Any own turn_context ends an inline fork's replayed prefix: Codex
-    // writes the inherited history before the child's first genuine turn.
-    state.ownTurnContextSeen = true;
-    if (typeof record.payload?.model === "string") state.currentModel = record.payload.model;
-    return null;
-  }
-  if (record.type === "response_item") {
-    const type = record.payload?.type;
-    if (type !== "function_call" && type !== "custom_tool_call") return null;
-    if (state.isInlineFork === true && state.ownTurnContextSeen !== true) {
-      checkpoint.diagnostics.forkReplayToolCallsSkipped
-        = (checkpoint.diagnostics.forkReplayToolCallsSkipped ?? 0) + 1;
-      return null;
-    }
-    const safe = {
-      schemaVersion: RECORD_SCHEMA_VERSION,
-      kind: "codex_tool_class_event",
-      provider: "openai_codex",
-      observedAt: record.timestamp,
-      receivedAt,
-      stalenessMs: Math.max(0, Date.parse(receivedAt) - observedMs),
-      source: "rollout_tool_call",
-      toolClass: classifyToolCall(record.payload?.name),
-      surfaceClassification: state.surfaceClassification,
-      ...provisionalRolloutAccount({ checkpoint, observedMs, receivedAt }),
-      controlledState: "unknown",
-    };
-    safe.eventKey = eventKey({ ...safe, receivedAt: undefined, stalenessMs: undefined });
-    return safe;
-  }
-  if (record.type !== "event_msg" || record.payload?.type !== "token_count") return null;
-  const info = record.payload?.info;
-  const total = nullableTokenUsage(info?.total_token_usage);
-  const last = nullableTokenUsage(info?.last_token_usage);
-  if ((info?.total_token_usage && !total) || (info?.last_token_usage && !last)) {
-    checkpoint.diagnostics.malformedUsageRecords += 1;
-  }
-  if (state.isInlineFork === true && state.ownTurnContextSeen !== true) {
-    // Replayed parent turns inside an inline fork are not new spend, and
-    // their rate-limit windows carry rewritten timestamps. A skipped row
-    // still rebases the cumulative baseline — without that, the first
-    // genuine post-fork turn would be charged the entire inherited total as
-    // one enormous delta.
-    if (total) state.previousTotals = total;
-    checkpoint.diagnostics.forkReplayEventsSkipped
-      = (checkpoint.diagnostics.forkReplayEventsSkipped ?? 0) + 1;
-    return null;
-  }
-  let usage = null;
-  if (total) {
-    const delta = addUsageDelta(total, state.previousTotals);
-    if (state.previousTotals === null) usage = last;
-    else if (delta.total_tokens > 0) usage = last && sameUsage(last, delta) ? last : delta;
-    state.previousTotals = total;
-  } else {
-    usage = last;
-  }
-  const windows = canonicalRateLimitWindows(record.payload?.rate_limits);
-  if ((!usage || !(usage.input_tokens > 0 || usage.output_tokens > 0)) && windows.length === 0) return null;
+function rolloutRecord({ fact, state, receivedAt, checkpoint }) {
+  if (fact === null) return null;
+  const observedMs = Date.parse(fact.observedAt);
+  const tool = fact.kind === "tool";
   const safe = {
     schemaVersion: RECORD_SCHEMA_VERSION,
-    kind: "codex_rollout_usage_snapshot",
+    kind: tool ? "codex_tool_class_event" : "codex_rollout_usage_snapshot",
     provider: "openai_codex",
-    observedAt: record.timestamp,
+    observedAt: fact.observedAt,
     receivedAt,
     stalenessMs: Math.max(0, Date.parse(receivedAt) - observedMs),
-    source: "rollout_token_count",
-    model: record.payload?.model ?? info?.model ?? state.currentModel ?? "unknown",
-    components: availableUsageComponents(usage),
-    tierSemantics: tierForUsage(state, record.timestamp),
+    source: tool ? "rollout_tool_call" : "rollout_token_count",
+    ...(tool ? { toolClass: fact.toolClass } : {
+      model: fact.model, components: fact.components,
+      tierSemantics: fact.tierSemantics, windows: fact.windows,
+    }),
     surfaceClassification: state.surfaceClassification,
-    ...provisionalRolloutAccount({ checkpoint, observedMs, receivedAt, windows }),
-    windows,
+    ...provisionalRolloutAccount({ checkpoint, observedMs, receivedAt, windows: fact.windows ?? [] }),
     controlledState: "unknown",
   };
   safe.eventKey = eventKey({ ...safe, receivedAt: undefined, stalenessMs: undefined });
@@ -952,7 +825,12 @@ export async function ingestRolloutUpdates({
   let resourceLimit = null;
   let recentCoverageComplete = true;
   let recentCoverageStartMs = Number.NaN;
+  let activeState = null;
   const receivedAt = new Date(clock()).toISOString();
+
+  function sealActiveSource() {
+    if (activeState !== null) activeState.collectorProjectionAnchor = collectorProjectionAnchor(activeState);
+  }
 
   function markChanged() {
     changed = true;
@@ -976,6 +854,7 @@ export async function ingestRolloutUpdates({
 
   async function flushRecordBatch() {
     if (recordBatch.length === 0) return;
+    sealActiveSource();
     trimRecentKeys(checkpoint, recentSet, maximumRecentEventKeys);
     const batchSize = recordBatch.length;
     checkpoint.diagnostics.rolloutRecordsWritten += batchSize;
@@ -1000,6 +879,8 @@ export async function ingestRolloutUpdates({
     }
     const key = cursorKey(file.metadata);
     let state = checkpoint.files[key];
+    const unboundProjection = state !== undefined && !validCollectorProjectionEvidence(state);
+    const truncated = state !== undefined && file.metadata.size < state.offset;
     if (!state) {
       const boundedRecentTail = recentSinceAt !== null
         && file.metadata.size > maximumRecentTailBytes;
@@ -1033,8 +914,10 @@ export async function ingestRolloutUpdates({
           : 0;
         if (!reserveSourceBytes(mainRead + lineageRead + seedRead)) break;
       }
+      let apiSession = false;
       const lineage = await readRolloutLineage(file.path, {
         maximumTotalBytes: maximumLineagePrefixBytes,
+        onApiSession: (value) => { apiSession = value; },
       });
       const seedBoundary = boundedRecentTail
         ? recentTailStart
@@ -1052,16 +935,18 @@ export async function ingestRolloutUpdates({
           : initializeAtEnd ? file.metadata.size : 0,
         previousTotals: seed.previousTotals,
         currentModel: seed.currentModel,
+        currentModelAt: seed.currentModelAt ?? null,
+        ...(seed.collectorBlocked ? { collectorBlocked: seed.collectorBlocked } : {}),
+        collectorCopiedHistory: seed.collectorCopiedHistory === true,
         tierState: seed.tierState,
         tailSeeded: initializeAtEnd || boundedRecentTail,
         surfaceClassification: lineage.surfaceClassification,
         lineageDisposition: lineage.surfaceClassification?.lineageDisposition ?? "standalone",
         isInlineFork: lineage.isInlineFork === true,
-        // Codex writes an inline fork's replayed parent history before the
-        // child's first own `turn_context`; a prelude that already carries a
-        // model therefore proves the fork boundary is behind this cursor.
-        ownTurnContextSeen: seed.currentModel !== null,
+        ownTurnContextSeen: seed.ownTurnContextSeen === true,
       };
+      if (apiSession) state.collectorBlocked = "api_session";
+      activeState = state;
       if (boundedRecentTail) {
         const seedLatestMs = Date.parse(seed.latestRelevantAt);
         state.recentTail = {
@@ -1091,6 +976,7 @@ export async function ingestRolloutUpdates({
       if (initializeAtEnd) {
         checkpoint.diagnostics.filesInitializedAtEnd += 1;
         filesProcessed += 1;
+        sealActiveSource();
         await onProgress?.({
           recordsWritten,
           recordBatchesWritten,
@@ -1102,19 +988,37 @@ export async function ingestRolloutUpdates({
     } else {
       const effectiveOffset = file.metadata.size < state.offset ? 0 : state.offset;
       const mainRead = Math.max(0, file.metadata.size - effectiveOffset);
-      const lineageRead = state.surfaceClassification
+      const lineageRead = !unboundProjection && !truncated && state.surfaceClassification
           && (state.isInlineFork !== undefined
             || state.lineageDisposition === "standalone"
             || state.lineageDisposition === "parent_linked")
         ? 0
         : Math.min(file.metadata.size, maximumLineagePrefixBytes);
-      const seedRead = state.currentModel === null
+      const seedRead = (state.currentModel === null || unboundProjection)
           && state.tailSeeded !== true
           && file.location === "active"
           && effectiveOffset > 0
         ? Math.min(effectiveOffset, MAX_CURSOR_SEED_BYTES)
         : 0;
       if (!reserveSourceBytes(mainRead + lineageRead + seedRead)) break;
+    }
+    activeState = state;
+    if (unboundProjection) {
+      discardUnboundCollectorEvidence(state);
+      markChanged();
+    }
+    if (truncated) {
+      state.offset = 0;
+      state.previousTotals = null;
+      state.currentModel = null;
+      state.currentModelAt = null;
+      delete state.collectorBlocked;
+      state.collectorCopiedHistory = false;
+      state.tierState = null;
+      state.tailSeeded = false;
+      state.ownTurnContextSeen = false;
+      checkpoint.diagnostics.filesTruncated += 1;
+      markChanged();
     }
     if (state.isInlineFork === undefined
         && (state.lineageDisposition === "standalone"
@@ -1127,51 +1031,36 @@ export async function ingestRolloutUpdates({
       // the re-read below to split inline forks from paginated continuations.
       state.isInlineFork = false;
       if (state.ownTurnContextSeen === undefined) {
-        state.ownTurnContextSeen = state.currentModel !== null;
+        state.ownTurnContextSeen = false;
       }
       markChanged();
     }
-    if (!state.surfaceClassification || state.isInlineFork === undefined) {
+    if (!state.surfaceClassification || state.isInlineFork === undefined || unboundProjection || truncated) {
+      let apiSession = false;
       const lineage = await readRolloutLineage(file.path, {
         maximumTotalBytes: maximumLineagePrefixBytes,
+        onApiSession: (value) => { apiSession = value; },
       });
+      if (apiSession) state.collectorBlocked = "api_session";
       state.surfaceClassification = lineage.surfaceClassification;
       state.lineageDisposition = lineage.surfaceClassification?.lineageDisposition ?? "standalone";
       state.isInlineFork = lineage.isInlineFork === true;
       if (state.ownTurnContextSeen === undefined) {
-        // A checkpoint from before this field: the cursor has already
-        // consumed some prefix. A known model means at least one own or
-        // replayed turn was seen; treating it as past-the-boundary matches
-        // the tail-seed rule and only ever errs toward counting, for a file
-        // whose replay damage predates the guard anyway.
-        state.ownTurnContextSeen = state.currentModel !== null;
+        // An old model seed does not prove an own-context boundary.
+        state.ownTurnContextSeen = false;
       }
       markChanged();
     }
-    if (file.metadata.size < state.offset) {
-      state.offset = 0;
-      state.previousTotals = null;
-      state.currentModel = null;
-      state.tierState = null;
-      state.tailSeeded = false;
-      // The rescan walks the replayed fork prefix again from byte zero, so
-      // the boundary must be re-derived — a stale true here would disable
-      // both fork guards for the whole rewritten file.
-      state.ownTurnContextSeen = false;
-      checkpoint.diagnostics.filesTruncated += 1;
-      markChanged();
-    }
     if (state.currentModel === null && state.tailSeeded !== true && file.location === "active" && state.offset > 0) {
-      const seed = await seedCursorFromTail(file.path, state.offset, { diagnostics: checkpoint.diagnostics });
+      const seed = await seedCursorFromTail(file.path, state.offset, { diagnostics: checkpoint.diagnostics,
+        ownershipUnknown: state.collectorCopiedHistory === null });
       state.currentModel = seed.currentModel;
+      state.currentModelAt = seed.currentModelAt ?? null;
+      if (seed.collectorBlocked) state.collectorBlocked = seed.collectorBlocked;
+      state.collectorCopiedHistory = seed.collectorCopiedHistory;
       if (state.previousTotals === null) state.previousTotals = seed.previousTotals;
       if (state.tierState === null) state.tierState = seed.tierState;
-      // A model in the prelude implies a turn_context behind the cursor, so
-      // the fork boundary is already resolved. The converse is bounded, not
-      // exact: a giant line can push every turn_context out of the prelude
-      // window, in which case at most one in-flight fork turn is withheld
-      // (counted in forkReplayEventsSkipped) until the next turn_context.
-      if (seed.currentModel !== null) state.ownTurnContextSeen = true;
+      if (seed.ownTurnContextSeen === true) state.ownTurnContextSeen = true;
       state.tailSeeded = true;
       markChanged();
     }
@@ -1180,6 +1069,8 @@ export async function ingestRolloutUpdates({
     let firstRelevantMs = Number.POSITIVE_INFINITY;
     let lastRelevantMs = Date.parse(state.recentTail?.lastScannedAt);
     let timestampOrderViolated = state.recentTail?.timestampOrderViolated === true;
+    const projection = createCodexCollectorProjection({ state, diagnostics: checkpoint.diagnostics,
+      sourceOwner: codexSourceOwnerFromPath(file.path) });
     const chunk = await forEachCompleteLine(file.path, state.offset, file.metadata.size, async (line, lineEndOffset, partial) => {
       state.offset = lineEndOffset;
       markChanged();
@@ -1190,23 +1081,13 @@ export async function ingestRolloutUpdates({
       // decoded to UTF-8 at all.
       if (!ROLLOUT_LINE_NEEDLES.some((needle) => line.includes(needle))) return;
       if (partial) {
-        // Degrade, don't discard. A relevant line above the cap has already
-        // been counted as oversized; salvage only the model carried forward
-        // from `turn_context`, so a truncated record cannot silently reset the
-        // model for every later event in the file. Token counters are never
-        // guessed at here: a partial cumulative total would corrupt the delta
-        // baseline for the rest of the file, and a wrong number is worse than
-        // a missing one.
-        const prefix = line.toString("utf8");
-        if (prefix.includes('"turn_context"')) {
-          const salvaged = /"model"\s*:\s*"([A-Za-z0-9._:-]{1,64})"/u.exec(prefix);
-          if (salvaged !== null) state.currentModel = salvaged[1];
-        }
+        // An incomplete record cannot declare a model, tier or counter.
+        projection.invalidate();
         return;
       }
       let raw;
       try {
-        raw = JSON.parse(line.toString("utf8"));
+        raw = parseCodexFactLine(line);
       } catch {
         checkpoint.diagnostics.malformedLines += 1;
         return;
@@ -1221,8 +1102,7 @@ export async function ingestRolloutUpdates({
         latestRelevantMs = Math.max(latestRelevantMs, rawTimestampMs);
         lastRelevantMs = rawTimestampMs;
       }
-      updateTierState(state, tierUpdateFromRecord(raw, checkpoint.diagnostics));
-      const safe = rolloutRecord({ record: raw, state, receivedAt, checkpoint });
+      const safe = rolloutRecord({ fact: projection.observe(raw), state, receivedAt, checkpoint });
       if (!safe) return;
       if (safe.observedAt < checkpoint.collectionStartedAt) {
         checkpoint.diagnostics.preCollectionEventsSkipped += 1;
@@ -1278,6 +1158,7 @@ export async function ingestRolloutUpdates({
         && (state.recentTail.coverageComplete === true || boundaryReached);
       markChanged();
     }
+    sealActiveSource();
     if (chunk.aborted) {
       aborted = true;
       break;

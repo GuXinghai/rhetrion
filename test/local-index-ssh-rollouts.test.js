@@ -47,7 +47,8 @@ test("SSH responses are shared by usage and workload, and replay leaves the gene
       ...keys.map(key => ({ key, stat })),
     ] }),
     read: async ({ key, offset, workThrough }) => {
-      if (key === unreadableKey) return { status: "unavailable" };
+      if (key === unreadableKey) throw Object.assign(new TypeError('Future source state'),
+        { code: 'codex_ssh_fact_version_unavailable' });
       if (workThrough !== null) {
         assert.equal(workThrough, 100);
         assert.equal(offset, undefined);

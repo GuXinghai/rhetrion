@@ -155,9 +155,7 @@ async function run() {
     const dependencyUnavailable = (source) => {
       const baseId = source.historyBase?.rolloutId ?? null;
       if (baseId !== null && invalidRolloutIds.has(baseId)) return true;
-      return source.isInlineFork === true
-        && typeof source.parentId === "string"
-        && invalidSessionIds.has(source.parentId);
+      return false;
     };
     const markUnavailable = (source) => {
       if (typeof source.rolloutId === "string") {
@@ -266,6 +264,8 @@ async function run() {
           inheritedSnapshots: source.isInlineFork === true
             ? snapshots.inheritedFor(source)
             : null,
+          parentReplayProof: !invalidSessionIds.has(source.parentId)
+            && snapshots.inheritedFor(source) !== null,
           collectSnapshots: collector === null ? null : {
             add(key) {
               collector.add(key);
@@ -339,6 +339,7 @@ async function run() {
           responseModelRecoveryVersion: outcome.diagnostics.responseModelRecoveryVersion,
           responseUnverifiedPrefixTurns: outcome.diagnostics.responseUnverifiedPrefixTurns,
           forkReplayEventsSkipped: outcome.diagnostics.forkReplayEventsSkipped,
+          parentReplayProofUnavailable: outcome.diagnostics.parentReplayProofUnavailable,
           unattributedForkReplayEventsSkipped:
             outcome.diagnostics.unattributedForkReplayEventsSkipped,
           toolRecords: outcome.diagnostics.toolRecords,

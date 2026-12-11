@@ -44,6 +44,30 @@ only, preserves observed speed and returns insufficient evidence when observed
 Ultrafast costs have no applicable price. It must not fall back to the historical
 all-Standard estimate. No production policy or test-only hook is added.
 
+Quota occurrence provenance is another explicit metadata-only adaptation.
+The calibration corpus now compresses equal-value runs within each source,
+preserving each run's first and last occurrence. The frozen implementation
+compressed across sources and could discard a different source's endpoint.
+An independent fixture oracle reads the generated raw JSON, enumerates complete
+streams and their endpoints without the production parser, normalizer, corpus
+reader or transition miner, and verifies every admitted occurrence's source,
+byte offset, slot, time, plan, reset and percentage against the committed table.
+
+| Window | Valid own-source raw occurrences | Cross-source endpoints | Per-source endpoints |
+| --- | ---: | ---: | ---: |
+| Five hours | 9428 | 6534 | 6575 |
+| Seven days | 8906 | 342 | 353 |
+
+The oracle separately excludes 23/22 copied-prefix windows respectively and
+207 otherwise valid weekly windows whose sibling window makes the complete
+snapshot invalid. Counts and full occurrence digests are pinned. Only
+`sourceCounts.rateLimitSnapshots` in the named summaries and their plan
+populations, plus `weeklyCalibrationInput.retainedWeeklySnapshots`
+(6876 to 6928), change in the expected view. The actual view is never filtered
+for this adaptation. Estimates, prices, reset boundaries, transition counts and
+quality fields continue to compare in full; negative tests mutate those values
+and reject unknown fields. `views.json` and its pinned SHA-256 remain unchanged.
+
 The accepted 2026-10-27 project-membership change leaves this historical fixture
 intact. Its Standard readback explicitly uses the original repository grouping;
 the current full work-cell comparison uses Codex assignments and verified

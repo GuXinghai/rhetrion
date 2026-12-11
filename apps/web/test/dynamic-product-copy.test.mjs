@@ -51,6 +51,26 @@ test("information labels translate visible text, help text and accessible names 
   }
 });
 
+test("local parent replay gaps render a localized warning without a cumulative-amount claim", () => {
+  const warning = "Some legacy usage or tool records are withheld because parent-history replay proof is unavailable. Independently verified response usage remains counted.";
+  for (const locale of ["en-US", "zh-Hans", "es"]) {
+    const list = element("ul");
+    const context = createContext({ EVIDENCE_WARNING_ROUTES: [], EVIDENCE_WARNING_FALLBACK: "#warnings",
+      EVIDENCE_WARNING_PROGRESS: /still/u, EVIDENCE_WARNING_INFORMATIONAL: /loading|indexing/u,
+      $: () => list, node: element, clear: target => { target.children = []; }, evidenceWarningLocalization,
+      setLocalizedText(target, key, values) { target.textContent = translate(key, values, locale); },
+      setRawText(target, text) { target.textContent = text; },
+    });
+    runInContext(productionFunction("evidenceWarningTarget") + "\n" + productionFunction("renderEvidenceWarnings"), context);
+    context.renderEvidenceWarnings({ warnings: [warning] });
+    assert.equal(list.children.length, 1);
+    assert.equal(list.children[0].textContent, translate("dashboard.warning.parentReplayProofUnavailable", {}, locale));
+    assert.doesNotMatch(list.children[0].textContent, /cumulative|累计|acumulad/iu);
+    context.renderEvidenceWarnings({ warnings: [] });
+    assert.equal(list.children.length, 0);
+  }
+});
+
 test("component labels translate only the closed product vocabulary", () => {
   const mapping = source.match(/const COMPONENT_LABELS = Object\.freeze\(\{[\s\S]*?\}\);/u)?.[0];
   assert.ok(mapping);

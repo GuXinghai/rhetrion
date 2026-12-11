@@ -178,7 +178,7 @@ test("checkpoint workspace atomically persists an initial tier batch and rejects
       lineOrdinal: 0,
       tierLineCount: 0,
       checkpointSeq: 0,
-      parserVersion: "codex-checkpoint-state-v0.3",
+      parserVersion: "codex-checkpoint-state-v0.4",
       parserState: createEmptyCodexCheckpointState(),
       lastBatchSha256: null,
       parentSourceKey: null,

@@ -743,7 +743,7 @@ test("reviewed parser suffixes retain cache continuity across upgrades", () => {
 
   for (const parserVersion of [
     "unified-rollout-typed-v17-future",
-    "unified-rollout-typed-v25",
+    "unified-rollout-typed-v26",
   ]) {
     const continuity = analyzeCacheContinuityRows([continuityRow({
       parser_version: parserVersion,

@@ -20,6 +20,7 @@ const COMMON_RESULT_KEYS = [
   "discoveredSourceCount", "discoveredSourceBytes", "indexedSourceCount",
   "indexedSourceBytes", "skippedSourceCount", "skippedSourceBytes",
   "skippedThreadCount", "responseUnverifiedPrefixTurns", "cumulativePrefixUnattributed",
+  "parentReplayProofUnavailableSources",
   "rolloutIssueCounts", "indexBytes", "latestExportableRecordAt", "tools",
   "toolCoverageStatus", "toolCoverageBlockReason", "usage", "cacheSwitchImpact",
   "cacheContinuityImpact", "timeline",
@@ -57,6 +58,9 @@ export function validLocalIndexCompanionWorkerResult(value) {
   if (!value || !["available", "missing", "unavailable", "deferred"].includes(value.status)) return false;
   if (!exactKeys(value, value.status === "available" ? AVAILABLE_RESULT_KEYS : COMMON_RESULT_KEYS)) return false;
   return Array.isArray(value.usage) && value.tools !== null && typeof value.tools === "object"
+    && (value.parentReplayProofUnavailableSources === null
+      || Number.isSafeInteger(value.parentReplayProofUnavailableSources)
+        && value.parentReplayProofUnavailableSources >= 0)
     && value.coveredAt !== null && typeof value.coveredAt === "object"
     && (value.errorCode === null || typeof value.errorCode === "string"
       && /^(?:local_unified_index|local_index)_[a-z_]+$/u.test(value.errorCode))

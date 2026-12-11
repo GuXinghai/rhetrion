@@ -29,9 +29,9 @@ local-only and never leave the owner-only file.
 | File name | `local-index-store-v1.sqlite` | Stable machine path in the state root. The `v1` is a name, not the schema version. |
 | `PRAGMA application_id` | `1431128370` (`0x554D4932`) | Format guard. A mismatch fails with `local_index_family_mismatch`. |
 | `meta.family` | `local-index-store` | Logical family, written once at creation. |
-| `PRAGMA user_version` | `11`, `12`, `13`, `14`, `15` | New stores start at 11. Version 12 has SSH replacement cursors and version 13 adds typed origins and receipt tables. Exact late local work attribution publishes the work-context table atomically with the first witness, using version 14 on the base store and version 15 with typed SSH receipts. The existing writable v9/v10 upgrades end at 11. |
-| Parser stamp | `local-index-rollout-typed-v4+unified-rollout-typed-v24` | Refuses contradictory legacy cumulative deltas and continues to exclude explicit API-key/custom-provider sessions. Present older subscription sources reparse atomically and can fill exact work attribution for a previously indexed SSH response. |
-| Telemetry publication parser label | `unified-rollout-typed-v24` | The shared extractor revision fits the existing v1.1/v1.2 wire contract. Internal store stamps and the publication fingerprint retain store provenance. |
+| `PRAGMA user_version` | `11`, `12`, `13`, `14`, `15`, `16`, `17` | New stores start at 11. Version 12 has SSH replacement cursors and version 13 adds typed origins and receipt tables. Work attribution uses version 14 on the base store and version 15 with typed SSH receipts. Versions 16/17 retain SSH quota percentages without/with work context. The existing writable v9/v10 upgrades end at 11. |
+| Parser stamp | `local-index-rollout-typed-v4+unified-rollout-typed-v25` | Uses common source/declaration facts, withholds unproved orphan legacy usage/tools, and preserves explicit model/effort clears. Present older sources reparse atomically; unavailable sources retain their facts and actual old provenance. Physical schema and identity namespaces are unchanged. |
+| Telemetry publication parser label | `unified-rollout-typed-v25` | The shared extractor revision fits the existing v1.1/v1.2 wire contract. Qualified historical v24 labels remain readable. Internal store stamps and the publication fingerprint retain store provenance. |
 | Commit sequence | `store_state.commit_seq` | Monotonic publication counter. Readers key their caches and the companion generation id off it. |
 | Calculation revision | `store_state.calculation_revision` | Monotonic semantic-change counter, committed with facts. Equality can support a calculation reuse proof; it does not replace the publication fence. |
 
@@ -49,8 +49,8 @@ subscription source remains in the guarded discovery dependency closure; its
 bounded state and replay keys are read transiently only when that component
 does work, without registering the API source. Subscription descendants retain
 normal replay, history-cutoff, quarantine and cancellation checks. The
-model-performance parser uses the same
-metadata rule at revision 20 with its existing blocked-source state.
+model-performance parser uses the same metadata rule at revision 26, with
+source-bound forks admitted through the common fact owner.
 
 Present older-parser subscription sources receive the ordinary atomic full
 replay. Already cataloged API sources are corrected atomically after a guarded
@@ -71,7 +71,7 @@ Fail-closed rules, in the order `openLocalIndexStore` applies them:
 - A wrong `application_id` refuses the file with `local_index_family_mismatch`.
   `meta.family` is written at creation and checked again inside the v8→v9
   conversion transaction.
-- An unrecognized `user_version` greater than 11 fails with `local_index_newer_version`. The
+- An unrecognized `user_version` greater than 17 fails with `local_index_newer_version`. The
   guard runs before write-mode configuration and schema migration; the file
   must not be relabelled.
 - Version 4 through version 8 are not migrated by ordinary runtime; they fail
@@ -88,7 +88,7 @@ Fail-closed rules, in the order `openLocalIndexStore` applies them:
   standalone historical v8→v9 copy tool remains its own protected operation and
   is retired under version 11.
   Refresh first performs a bounded read-only identity inspection accepting only
-  the one-time v9/v10 predecessors or current v11–v13, validates the existing device
+  the one-time v9/v10 predecessors or current v11–v17, validates the existing device
   salt, and only then opens the writer. This inspection exposes no database
   handle or old-format projection and makes no schema changes. Missing salt,
   foreign state, and newer versions are refused before any migration or salt
@@ -1284,6 +1284,16 @@ rollout identity does not depend on compression.
   [privacy reference](./local-data-and-privacy.md) describes the boundary.
 
 ## Change contract
+
+The source diagnostic `parentReplayProofUnavailable` records held legacy usage
+or tools whose parent replay proof is unavailable. Reports expose the nullable
+source count `parentReplayProofUnavailableSources` separately from cumulative
+usage coverage and generation eligibility. Missing old report fields stay unknown;
+current reports count recorded diagnostics, with zero when none are recorded;
+that count is not a certificate that older-parser history was fully examined. Exact own response
+receipts continue to update. A healthy restored parent can trigger bounded source
+replay; a missing or damaged parent remains a local gap and cannot create an
+unbounded recovery queue or block unrelated sources.
 
 A change to the store's DDL, closed vocabularies, parser stamp, identity
 derivation or derived-table semantics requires, in one change:

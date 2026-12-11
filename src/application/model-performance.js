@@ -1,4 +1,4 @@
-import { createParser, createToolFreeParser, digest, METHOD, TOOL_FREE_METHOD, MAX_STATE_BYTES, INFERENCE_TIMING_PARSER_VERSION } from '../providers/codex/logs.js';
+import { createParser, createToolFreeParser, digest, METHOD, TOOL_FREE_METHOD, MAX_STATE_BYTES, INFERENCE_TIMING_PARSER_VERSION, codexSourceOwnerFromPath } from '../providers/codex/logs.js';
 import { modelPerformanceProjection, modelPerformanceWindowStart } from '../reporting/index.js';
 
 // Composition contract: the application selects diagnostic semantics; the
@@ -7,10 +7,10 @@ export function createModelPerformanceContext({ openStore, compressedReader = nu
   return {
     parserVersion: INFERENCE_TIMING_PARSER_VERSION,
     open: directory => openStore(directory, { createParser, digest, METHOD, MAX_STATE_BYTES,
-      parserVersion: INFERENCE_TIMING_PARSER_VERSION, compressedReader }),
+      parserVersion: INFERENCE_TIMING_PARSER_VERSION, compressedReader, sourceOwnerFromPath: codexSourceOwnerFromPath }),
     openSupplement: (directory, correlationKey) => openStore(directory, {
       createParser: createToolFreeParser, digest, METHOD: TOOL_FREE_METHOD, MAX_STATE_BYTES, correlationKey,
-      parserVersion: INFERENCE_TIMING_PARSER_VERSION, compressedReader,
+      parserVersion: INFERENCE_TIMING_PARSER_VERSION, compressedReader, sourceOwnerFromPath: codexSourceOwnerFromPath,
     }),
     project: modelPerformanceProjection,
     windowStart: modelPerformanceWindowStart,

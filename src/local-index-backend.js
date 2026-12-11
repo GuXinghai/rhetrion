@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { win32 } from "node:path";
 import { REVIEWED_CODEX_MODEL_IDS } from "@app-usagemonitor/codex-catalog";
 import { createSshCodexRolloutReader } from "./platform/index.js";
+import { codexSshRolloutReaderOptions } from './application/index.js';
 import { createLocalIndexSshPoller } from "./local-index-ssh-rollouts.js";
 import { readSshQuotaBindings } from "./local-index-ssh-identity.js";
 
@@ -77,7 +78,8 @@ export function configureLocalIndexSshPolling(environment, configuration = readL
   const lifetime = new AbortController();
   const pending = new Set();
   const targets = aliases.map(alias => {
-    const reader = readerFactory({ executable, alias, reviewedModelIds: REVIEWED_CODEX_MODEL_IDS, timeoutMs: 5_000 });
+    const reader = readerFactory(codexSshRolloutReaderOptions({ executable, alias,
+      reviewedModelIds: REVIEWED_CODEX_MODEL_IDS, timeoutMs: 5_000 }));
     const results = new Map();
     function request(method, { signal, ...position } = {}) {
       signal?.throwIfAborted();
@@ -92,7 +94,10 @@ export function configureLocalIndexSshPolling(environment, configuration = readL
         const current = { result: null };
         const job = Promise.resolve()
           .then(() => reader[method]({ ...position, signal: lifetime.signal }))
-          .then(result => { current.result = result; }, () => { current.result = { status: "transport_unavailable" }; })
+          .then(result => { current.result = result; }, error => {
+            current.result = { status: error?.code === 'codex_ssh_fact_version_unavailable'
+              ? 'fact_state_unavailable' : 'transport_unavailable' };
+          })
           .finally(() => pending.delete(job));
         for (const [oldKey, old] of results) {
           if (results.size < 12) break;
@@ -262,7 +267,8 @@ export function createLocalIndexBackend({
       signal?.throwIfAborted();
       for (const key of Object.keys(totals)) totals[key] += Math.max(0, Number(result[key]) || 0);
       changed ||= result.unchanged !== true;
-      if (result.status !== 'deferred' || result.deferred?.reason !== 'model_attribution_recovery') break;
+      if (result.status !== 'deferred' || !['model_attribution_recovery',
+        'parent_replay_proof_recovery'].includes(result.deferred?.reason)) break;
       const next = result.deferred.pendingSources;
       if (!Number.isSafeInteger(next) || next < 1 || next >= pending || pass >= 1024) {
         throw fixedError('local_unified_index_model_recovery_stalled');

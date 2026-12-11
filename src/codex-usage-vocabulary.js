@@ -111,7 +111,9 @@
 // v23: exclude explicit API-key/custom-provider sessions from product usage,
 // tools, workload and quota calibration. Retain source bytes/catalog evidence.
 // v24: refuse legacy cumulative deltas with contradictory component evidence.
-export const LOCAL_UNIFIED_INDEX_PARSER_VERSION = "unified-rollout-typed-v24";
+// v25: use the shared source facts and withhold inline-fork legacy usage/tools
+// when parent replay proof is unavailable; exact own response receipts survive.
+export const LOCAL_UNIFIED_INDEX_PARSER_VERSION = "unified-rollout-typed-v25";
 
 export const LOCAL_UNIFIED_INDEX_SOURCE_IDENTITY_VERSION =
   "codex-immutable-rollout-v1";
@@ -134,11 +136,11 @@ export const LOCAL_UNIFIED_INDEX_PARENT_MODEL_PARTIAL_PARSER_VERSION =
   `${LOCAL_UNIFIED_INDEX_PARSER_VERSION}-parent-model-partial`;
 
 // Cache continuity and dormant successor preparation both accept these exact
-// row-level provenance variants. Keep the reviewed v15-v23 families readable after a
-// v24 reparse; future parser labels remain unsupported until their semantics
+// row-level provenance variants. Keep the reviewed v15-v24 families readable after a
+// v25 reparse; future parser labels remain unsupported until their semantics
 // are reviewed explicitly.
 const QUALIFIED_LOCAL_PARSER_VERSIONS = new Set([
-  ...["unified-rollout-typed-v15", "unified-rollout-typed-v16", "unified-rollout-typed-v17", "unified-rollout-typed-v18", "unified-rollout-typed-v19", "unified-rollout-typed-v20", "unified-rollout-typed-v21", "unified-rollout-typed-v22", "unified-rollout-typed-v23"].flatMap((version) =>
+  ...["unified-rollout-typed-v15", "unified-rollout-typed-v16", "unified-rollout-typed-v17", "unified-rollout-typed-v18", "unified-rollout-typed-v19", "unified-rollout-typed-v20", "unified-rollout-typed-v21", "unified-rollout-typed-v22", "unified-rollout-typed-v23", "unified-rollout-typed-v24"].flatMap((version) =>
     [version, `${version}-partial`, `${version}-parent-model`, `${version}-parent-model-partial`]),
   LOCAL_UNIFIED_INDEX_PARSER_VERSION,
   LOCAL_UNIFIED_INDEX_PARTIAL_PARSER_VERSION,

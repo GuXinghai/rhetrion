@@ -166,6 +166,7 @@ and updated authoritative documentation.
   local secret store and preserve redaction in failures and diagnostics.
 - Never use real private session data in tests. Use synthetic, minimal, content-free
   fixtures that exercise the same structural boundary.
+- Use reviewed readers for real-profile SQLite diagnosis; ad hoc SQL runs only on a protected recovery copy.
 - Before any destructive local action, resolve exact targets, inspect ownership
   and links, preserve unrelated state, and prefer reversible or journaled flows.
 - Before staging or committing, inspect the diff and status. Do not rewrite shared

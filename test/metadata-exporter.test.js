@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { localMetadataExport } from "../src/local-node-runtime.js";
 import { stableJson } from "../src/storage.js";
+import { deriveModelFingerprint } from "../src/export-identity.js";
 
 const {
   buildLocalMetadataBundle,
@@ -134,6 +135,7 @@ test("bounded exporter emits only allowlisted metadata and fingerprints unknown 
     });
     assert.equal(result.bundle.records.usageEvents[1].modelId, "unknown");
     assert.match(result.bundle.records.usageEvents[1].modelFingerprint, /^model:v1:/);
+    assert.equal(result.bundle.records.usageEvents[1].modelFingerprint, deriveModelFingerprint(SECRET, fixture.unknownModel));
     assert.match(result.bundle.records.activityMarkers[0].accountScopeId, /^account:v1:/);
     const serialized = stableJson(result.bundle);
     for (const canary of [fixture.rawSession, fixture.rawPath, fixture.rawToolArguments, fixture.unknownModel, rawAccountScope, rawMarkerId, "PRIVATE_PROMPT"]) {

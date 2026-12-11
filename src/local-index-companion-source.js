@@ -55,6 +55,7 @@ function unavailable(status, errorCode = null) {
     skippedThreadCount: 0,
     responseUnverifiedPrefixTurns: null,
     cumulativePrefixUnattributed: null,
+    parentReplayProofUnavailableSources: null,
     rolloutIssueCounts: {},
     indexBytes: 0,
     latestExportableRecordAt: null,

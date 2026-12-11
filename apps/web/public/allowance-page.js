@@ -226,7 +226,13 @@ export function mountAllowancePage({ documentRef, t, formatMoney, formatPp,
   }
   function apiRows(value) {
     const span={'24h':86_400_000,'7d':7*86_400_000,'30d':30*86_400_000}[value.period];
-    return (value.weeklyApi?.rows??[]).filter(r=>r.endMs>(span?value.endMs-span:-Infinity)&&r.startMs<=value.endMs);
+    const endMs=value.retainedIntervalView?.endMs??value.endMs;
+    return (value.weeklyApi?.rows??[]).filter(r=>r.endMs>(span?endMs-span:-Infinity)&&r.startMs<=endMs);
+  }
+  function chartReport(value) {
+    const view=value.retainedIntervalView??value;
+    return {period:value.period,planType:value.planType,projection:value.weeklyApi,
+      generatedAt:view.generatedAt,endMs:view.endMs,startMs:view.startMs,failure:value.intervalUpdateFailure};
   }
   function renderTables() {
     const visibleApiRows=apiRows(data);
@@ -277,12 +283,14 @@ export function mountAllowancePage({ documentRef, t, formatMoney, formatPp,
     setLoadState(state) {chart.setLoadState(state);},
     update(next) {
       if(scope===next.scope && data.generatedAt && Date.parse(next.generatedAt)<Date.parse(data.generatedAt)){
-        chart.update({period:next.period,planType:next.planType,projection:next.weeklyApi,
-          generatedAt:next.generatedAt,endMs:next.endMs,startMs:next.startMs});return;
+        chart.update({...chartReport(data),failure:'weekly_api_report_regressed'});return;
       }
       if(scope===next.scope && data.weeklyApi?.status==='available' && next.weeklyApi?.status==='unavailable'
           && /^weekly_api_(source_pending|intervals_unavailable|projection_failed|resource_limit|pricing_invalid|quota_invalid)$/.test(next.weeklyApi.reason)) {
-        next={...data,intervalUpdateFailure:next.weeklyApi.reason};
+        next={...next,weeklyApi:data.weeklyApi,intervalUpdateFailure:next.weeklyApi.reason,
+          retainedIntervalView:data.retainedIntervalView??{
+            generatedAt:data.generatedAt,endMs:data.endMs,startMs:data.startMs,
+          }};
       }
       const changedReport=data.weeklyApi!==next.weeklyApi||data.generatedAt!==next.generatedAt;
       if(scope !== null && next.scope !== scope) {if(dialog.open)dialog.close();recordsPage=eventsPage=gapsPage=intervalsPage=0;selectedAt=null;}
@@ -291,8 +299,7 @@ export function mountAllowancePage({ documentRef, t, formatMoney, formatPp,
       eventsPage=retainedPageIndex(data.events,next.events,eventsPage,10,row=>row.timestampMs);
       gapsPage=retainedPageIndex(data.comparisonGaps ?? [],next.comparisonGaps ?? [],gapsPage,10,row=>row.join(':'));
       scope=next.scope; data=next;
-      chart.update({period:next.period,planType:next.planType,projection:next.weeklyApi,
-        generatedAt:next.generatedAt,endMs:next.endMs,startMs:next.startMs,failure:next.intervalUpdateFailure});
+      chart.update(chartReport(next));
       const reading=chart.reading();
       projectionStatus.textContent=[next.weeklyApi?.generatedAt?formatInstant(next.weeklyApi.generatedAt):'',
         next.weeklyApi?.status==='unavailable'?next.weeklyApi.reason:'',reading.failure??'',

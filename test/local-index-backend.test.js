@@ -68,6 +68,34 @@ function comparableWorkProjection(value) {
   return copy;
 }
 
+test('a future SSH fact state stays source-local while the composed local backend updates', async t => {
+  const workspace = createWorkspace({ files: 1, events: 16 });
+  t.after(() => workspace.cleanup());
+  let reads = 0;
+  const sshPoll = configureLocalIndexSshPolling({ SystemRoot: 'C:\\Windows',
+    USAGE_MONITOR_CODEX_SSH_TARGETS: 'synthetic' }, undefined, {
+    now: () => NOW_MS, readerFactory: options => {
+      assert.equal(typeof options.projectObservations, 'function');
+      return { discover: async () => ({ status: 'discovered', sources: [{ key: 'a'.repeat(64),
+        stat: { device: '1', inode: '2', ctime: '3', mtime: '4', size: 100 } }] }),
+      read: async () => {
+        reads++;
+        throw Object.assign(new TypeError('Unsupported synthetic resume state'),
+          { code: 'codex_ssh_fact_version_unavailable' });
+      } };
+    },
+  });
+  t.after(() => sshPoll.close());
+  const backend = createLocalIndexBackend({ indexFile: join(workspace.state, 'index.sqlite'),
+    secretFile: workspace.secretFile, workerCount: 1, sshPoll });
+  let result;
+  for (let i = 0; i < 4; i++) result = await backend.refreshUnifiedIndex({ codexHome: workspace.codexHome });
+  assert.ok(reads > 0);
+  assert.equal(result.status, 'ingested');
+  assert.ok(result.generation.usageEvents > 0);
+  assert.equal(result.sshCoverage.status, 'partial');
+});
+
 test("work-only projection preserves every period without constructing a companion report", async () => {
   const workspace = createWorkspace({ variety: true, files: 4, events: 100, days: 6, seed: 52 });
   try {
@@ -284,6 +312,27 @@ test("a refresh that deferred under log pressure is not a publication", async ()
   } finally {
     workspace.cleanup();
   }
+});
+
+test('the backend drains a shared model and parent-proof repair queue and rejects stalls', async t => {
+  const workspace = createWorkspace({ files: 1, events: 16 });
+  t.after(() => workspace.cleanup());
+  const indexFile = join(workspace.state, 'repair.sqlite');
+  const reasons = ['model_attribution_recovery', 'parent_replay_proof_recovery'];
+  let calls = 0;
+  const backend = createLocalIndexBackend({ indexFile, secretFile: workspace.secretFile, workerCount: 1,
+    refresh: async options => {
+      const result = await refreshLocalIndex(options);
+      const pass = calls++;
+      return pass < reasons.length ? { ...result, status: 'deferred',
+        deferred: { reason: reasons[pass], pendingSources: reasons.length - pass } } : result;
+    } });
+  assert.equal((await backend.refreshUnifiedIndex({ codexHome: workspace.codexHome })).status, 'ingested');
+  assert.equal(calls, 3);
+  const stalled = createLocalIndexBackend({ indexFile, refresh: async () => ({ status: 'deferred',
+    deferred: { reason: 'parent_replay_proof_recovery', pendingSources: 1 } }) });
+  await assert.rejects(stalled.refreshUnifiedIndex({ codexHome: workspace.codexHome }),
+    { code: 'local_unified_index_model_recovery_stalled' });
 });
 
 test("ordinals are seeded from the previous index only while the store is empty", async () => {

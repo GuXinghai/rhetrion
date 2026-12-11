@@ -808,6 +808,20 @@ async function runRefresh({
   // Do not bump the global parser and invalidate every historical source.
   const modelRecovery=readPendingResponseModelRecoverySources(database, RESPONSE_MODEL_RECOVERY_VERSION);
   const gapRecovery = readPendingSourceGapRepairs(database);
+  const parentProofRecovery = new Set(database.prepare(
+    "SELECT source_id FROM source_diagnostic WHERE code='parentReplayProofUnavailable' AND count>0",
+  ).all().map(row => Number(row.source_id)));
+  const logicalHeads = resolveLogicalRolloutHeads(infos);
+  const recoveryPendingSources = new Set();
+  const sourceForReplayProof = database.prepare("SELECT * FROM source WHERE source_local=?");
+  const readyParentReplayProof = (parent) => {
+    if (parent === undefined) return false;
+    const row = sourceForReplayProof.get(sourceLocal(deviceSalt, sourceIdentity(parent)));
+    return row !== undefined && row.quarantine_code === null && row.verified_at_ms !== null
+      && Number(row.snapshots_persisted) === 1
+      && Number(row.scanned_bytes) === Number(row.size_bytes)
+      && classifyFromStat(parent, row, LOCAL_INDEX_PARSER_VERSION).mode === "skip";
+  };
   for (const id of readPendingModelRecognitionSources(database)) modelRecovery.add(id);
   let modelRecoverySources=0,modelRecoveryBytes=0,modelRecoveryPending=0;
   for (const info of infos) {
@@ -848,6 +862,7 @@ async function runRefresh({
       const bytes=Number(info.size??0);
       if(modelRecoverySources>=8||(modelRecoverySources>0&&modelRecoveryBytes+bytes>256*1024*1024)){
         modelRecoveryPending++;
+        recoveryPendingSources.add(Number(row.id));
         // Appending must not stamp old unknown facts as already reparsed.
         decision={mode:'skip'};
       }
@@ -915,6 +930,27 @@ async function runRefresh({
       decision = { mode: "new" };
     }
     classification.set(info, { ...decision, row });
+  }
+
+  // A restored parent supplies new replay proof even when its child's bytes
+  // did not change. Only a recorded proof gap can enter this bounded repair;
+  // ordinary proved replay prefixes must never become a permanent rescan loop.
+  for (const info of infos) {
+    const entry = classification.get(info);
+    if (!['skip', 'append'].includes(entry?.mode) || entry.row?.quarantine_code !== null
+        || !parentProofRecovery.has(Number(entry.row.id))) continue;
+    const parent = logicalHeads.get(info.lineage?.parentId);
+    const parentEntry = classification.get(parent);
+    if (parentEntry?.mode !== 'skip' || !readyParentReplayProof(parent)) continue;
+    const bytes = Number(info.size ?? 0);
+    if (modelRecoverySources >= 8 || (modelRecoverySources > 0 && modelRecoveryBytes + bytes > 256 * 1024 * 1024)) {
+      recoveryPendingSources.add(Number(entry.row.id));
+      classification.set(info, { ...entry, mode: 'skip' });
+      continue;
+    }
+    classification.set(info, { ...entry, mode: 'rescan', reason: 'session_rescan' });
+    modelRecoverySources++;
+    modelRecoveryBytes += bytes;
   }
 
   if (signal?.aborted) throw fixedError("local_index_aborted");
@@ -1076,7 +1112,6 @@ async function runRefresh({
     }
   }
 
-  const logicalHeads = resolveLogicalRolloutHeads(infos);
   const totalWork = [];
   for (const component of components) {
     const plans = component.members.map((info) => {
@@ -1483,9 +1518,9 @@ async function runRefresh({
     const baseId = info.lineage?.historyBase?.rolloutId ?? null;
     if (baseId !== null && (invalidRolloutIds.has(baseId)
         || retainedInvalid.has(sourceLocal(deviceSalt, baseId).toString("hex")))) return true;
-    const parentId = info.lineage?.parentId ?? null;
-    return info.lineage?.isInlineFork === true && parentId !== null
-      && invalidSessionIds.has(parentId);
+    // An inline parent's unavailable history limits replay proof, not this
+    // source's independently owned receipts. Exact physical bases stay hard.
+    return false;
   }
   function markUnavailable(info) {
     if (typeof info.rolloutId === "string") invalidRolloutIds.add(info.rolloutId);
@@ -1516,7 +1551,23 @@ async function runRefresh({
   if (signal?.aborted) throw fixedError("local_index_aborted");
   const finishPost = timing.start("index_post");
   if (deferred === null) createLocalIndexSecondaryIndexes(database);
-  if(deferred===null&&modelRecoveryPending>0)deferred={reason:'model_attribution_recovery',pendingSources:modelRecoveryPending};
+  // Newly discovered or repaired parents become eligible only after their
+  // own stable scan committed complete proof. A failed parent leaves local
+  // gaps, not a supposedly drainable queue that can stall unrelated work.
+  const remainingProofGaps = new Set(database.prepare(
+    "SELECT source_id FROM source_diagnostic WHERE code='parentReplayProofUnavailable' AND count>0",
+  ).all().map(row => Number(row.source_id)));
+  for (const info of infos) {
+    const child = sourceForReplayProof.get(sourceLocal(deviceSalt, sourceIdentity(info)));
+    if (child?.quarantine_code === null && remainingProofGaps.has(Number(child.id))
+        && readyParentReplayProof(logicalHeads.get(info.lineage?.parentId))) {
+      recoveryPendingSources.add(Number(child.id));
+    }
+  }
+  if (deferred === null && recoveryPendingSources.size > 0) deferred = {
+    reason: modelRecoveryPending > 0 ? 'model_attribution_recovery' : 'parent_replay_proof_recovery',
+    pendingSources: recoveryPendingSources.size,
+  };
 
   // 4. Reconcile discovery presence independently of fact changes. An
   // unchanged source can reappear after a narrower discovery window.
@@ -1675,6 +1726,16 @@ async function runRefresh({
       return chain;
     }
 
+    function parentReplayProof(info, memoryInherited) {
+      if (invalidSessionIds.has(info.lineage?.parentId)) return false;
+      if (memoryInherited !== null) return true;
+      const parent = logicalHeads.get(info.lineage?.parentId);
+      const row = parent === undefined ? undefined : rowFor(parent);
+      return row !== undefined && row.quarantine_code === null
+        && Number(row.snapshots_persisted) === 1
+        && Number(row.scanned_bytes) === Number(row.size_bytes);
+    }
+
     for (const { component, plans } of totalWork) {
       const needsWork = plans.some((plan) => !["skip", "quarantined", 'dependency'].includes(plan.mode))
         || plans.some((plan) => dependencyUnavailable(plan.info));
@@ -1710,6 +1771,7 @@ async function runRefresh({
             const outcome = await withStableRolloutSource(info, handle => extractRolloutUsage(handle, {
               size:Number(info.size),isFork:info.lineage?.isInlineFork === true,
               inheritedSnapshots:inherited,collectSnapshots:collector,
+              parentReplayProof:parentReplayProof(info,memoryInherited),
               ...selectRolloutUsageSeed(info,{historySeed,logicalSeed}),
               ...(maximumLineBytes === undefined ? {} : {maximumLineBytes}),signal,onEvent:()=>{},
             }),timing);
@@ -1823,6 +1885,7 @@ async function runRefresh({
                   startOffset,
                   isFork: info.lineage?.isInlineFork === true,
                   inheritedSnapshots: info.lineage?.isInlineFork === true ? inherited : null,
+                  parentReplayProof: parentReplayProof(info, memoryInherited),
                   collectSnapshots: collector === null ? null : {
                     add(key) {
                       collector.add(key);

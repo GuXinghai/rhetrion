@@ -131,12 +131,12 @@ function privacyReceipt() {
 test("compatibility admits the current export tuple and refuses stale or unknown parser, registry, and package versions", () => {
   const current = exportCompatibilityTuple();
   assert.equal(validateExportRecord("compatibility", current).valid, true);
-  for (const version of ["codex-export-checkpoint-scan-v0.9", "codex-export-checkpoint-scan-v0.10", "codex-export-checkpoint-scan-v0.11"]) {
+  for (const version of ["codex-export-checkpoint-scan-v0.9", "codex-export-checkpoint-scan-v0.10", "codex-export-checkpoint-scan-v0.11", "codex-export-checkpoint-scan-v0.12"]) {
     const candidate = structuredClone(current);
     candidate.implementation.checkpointScanVersion = version;
     assert.equal(validateExportRecord("compatibility", candidate).valid, true, version);
   }
-  for (const version of ["codex-log-scan-v13", "codex-log-scan-v14", "codex-log-scan-v15", "codex-log-scan-v16"]) {
+  for (const version of ["codex-log-scan-v13", "codex-log-scan-v14", "codex-log-scan-v15", "codex-log-scan-v16", "codex-log-scan-v17"]) {
     const candidate = structuredClone(current);
     candidate.providerAdapters.openaiCodex.sourceFormats.rollout.parserVersion = version;
     assert.equal(validateExportRecord("compatibility", candidate).valid, true, version);

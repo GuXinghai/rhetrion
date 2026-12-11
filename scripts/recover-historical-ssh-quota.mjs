@@ -11,7 +11,8 @@ import { canonicalComponents } from "../src/local-index-extract.js";
 import { createLocalIndexWriter, ensureLocalIndexSshQuotaPercent, localIndexSshSourceExpression,
   openLocalIndexStore, readCommitSeq, setLocalIndexSshOrigin } from "../src/local-index-store.js";
 import { defaultLocalUsageExplainerPaths } from "../src/local-usage-explainer.js";
-import { createSshCodexRolloutReader } from "../src/platform/ssh-codex-rollout-reader.js";
+import { createSshCodexRolloutReader } from "../src/platform/index.js";
+import { codexSshRolloutReaderOptions } from '../src/application/index.js';
 
 function requireEvidence(test, code) {
   if (!test) throw Object.assign(new Error(code), { code });
@@ -32,8 +33,8 @@ async function projectSources(db, salt, configuration, from, through) {
   const events = db.prepare(`SELECT u.*,m.model_id AS model FROM usage_event u
     JOIN model m ON m.id=u.model_id WHERE source_id=? AND source_offset<=? ORDER BY source_offset`);
   for (const alias of configuration.aliases) {
-    const reader = createSshCodexRolloutReader({ alias, executable: configuration.executable,
-      reviewedModelIds: REVIEWED_CODEX_MODEL_IDS, timeoutMs: 60_000 });
+    const reader = createSshCodexRolloutReader(codexSshRolloutReaderOptions({ alias, executable: configuration.executable,
+      reviewedModelIds: REVIEWED_CODEX_MODEL_IDS, timeoutMs: 60_000 }));
     const inventory = await reader.discover({ historical: true });
     requireEvidence(inventory.status === "discovered", "recovery_discovery_failed");
     for (const candidate of inventory.sources) {

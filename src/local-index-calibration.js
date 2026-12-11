@@ -83,6 +83,11 @@ const LOCAL_INDEX_MINIMUM_MS = -8_640_000_000_000_000;
 // Conservative real size of one resident compact row (the byte meter charges
 // less); rows stay resident only when this many bytes per event fit.
 const LOCAL_INDEX_RESIDENT_ROW_BYTES = 700;
+// Private occurrence provenance is retained only by the live corpus. Charge
+// its object and the active per-source run state against the real read budget;
+// neither belongs to the serialized compact-snapshot byte meter.
+const LOCAL_INDEX_QUOTA_ORIGIN_BYTES = 128;
+const LOCAL_INDEX_QUOTA_RUN_BYTES = 384;
 
 export async function openLocalIndexCalibrationCorpus({
   indexFile,
@@ -335,10 +340,12 @@ export async function openLocalIndexCalibrationCorpus({
     throwIfAborted(signal);
     checkRuntimeMemory();
 
-    // Quota snapshots: admitted occurrences of the primary pool, collapsed to
-    // the first and last observation of each unchanged (window, percent) run.
+    // Quota snapshots: compress unchanged runs within each source. Different
+    // sources can record their cached quota at the same instant, so retain
+    // occurrence provenance instead of treating timestamp equality as identity.
     const snapshotStatement = database.prepare(`
-      SELECT q.observed_at_ms, q.slot, q.plan_type, q.used_percent,
+      SELECT q.source_id, q.source_offset, q.slot_order,
+             q.observed_at_ms, q.slot, q.plan_type, q.used_percent,
              q.resets_at_ms, q.duration_mins, q.provider
       FROM quota_occurrence q JOIN source s ON s.id = q.source_id
       WHERE q.limit_id = 'codex' AND q.admission = 'admitted'
@@ -347,13 +354,15 @@ export async function openLocalIndexCalibrationCorpus({
       ORDER BY q.observed_at_ms, q.source_id, q.source_offset, q.slot_order`);
     const weeklyRateLimitSnapshots = [];
     let firstSnapshotMs = null;
-    const groupRuns = new Map();
-    let lastObservedPlan = null;
+    const sourceRuns = new Map();
+    let activeRunCount = 0;
     let retainedInputBudgetExceeded = false;
     const reserveSnapshotRetention = () => {
       const retainedSnapshots = weeklyRateLimitSnapshots.length + 1;
       if (retainedSnapshots > limits.weeklySnapshots
-          || usageMetadataBytes + retainedSnapshots * COMPACT_SNAPSHOT_RETAINED_BYTES
+          || usageMetadataBytes + retainedSnapshots
+            * (COMPACT_SNAPSHOT_RETAINED_BYTES + LOCAL_INDEX_QUOTA_ORIGIN_BYTES)
+            + activeRunCount * LOCAL_INDEX_QUOTA_RUN_BYTES
             > limits.retainedBytes) {
         retainedInputBudgetExceeded = true;
         return false;
@@ -362,7 +371,7 @@ export async function openLocalIndexCalibrationCorpus({
     };
     const emit = (pending) => {
       if (!reserveSnapshotRetention()) return;
-      weeklyRateLimitSnapshots.push(weeklyRateLimitProjection({
+      const snapshot = weeklyRateLimitProjection({
         timestamp: new Date(pending.observedMs).toISOString(),
         timestampMs: pending.observedMs,
         window: {
@@ -374,7 +383,12 @@ export async function openLocalIndexCalibrationCorpus({
           resetsAt: pending.resetsAtSec,
           usedPercent: pending.usedPercent,
         },
-      }));
+      });
+      Object.defineProperty(snapshot, "weeklyApiQuotaOrigin", {
+        value: Object.freeze({ sourceId: pending.sourceId,
+          sourceOffset: pending.sourceOffset, slotOrder: pending.slotOrder }),
+      });
+      weeklyRateLimitSnapshots.push(snapshot);
     };
     for (const row of snapshotStatement.iterate(-1, endMs)) {
       if (retainedInputBudgetExceeded) break;
@@ -384,13 +398,6 @@ export async function openLocalIndexCalibrationCorpus({
         timestampMs: observedMs,
         window: { provider: row.provider, limitId: "codex", planType: row.plan_type },
       });
-      if (typeof row.plan_type === "string" && row.plan_type !== "unknown") {
-        if (lastObservedPlan !== null && row.plan_type !== lastObservedPlan) {
-          for (const run of groupRuns.values()) if (run.pending) emit(run.pending);
-          groupRuns.clear();
-        }
-        lastObservedPlan = row.plan_type;
-      }
       const durationMins = Number(row.duration_mins);
       if (!ALLOWANCE_HISTORY_WINDOW_MINUTES.has(durationMins)
           || row.resets_at_ms === null || row.used_percent === null) continue;
@@ -402,6 +409,9 @@ export async function openLocalIndexCalibrationCorpus({
           || !Number.isFinite(usedPercent)) continue;
       if (firstSnapshotMs === null) firstSnapshotMs = observedMs;
       const projected = {
+        sourceId: Number(row.source_id),
+        sourceOffset: Number(row.source_offset),
+        slotOrder: Number(row.slot_order),
         observedMs,
         slot: row.slot,
         planType: typeof row.plan_type === "string" && row.plan_type.length > 0
@@ -411,25 +421,50 @@ export async function openLocalIndexCalibrationCorpus({
         usedPercent,
         resetsAtSec,
       };
+      let source = sourceRuns.get(projected.sourceId);
+      if (source === undefined) {
+        source = { plan: null, runs: new Map() };
+        sourceRuns.set(projected.sourceId, source);
+      }
+      if (projected.planType !== "unknown") {
+        if (source.plan !== null && projected.planType !== source.plan) {
+          for (const run of source.runs.values()) if (run.pending) emit(run.pending);
+          activeRunCount -= source.runs.size;
+          source.runs.clear();
+          if (retainedInputBudgetExceeded) break;
+        }
+        source.plan = projected.planType;
+      }
       // Slot is a UI role, not identity: a run of identical displayed states
       // that crosses the slot flip is one run of the same window.
       const groupKey = `${projected.planType}\0${durationMins}\0${resetsAtSec}`;
-      const run = groupRuns.get(groupKey);
+      const run = source.runs.get(groupKey);
       if (run !== undefined && run.usedPercent === usedPercent) {
         run.pending = projected;
         continue;
       }
       if (run?.pending) emit(run.pending);
+      if (run === undefined) activeRunCount += 1;
       emit(projected);
-      groupRuns.set(groupKey, { usedPercent, pending: null });
+      source.runs.set(groupKey, { usedPercent, pending: null });
     }
-    for (const run of groupRuns.values()) {
-      if (run.pending) emit(run.pending);
+    for (const source of sourceRuns.values()) {
+      for (const run of source.runs.values()) if (run.pending) emit(run.pending);
     }
+    sourceRuns.clear();
+    activeRunCount = 0;
     if (retainedInputBudgetExceeded || weeklyRateLimitSnapshots.length === 0) {
       dispose();
       return null;
     }
+    throwIfAborted(signal);
+    checkRuntimeMemory();
+    // Pending run endpoints can be emitted after newer observations from other
+    // sources. Restore the same total chronological order as the SQL reader.
+    weeklyRateLimitSnapshots.sort((left, right) => left[1] - right[1]
+      || left.weeklyApiQuotaOrigin.sourceId - right.weeklyApiQuotaOrigin.sourceId
+      || left.weeklyApiQuotaOrigin.sourceOffset - right.weeklyApiQuotaOrigin.sourceOffset
+      || left.weeklyApiQuotaOrigin.slotOrder - right.weeklyApiQuotaOrigin.slotOrder);
     throwIfAborted(signal);
     checkRuntimeMemory();
     const coveredStartMs = firstSnapshotMs === null

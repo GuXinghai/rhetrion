@@ -17,6 +17,7 @@ export function createCodexLogIngestion({
     onUsage = () => {},
     onRateLimitSnapshot,
     onToolCall,
+    projectModelDeclaration = null,
     excludeSessionIds = [],
     activeTaskRecencyMs = null,
     sourceScopeForRollout = null,
@@ -42,6 +43,9 @@ export function createCodexLogIngestion({
     }
     if (typeof requireCompleteDiscovery !== "boolean") {
       throw new TypeError("requireCompleteDiscovery must be a boolean");
+    }
+    if (projectModelDeclaration !== null && typeof projectModelDeclaration !== "function") {
+      throw new TypeError("projectModelDeclaration must be a function or null");
     }
     if (sourceOccurrenceScopeForRollout !== null
         && typeof sourceOccurrenceScopeForRollout !== "function") {
@@ -235,7 +239,10 @@ export function createCodexLogIngestion({
           const { base, key, parent } = chain[index];
           inherited = await withRolloutInput(parent, (sourceInput) => (
             parser.collectHistorySeed(sourceInput, {
+              expectedSessionId: parent.lineage?.sessionId ?? null,
               seedModel: inherited?.model ?? null,
+              seedModelDeclaration: inherited?.modelDeclaration ?? null,
+              projectModelDeclaration,
               seedTotals: inherited?.totals ?? null,
               seedTotalsPresence: inherited?.totalsPresence ?? null,
               seedTier: inherited?.tier ?? null,
@@ -286,60 +293,25 @@ export function createCodexLogIngestion({
         rolloutSnapshots.add(snapshot);
       }
       if (forkParentUnavailable) {
-        // An inline fork replays its parent's entire history into its own
-        // file, and only the parent's cumulative-snapshot keys can prove
-        // which of this file's records are that replay. Discovery pulls
-        // lineage parents into the batch even when they fall outside the
-        // requested window, so reaching here means the parent rollout is
-        // genuinely unavailable (rotated away, or its group quarantined
-        // without members). The parser's own no-turn-context-yet rule would
-        // still skip the replay shape Codex writes today, but that rule is a
-        // heuristic over the current replay format, and a replay it fails to
-        // recognise is charged as fresh spend at disk speed (measured 92.7x
-        // weekly inflation in a naive count). Accounting fails closed
-        // instead: this rollout contributes no events this scan. Its own
-        // keys are still collected — they include the replayed ancestral
-        // prefix, so a descendant fork scanned in this batch keeps full
-        // replay suppression even though the common ancestor is gone.
-        if (collectOwnSnapshots) {
-          await withRolloutInput(info, async (sourceInput) => {
-            await parser.collectCumulativeSnapshotKeys(
-              sourceInput,
-              rolloutSnapshots,
-              resourceGuard,
-              info.size,
-              signal,
-            );
-          });
-          if (info.lineage.sessionId) {
-            snapshotsBySession.set(info.lineage.sessionId, rolloutSnapshots);
-          }
-        }
+        // Missing parent history withholds unproved legacy spend, not exact
+        // own-thread response receipts. The parser keeps collecting replay
+        // snapshots for descendants while projecting each evidence stream.
         diagnostics.forkRolloutsFailedClosed += 1;
-        // The skip also withholds this rollout's rate-limit snapshots and
-        // open-task markers. Quota telemetry is redundant across files, but
-        // the experiment harness stops controlled runs on
-        // activeTaskRolloutsAtEnd — so a recently-written orphan fork must
-        // still count as possibly-active, or a preflight would read a busy
-        // machine as idle.
-        if (info.mtimeMs >= activeCutoffMs) {
-          diagnostics.activeTaskRolloutsAtEnd += 1;
-        }
-        continue;
       }
       if (info.lineage.sessionId
           && excludedSessions.has(info.lineage.sessionId)) {
         if (collectOwnSnapshots) {
-          await withRolloutInput(info, async (sourceInput) => {
-            await parser.collectCumulativeSnapshotKeys(
+          const replayProofComplete = await withRolloutInput(info, async (sourceInput) => {
+            return parser.collectCumulativeSnapshotKeys(
               sourceInput,
               rolloutSnapshots,
               resourceGuard,
               info.size,
               signal,
+              info.lineage.sessionId,
             );
           });
-          snapshotsBySession.set(info.lineage.sessionId, rolloutSnapshots);
+          if (replayProofComplete) snapshotsBySession.set(info.lineage.sessionId, rolloutSnapshots);
         }
         diagnostics.excludedRollouts += 1;
         continue;
@@ -381,6 +353,7 @@ export function createCodexLogIngestion({
       const parsed = await withRolloutInput(info, (sourceInput) => (
         parser.parseRollout(sourceInput, {
           forked: info.lineage.isInlineFork === true,
+          parentReplayProof: inheritedSnapshots !== null && inheritedSnapshots !== undefined,
           inheritedSnapshots: inheritedSnapshots ?? createSnapshotLineage(),
           rolloutSnapshots,
           collectOwnSnapshots,
@@ -405,16 +378,18 @@ export function createCodexLogIngestion({
           maximumTotalBytes: info.size,
           signal,
           seedModel: historySeed?.model ?? null,
+          seedModelDeclaration: historySeed?.modelDeclaration ?? null,
+          projectModelDeclaration,
           seedTotals: historySeed?.totals ?? null,
           seedTotalsPresence: historySeed?.totalsPresence ?? null,
           seedTier: historySeed?.tier ?? null,
           expectedSessionId: info.lineage?.sessionId ?? null,
         })
       ));
-      if (parsed.openTasksAtEnd > 0 && info.mtimeMs >= activeCutoffMs) {
+      if ((parsed.openTasksAtEnd > 0 || forkParentUnavailable) && info.mtimeMs >= activeCutoffMs) {
         diagnostics.activeTaskRolloutsAtEnd += 1;
       }
-      if (collectOwnSnapshots && info.lineage.sessionId) {
+      if (collectOwnSnapshots && info.lineage.sessionId && parsed.replayProofComplete !== false) {
         snapshotsBySession.set(info.lineage.sessionId, rolloutSnapshots);
       }
     }

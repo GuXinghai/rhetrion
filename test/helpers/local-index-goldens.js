@@ -70,6 +70,104 @@ const canonicalText = (value) => JSON.stringify(value, (key, item) => (
     : item));
 const digest = (value) => createHash("sha256").update(canonicalText(value)).digest("hex");
 
+// Independent fixture oracle: read only the generated raw quota windows.
+// Do not call the parser, quota normalizer, corpus reader or transition miner.
+// Inline copied prefixes end at this generator's first own turn_context.
+function rawGoldenWindowOccurrences(workspace, endMs, duration) {
+  const rows = [];
+  let copiedPrefixRows = 0;
+  let invalidSiblingWindowOccurrences = 0;
+  for (const [source, path] of workspace.receipt.sources.entries()) {
+    let own = false;
+    let offset = 0;
+    for (const line of readFileSync(path, "utf8").trimEnd().split("\n")) {
+      offset += Buffer.byteLength(line) + 1;
+      const record = JSON.parse(line);
+      if (record.type === "turn_context") own = true;
+      if (record.type !== "event_msg" || record.payload?.type !== "token_count") continue;
+      const limits = record.payload.rate_limits;
+      const at = Date.parse(record.timestamp);
+      if (limits?.limit_id !== "codex" || !Number.isSafeInteger(at) || at > endMs) continue;
+      const complete = [limits.primary, limits.secondary].filter(Boolean).every(window =>
+        Number.isSafeInteger(window.window_minutes) && window.window_minutes > 0
+        && Number.isSafeInteger(window.resets_at) && window.resets_at > 0
+        && Number.isFinite(window.used_percent) && window.used_percent >= 0 && window.used_percent <= 100);
+      for (const [slotOrder, slot] of ["primary", "secondary"].entries()) {
+        const window = limits[slot];
+        if (window?.window_minutes !== duration || !Number.isSafeInteger(window.resets_at)
+            || window.resets_at <= 0 || !Number.isFinite(window.used_percent)
+            || window.used_percent < 0 || window.used_percent > 100) continue;
+        if (!own) { copiedPrefixRows++; continue; }
+        if (!complete) { invalidSiblingWindowOccurrences++; continue; }
+        rows.push({ source, offset, slotOrder, at, plan: limits.plan_type,
+          reset: window.resets_at, used: window.used_percent });
+      }
+    }
+  }
+  rows.sort((a, b) => a.at - b.at || a.source - b.source || a.offset - b.offset || a.slotOrder - b.slotOrder);
+  return { rows, copiedPrefixRows, invalidSiblingWindowOccurrences };
+}
+
+// Group complete streams first, then enumerate runs, independently of the
+// production streaming/pending-endpoint implementation. A run retains its
+// first and last raw occurrence, or one occurrence when they are identical.
+function quotaRunEndpoints(rows, perSource) {
+  const streams = new Map();
+  for (const row of rows) {
+    const key = JSON.stringify([...(perSource ? [row.source] : []), row.plan, row.reset]);
+    if (!streams.has(key)) streams.set(key, []);
+    streams.get(key).push(row);
+  }
+  const endpoints = [];
+  for (const stream of streams.values()) {
+    for (let start = 0; start < stream.length;) {
+      let end = start + 1;
+      while (end < stream.length && stream[end].used === stream[start].used) end++;
+      endpoints.push(stream[start]);
+      if (end > start + 1) endpoints.push(stream[end - 1]);
+      start = end;
+    }
+  }
+  return endpoints;
+}
+
+function goldenWindowOccurrenceEvidence(workspace, database, endMs, duration) {
+  const { rows, copiedPrefixRows, invalidSiblingWindowOccurrences } = rawGoldenWindowOccurrences(workspace, endMs, duration);
+  // This fixture moves only forward from Plus to Pro. An ABA plan history
+  // would need independent epoch grouping rather than these complete streams.
+  for (const source of new Set(rows.map(row => row.source))) {
+    const plans = rows.filter(row => row.source === source).map(row => row.plan);
+    assert.ok(plans.every((plan, index) => ['plus', 'pro'].includes(plan)
+      && !(plan === 'plus' && plans[index - 1] === 'pro')), 'golden plan evidence never returns to an earlier plan');
+  }
+  const sourceByPath = new Map(workspace.receipt.sources.map((path, source) => [path, source]));
+  const committed = database.prepare(`
+    SELECT s.path, q.source_offset offset, q.slot_order slotOrder,
+           q.observed_at_ms at, q.plan_type plan, q.resets_at_ms / 1000 reset, q.used_percent used
+    FROM quota_occurrence q JOIN source s ON s.id = q.source_id
+    WHERE q.limit_id = 'codex' AND q.admission = 'admitted' AND q.duration_mins = ?
+      AND q.resets_at_ms IS NOT NULL AND q.used_percent IS NOT NULL
+      AND q.source_offset <= s.scanned_bytes AND q.observed_at_ms <= ?`).all(duration, endMs)
+    .map(({ path, ...row }) => ({ ...row, source: sourceByPath.get(path) }));
+  assert.ok(committed.every(row => Number.isSafeInteger(row.source)), 'every committed source belongs to the pinned fixture');
+  const values = items => items.map(({ source, offset, slotOrder, at, plan, reset, used }) =>
+    JSON.stringify([source, offset, slotOrder, at, plan, reset, used])).sort();
+  assert.equal(committed.length, rows.length, 'committed occurrence count equals raw valid own-source fixture windows');
+  assert.equal(digest(values(committed)), digest(values(rows)), 'every committed occurrence and source position matches the raw fixture');
+  const sourceEndpoints = quotaRunEndpoints(rows, true);
+  const globalEndpoints = quotaRunEndpoints(rows, false);
+  const origin = row => JSON.stringify([row.source, row.offset, row.slotOrder]);
+  const sourceOrigins = new Set(sourceEndpoints.map(origin)), globalOrigins = new Set(globalEndpoints.map(origin));
+  return {
+    rawOccurrences: rows.length, copiedPrefixRows, invalidSiblingWindowOccurrences,
+    sourceRunEndpoints: sourceEndpoints.length, globalRunEndpoints: globalEndpoints.length,
+    sourceOnlyEndpoints: [...sourceOrigins].filter(key => !globalOrigins.has(key)).length,
+    globalOnlyEndpoints: [...globalOrigins].filter(key => !sourceOrigins.has(key)).length,
+    distinctSourceWindows: new Set(rows.map(row => JSON.stringify([row.source, row.plan, row.reset]))).size,
+    rawDigest: digest(values(rows)),
+  };
+}
+
 /** Large series are held as a digest plus enough to see what moved. */
 function series(rows, pick) {
   return {
@@ -324,6 +422,8 @@ export async function readGoldenViewsFromStore() {
         reports: {}, historicalStandardReports: {}, cacheImpactOracles: {}, layers: {}, standardCalibration: {}, historicalFastCalibration: {}, calibrationEvidence: {},
         work: {}, standardWork: {}, speedWork: {}, speedReports: {},
       };
+      views.quotaOccurrenceEvidence = Object.fromEntries([300, 10080].map(duration => [duration,
+        goldenWindowOccurrenceEvidence(workspace, database, GOLDEN_END_MS + 3_600_000, duration)]));
       const facts = readPricingOracleFacts(database);
       const historicalCombinedOutputs = assertCombinedOutputBasis(facts);
       for (const [name, nowMs] of GOLDEN_CLOCKS) {

@@ -506,7 +506,8 @@ function weeklyChartHasNewEvidence(database, previous, endMs, staleFromMs, revis
     JOIN change_fact_count f ON f.change_id=c.change_id
     JOIN source s ON s.id=c.source_id
     WHERE (p.commit_seq>? OR p.committed_at_ms>=?)
-      AND ((c.reason='model_attribution_recovery' AND f.fact_kind='usage')
+      AND ((f.fact_kind='usage' AND (c.reason='model_attribution_recovery'
+          OR c.mode IN ('source_replace','range_rescan','fact_correction')))
         OR (f.fact_kind='quota' AND ${localIndexSshSourceExpression(database)}))
       AND (f.old_count>0 OR f.new_count>0)
     LIMIT 1`).get(previous.sourceGeneration, calculatedAt);

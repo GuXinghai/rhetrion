@@ -49,6 +49,48 @@ test('response identities distinguish identical calls and suppress both legacy s
   assert(!JSON.stringify(r.responseAt(3)).includes('synthetic-'));
 });
 
+test('foreign context cannot label an own response while anonymous legacy context remains usable', () => {
+  const foreign = { ...context, payload: { ...context.payload,
+    thread_id: '20000000-0000-4000-8000-000000000002', model: 'gpt-6.2-astra' } };
+  const ownResponse = response(2, 'synthetic-own-response', 1);
+  const selection = plan([meta, foreign, ownResponse]);
+  assert.equal(selection.responseAt(2).model, null);
+  assert.deepEqual(selection.responseAt(2).raw, raw());
+  assert.equal(selection.threadOwnership(foreign), 'foreign');
+  assert.equal(selection.declaration(foreign), null);
+  assert.equal(plan([meta, context, ownResponse]).responseAt(2).model, context.payload.model);
+});
+
+test('same-turn sparse declarations retain independent model and tier evidence', () => {
+  const sparse = rec(1, 'turn_context', { turn_id: context.payload.turn_id, service_tier: 'fast' });
+  const receipt = response(3, 'synthetic-sparse-response', 1);
+  const result = plan([meta, context, sparse, receipt]).responseAt(3);
+  assert.equal(result.model, context.payload.model);
+  assert.equal(result.requestTier.rawTier, 'fast');
+  const modelOnly = rec(2, 'turn_context', { turn_id: context.payload.turn_id, model: context.payload.model });
+  assert.equal(plan([meta, context, sparse, modelOnly, receipt]).responseAt(4).requestTier.rawTier, 'fast');
+  const older = { ...modelOnly, timestamp: at(0), payload: { ...modelOnly.payload, model: 'gpt-6.2-astra' } };
+  const conflict = plan([meta, context, older, receipt]).responseAt(3);
+  assert.equal(conflict.model, null);
+  assert.deepEqual(conflict.raw, raw());
+  assert.equal(conflict.requestTier.rawTier, 'default', 'a model conflict leaves independently captured tier usable');
+  const unknown = rec(1, 'turn_context', { turn_id: context.payload.turn_id, model: null, service_tier: 'fast' });
+  const independent = plan([meta, unknown, receipt]).responseAt(2);
+  assert.equal(independent.model, null);
+  assert.equal(independent.requestTier.rawTier, 'fast');
+});
+
+test('foreign legacy events cannot change the response turn or its reconciliation baseline', () => {
+  const ownResponse = response(3, 'synthetic-after-foreign', 1);
+  const copiedCount = legacy(1, 50);
+  copiedCount.payload.thread_id = 'synthetic-parent';
+  const copiedStart = rec(2, 'event_msg', { type: 'task_started', thread_id: 'synthetic-parent', turn_id: 'foreign-turn' });
+  const selection = plan([meta, context, copiedCount, copiedStart, ownResponse, legacy(4, 1)]);
+  assert.equal(selection.responseAt(4).model, context.payload.model);
+  assert.deepEqual(selection.responseAt(4).raw, raw());
+  assert.equal(selection.suppressLegacyAt(5), true);
+});
+
 test('a copied parent header cannot replace the child that owns the source', () => {
   const parentId = '20000000-0000-4000-8000-000000000002';
   const child = { ...meta, payload: { ...meta.payload, forked_from_id: parentId } };
@@ -130,6 +172,200 @@ test('an ordinary index refresh recovers copied-header child usage once from unc
     assert.equal(unchanged.sourcesRescanned, 0);
     assert.equal(unchanged.bytesScanned, 0);
     assertSameFacts(v2Facts(indexFile), afterRepair);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('v25 reparses static orphan evidence atomically and retains missing v24 history until it returns', async () => {
+  const parent = '20000000-0000-4000-8000-000000000002';
+  const rows = [
+    { ...meta, payload: { ...meta.payload, forked_from_id: parent } },
+    rec(0, 'session_meta', { id: parent, auth_mode: 'apikey' }),
+    rec(1, 'turn_context', { turn_id: 'synthetic-copied-turn', model: 'gpt-6.1-sol' }),
+    legacy(2, 1), context, response(3, 'synthetic-orphan-own', 1),
+  ];
+  const f = await fixture(rows);
+  const indexFile = join(f.root, 'index.sqlite');
+  const version24 = 'local-index-rollout-typed-v4+unified-rollout-typed-v24';
+  const snapshot = () => withReadOnlyStore(indexFile, db => ({
+    schema: db.prepare('PRAGMA user_version').get().user_version,
+    state: { ...db.prepare('SELECT * FROM store_state').get() },
+    parser: db.prepare('SELECT parser_version FROM source').get().parser_version,
+    tokens: db.prepare('SELECT SUM(total_input_context) n FROM usage_event').get().n,
+  }));
+  try {
+    await refreshCodexHome(f.root);
+    const sourceBytes = await readFile(f.path), originalStat = await stat(f.path);
+    // Reproduce only the former parser's derived rows and source provenance,
+    // never relabel the SQLite schema or change the static input bytes.
+    const db = openLocalIndexStore(indexFile);
+    try {
+      const writer = createLocalIndexWriter(db);
+      writer.begin();
+      const source = db.prepare('SELECT id,scanned_bytes FROM source').get();
+      const own = db.prepare('SELECT * FROM usage_event WHERE (flags & 16)<>0').get();
+      assert(own);
+      db.prepare('UPDATE source SET scanned_bytes=0 WHERE id=?').run(source.id);
+      const phantom = { ...own, source_offset: Buffer.byteLength(rows.slice(0, 4).map(row => JSON.stringify(row)).join('\n') + '\n'),
+        observed_at_ms: Date.parse(at(2)), event_key: Buffer.alloc(32, 93), flags: 0 };
+      const columns = Object.keys(phantom);
+      db.prepare(`INSERT INTO usage_event(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')})`)
+        .run(...columns.map(column => phantom[column]));
+      db.prepare('UPDATE source SET scanned_bytes=?,parser_version=? WHERE id=?')
+        .run(source.scanned_bytes, version24, source.id);
+      writer.commit({ kind: 'refresh' });
+    } finally { db.close(); }
+    const old = snapshot(), oldFacts = v2Facts(indexFile);
+    assert.equal(old.tokens, 200);
+    const retiredPath = join(f.root, 'retained-source.jsonl');
+    await rename(f.path, retiredPath);
+    await refreshCodexHome(f.root);
+    assert.equal(snapshot().parser, version24);
+    assert.equal(snapshot().tokens, old.tokens);
+    assertSameFacts(v2Facts(indexFile), oldFacts);
+    await rename(retiredPath, f.path);
+
+    const beforeReplay = snapshot();
+    const controller = new AbortController();
+    let observedOldPublication = false;
+    await assert.rejects(refreshCodexHome(f.root, { signal: controller.signal,
+      onTiming(event) {
+        if (event.stage === 'index_extract' && event.outcome === 'completed') {
+          assert.equal(snapshot().tokens, old.tokens);
+          observedOldPublication = true;
+          controller.abort();
+        }
+      } }), { code: 'local_index_aborted' });
+    assert(observedOldPublication, 'cancel after extraction while old publication is still readable');
+    assert.deepEqual(snapshot(), beforeReplay);
+    assertSameFacts(v2Facts(indexFile), oldFacts);
+
+    const refreshed = await refreshCodexHome(f.root);
+    assert.equal(refreshed.sourcesRescanned, 1);
+    assert.equal(snapshot().parser, LOCAL_INDEX_PARSER_VERSION);
+    assert.equal(snapshot().schema, old.schema);
+    assert.equal(snapshot().tokens, 100);
+    assert.deepEqual(await readFile(f.path), sourceBytes);
+    assert.equal((await stat(f.path)).mtimeMs, originalStat.mtimeMs);
+    assert.equal((await refreshCodexHome(f.root)).bytesScanned, 0);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('restored parent proof repairs static children in bounded batches without replaying known prefixes again', async () => {
+  const parent = '20000000-0000-4000-8000-000000000002';
+  const parentContext = rec(1, 'turn_context', { turn_id: 'synthetic-copied-turn', model: 'gpt-6.1-sol' });
+  const childRows = id => {
+    const own = response(4, 'synthetic-own-before-parent-return', 1);
+    own.payload.thread_id = id;
+    return [rec(0, 'session_meta', { id, forked_from_id: parent }),
+      parentContext, legacy(2, 1), { ...context, timestamp: at(3) }, own, legacy(4, 2),
+      rec(5, 'turn_context', { turn_id: 'synthetic-new-legacy-turn', model: 'gpt-6.1-sol' }), legacy(6, 3)];
+  };
+  const f = await fixture(childRows(meta.payload.id));
+  const indexFile = join(f.root, 'index.sqlite');
+  const childBytes = new Map([[f.path, await readFile(f.path)]]);
+  const summary = () => withReadOnlyStore(indexFile, db => ({
+    tokens: db.prepare('SELECT SUM(total_input_context) n FROM usage_event').get().n,
+    proofGaps: db.prepare("SELECT COUNT(*) n FROM source_diagnostic WHERE code='parentReplayProofUnavailable' AND count>0").get().n,
+  }));
+  try {
+    for (let index = 2; index <= 9; index++) {
+      const id = `10000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
+      const path = join(f.root, 'sessions', `rollout-2026-09-03T12-00-00-${id}.jsonl`);
+      const bytes = Buffer.from(childRows(id).map(row => JSON.stringify(row)).join('\n') + '\n');
+      await writeFile(path, bytes);
+      childBytes.set(path, bytes);
+    }
+    await refreshCodexHome(f.root, { workerCount: 2 });
+    assert.deepEqual(summary(), { tokens: 900, proofGaps: 9 });
+    const stillMissing = await refreshCodexHome(f.root);
+    assert.equal(stillMissing.bytesScanned, 0);
+    assert.equal(stillMissing.sourcesRescanned, 0);
+    const parentPath = join(f.root, 'sessions', `rollout-2026-09-03T12-00-00-${parent}.jsonl`);
+    await writeFile(parentPath, [rec(0, 'session_meta', { id: parent }), parentContext, legacy(2, 1)]
+      .map(row => JSON.stringify(row)).join('\n') + '\n');
+    const controller = new AbortController();
+    let cancelledDuringExtraction = false;
+    await assert.rejects(refreshCodexHome(f.root, { signal: controller.signal,
+      onTiming(event) {
+        if (event.stage === 'index_extract' && event.outcome === 'completed') {
+          assert.deepEqual(summary(), { tokens: 900, proofGaps: 9 });
+          cancelledDuringExtraction = true;
+          controller.abort();
+        }
+      } }), { code: 'local_index_aborted' });
+    assert(cancelledDuringExtraction);
+    assert.deepEqual(summary(), { tokens: 900, proofGaps: 9 });
+    const parentValidated = await refreshCodexHome(f.root);
+    assert.equal(parentValidated.deferred.reason, 'parent_replay_proof_recovery');
+    assert.equal(parentValidated.deferred.pendingSources, 9);
+    assert.equal(parentValidated.sourcesRescanned, 0);
+    assert.deepEqual(summary(), { tokens: 1000, proofGaps: 9 });
+    const first = await refreshCodexHome(f.root);
+    assert.equal(first.status, 'deferred');
+    assert.equal(first.deferred.reason, 'parent_replay_proof_recovery');
+    assert.equal(first.deferred.pendingSources, 1);
+    assert.equal(first.sourcesRescanned, 8);
+    assert.deepEqual(summary(), { tokens: 1800, proofGaps: 1 });
+    const second = await refreshCodexHome(f.root);
+    assert.equal(second.sourcesRescanned, 1);
+    assert.deepEqual(summary(), { tokens: 1900, proofGaps: 0 });
+    const unchanged = await refreshCodexHome(f.root);
+    assert.equal(unchanged.bytesScanned, 0);
+    assert.equal(unchanged.sourcesRescanned, 0);
+    assert.deepEqual(summary(), { tokens: 1900, proofGaps: 0 });
+    for (const [path, bytes] of childBytes) assert.deepEqual(await readFile(path), bytes);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('a malformed restored parent never becomes a drainable proof queue or freezes unrelated receipts', async () => {
+  const parent = '20000000-0000-4000-8000-000000000002';
+  const childOwnRows = id => {
+    const own = response(2, 'synthetic-child-independent', 1);
+    own.payload.thread_id = id;
+    return [rec(0, 'session_meta', { id, forked_from_id: parent }), context, own, legacy(2, 1),
+      rec(3, 'turn_context', { turn_id: 'synthetic-held-legacy-turn', model: 'gpt-6.1-sol' }), legacy(4, 2)];
+  };
+  const f = await fixture(childOwnRows(meta.payload.id));
+  const indexFile = join(f.root, 'index.sqlite');
+  const independent = '30000000-0000-4000-8000-000000000003';
+  const ownResponse = (second, id, count) => {
+    const row = response(second, id, count);
+    row.payload.thread_id = independent;
+    return row;
+  };
+  const independentPath = join(f.root, 'sessions', `rollout-2026-09-03T12-00-00-${independent}.jsonl`);
+  const readIndependent = () => withReadOnlyStore(indexFile, db => db.prepare(`
+    SELECT COUNT(*) events,SUM(u.total_input_context) tokens FROM usage_event u
+      JOIN source s ON s.id=u.source_id WHERE s.path=?`).get(independentPath));
+  try {
+    for (let index = 2; index <= 9; index++) {
+      const id = `10000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
+      await writeFile(join(f.root, 'sessions', `rollout-2026-09-03T12-00-00-${id}.jsonl`),
+        childOwnRows(id)
+          .map(row => JSON.stringify(row)).join('\n') + '\n');
+    }
+    await refreshCodexHome(f.root, { workerCount: 2 });
+    assert.equal(withReadOnlyStore(indexFile, db => db.prepare('SELECT SUM(total_input_context) n FROM usage_event').get().n), 900);
+    await writeFile(join(f.root, 'sessions', `rollout-2026-09-03T12-00-00-${parent}.jsonl`),
+      JSON.stringify(rec(0, 'session_meta', { id: parent })) + '\n'
+      + '{"timestamp":"2026-09-03T12:00:01.000Z","type":"event_msg","payload":{"type":"token_count"\n');
+    await writeFile(independentPath,
+      [rec(0, 'session_meta', { id: independent }), context, ownResponse(3, 'synthetic-independent-first', 1)]
+        .map(row => JSON.stringify(row)).join('\n') + '\n');
+    const first = await refreshCodexHome(f.root);
+    assert.equal(first.status, 'refreshed');
+    assert.equal(first.deferred, null);
+    assert.deepEqual({ ...readIndependent() }, { events: 1, tokens: 100 });
+    assert.equal(withReadOnlyStore(indexFile, db => db.prepare('SELECT SUM(total_input_context) n FROM usage_event').get().n), 1000,
+      'bad inline-parent history cannot erase the children\'s own exact receipts');
+    await appendFile(independentPath, JSON.stringify(ownResponse(4, 'synthetic-independent-next', 2)) + '\n');
+    const second = await refreshCodexHome(f.root);
+    assert.equal(second.status, 'refreshed');
+    assert.equal(second.deferred, null);
+    assert.deepEqual({ ...readIndependent() }, { events: 2, tokens: 200 });
+    const unchanged = await refreshCodexHome(f.root);
+    assert.equal(unchanged.deferred, null);
+    assert.equal(unchanged.bytesScanned, 0);
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });
 

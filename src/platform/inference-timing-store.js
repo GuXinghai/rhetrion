@@ -149,12 +149,13 @@ function setAttemptedBytes(error, attemptedBytes) {
 }
 
 export async function openTimingStore(directory, { createParser, digest, METHOD, MAX_STATE_BYTES, correlationKey, parserVersion = 0,
-  compressedReader = null,
+  compressedReader = null, sourceOwnerFromPath = null,
   requireNew = false,
   filesystem = createTimingFilesystem(),
   databaseFactory = (file, options) => new DatabaseSync(file, options) }) {
   const schemaMethod = schemaMethodFor(METHOD);
   safe(Number.isSafeInteger(parserVersion) && parserVersion >= 0, 'invalid_parser_version');
+  safe(sourceOwnerFromPath === null || typeof sourceOwnerFromPath === 'function', 'invalid_source_owner_adapter');
   safe(correlationKey === undefined || Buffer.isBuffer(correlationKey) && correlationKey.length === 32, 'invalid_metadata');
   safe(typeof requireNew === 'boolean', 'invalid_timing_destination');
   const lease = await filesystem.prepare(directory, { requireNew });
@@ -262,7 +263,7 @@ export async function openTimingStore(directory, { createParser, digest, METHOD,
     if (created) key = validateTimingIdentity(db, { schemaMethod, correlationKey, parserVersion });
     db.exec('CREATE TEMP TABLE timing_changed_keys (key BLOB PRIMARY KEY) WITHOUT ROWID');
     compressedReader?.register(file);
-    return { db, key, file, createParser, digest, filesystem, method: METHOD, parserVersion,
+    return { db, key, file, createParser, digest, filesystem, method: METHOD, parserVersion, sourceOwnerFromPath,
       readCompressed: () => {
         if (compressedReader) return compressedReader;
         if (!ownedCompressedReader) { ownedCompressedReader = createCompressedTimingReader({ filesystem }); ownedCompressedReader.register(file); }
@@ -379,6 +380,7 @@ export async function ingestTimingFile(store, path, { maxBytes = CHUNK, signal, 
     const start = resetStaging ? 0 : cursor, end = Math.min(before.size, start + maxBytes);
     attemptedBytes = end - start;
     return await commitTimingBatch(store, { old, sourceKey, before, upgradingParser, rebuildKind,
+      sourceOwner: store.sourceOwnerFromPath?.(path) ?? null,
       resetStaging, start, end, signal, onReadLine, exhausted: end === before.size,
       readLines: controls => forEachRolloutLine(handle, controls),
       verifyAfter: () => verifyTimingSource(store, path, handle, before),
@@ -429,12 +431,13 @@ export async function ingestSshTimingSource(store, { reader, namespace, source, 
   signal?.throwIfAborted();
   const before = { ...page.stat, sshStat: page.stat, sshThreadKey: page.threadKey, sshDeferred: page.deferred };
   const result = await commitTimingBatch(store, { old, sourceKey, before, upgradingParser, rebuildKind,
+    sourceOwner: page.threadKey,
     resetStaging, start: resetStaging ? 0 : old?.cursor ?? 0, end: page.offset, signal, boundSshSource: true,
     exhausted: page.offset === page.stat.size || page.deferred,
-    readLines: ({ onLine }) => {
-      for (const event of page.events) {
+    readLines: ({ onRecord }) => {
+      for (const event of page.observations) {
         signal?.throwIfAborted();
-        onLine(Buffer.from(JSON.stringify(event.record)), event.end, false);
+        onRecord(event.record, event.end);
       }
       return { nextOffset: page.offset, partialDeferred: page.deferred };
     },
@@ -492,6 +495,7 @@ async function ingestCompressedTimingFile(store, path, { sourceKey, old, maxByte
       },
     };
     const result = await commitTimingBatch(store, { old, sourceKey, before, upgradingParser,
+      sourceOwner: store.sourceOwnerFromPath?.(path) ?? null,
       rebuildKind, resetStaging, start, end: slice.end, signal, onReadLine, exhausted: slice.exhausted,
       readLines: controls => forEachRolloutLine(memoryHandle, controls),
       verifyAfter: async () => ({ ...await verifyTimingSource(store, path, handle, before),
@@ -698,7 +702,7 @@ async function refreshTimingProjection(db, signal) {
 }
 
 async function commitTimingBatch(store, { old, sourceKey, before, upgradingParser, rebuildKind,
-  resetStaging, start, end, signal, onReadLine, exhausted, readLines, verifyAfter, fingerprintAt, boundSshSource = false }) {
+  resetStaging, start, end, signal, onReadLine, exhausted, readLines, verifyAfter, fingerprintAt, boundSshSource = false, sourceOwner = null }) {
   const { db, key, createParser } = store;
   const stagedReplay = upgradingParser || rebuildKind !== 'none';
     db.exec('BEGIN IMMEDIATE');
@@ -752,8 +756,13 @@ async function commitTimingBatch(store, { old, sourceKey, before, upgradingParse
           associateLegacy(turnKey, legacyKey);
           remember.run(turnKey);
         }
-      }, { boundSshSource, legacyLocalKeys: true });
+      }, { boundSshSource, sourceOwner, legacyLocalKeys: true });
       const receipt = await readLines({ start, end, signal,
+        onRecord: (record, offset) => {
+          if (discardLine) discardLine = false;
+          else parser.record(record, offset);
+          onReadLine?.();
+        },
         onLine: (line, offset, partial) => {
           if (discardLine) discardLine = false;
           else parser.line(line, offset, partial);

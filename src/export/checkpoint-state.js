@@ -62,10 +62,13 @@ const FINGERPRINT = /^model:v1:[a-f0-9]{64}$/;
 const STATE_KEYS = Object.freeze([
   "schemaVersion",
   "currentModel",
+  "currentModelObservedAtMs",
   "previousTotals",
   "previousTotalsPresence",
   "reAnchored",
   "sessionMetaSeen",
+  "ownContextSeen",
+  "tierObservedAtMs",
   "tier",
   "pendingToolCounts",
 ]);
@@ -166,10 +169,13 @@ function createEmptyCodexCheckpointState() {
   return {
     schemaVersion: EXPORT_CHECKPOINT_PARSER_VERSION,
     currentModel: null,
+    currentModelObservedAtMs: null,
     previousTotals: null,
     previousTotalsPresence: null,
     reAnchored: false,
     sessionMetaSeen: false,
+    ownContextSeen: false,
+    tierObservedAtMs: null,
     tier: {
       timelineIndex: 0,
       speedMode: "unknown",
@@ -188,18 +194,24 @@ function createEmptyCodexCheckpointState() {
 function normalizeCodexCheckpointState(value) {
   if (!hasExactlyKeys(value, STATE_KEYS) || value.schemaVersion !== EXPORT_CHECKPOINT_PARSER_VERSION) invalid();
   if (value.currentModel !== null && !isObject(value.currentModel)) invalid();
+  if (value.currentModelObservedAtMs !== null && !Number.isSafeInteger(value.currentModelObservedAtMs)) invalid();
+  if (value.tierObservedAtMs !== null && !Number.isSafeInteger(value.tierObservedAtMs)) invalid();
   const hasTotals = value.previousTotals !== null;
   if (hasTotals !== (value.previousTotalsPresence !== null)) invalid();
   if (typeof value.reAnchored !== "boolean"
-      || typeof value.sessionMetaSeen !== "boolean") invalid();
+      || typeof value.sessionMetaSeen !== "boolean"
+      || typeof value.ownContextSeen !== "boolean") invalid();
 
   return {
     schemaVersion: EXPORT_CHECKPOINT_PARSER_VERSION,
     currentModel: value.currentModel === null ? null : normalizeModel(value.currentModel),
+    currentModelObservedAtMs: value.currentModelObservedAtMs,
     previousTotals: hasTotals ? normalizeTokenTotals(value.previousTotals) : null,
     previousTotalsPresence: hasTotals ? normalizePresence(value.previousTotalsPresence) : null,
     reAnchored: value.reAnchored,
     sessionMetaSeen: value.sessionMetaSeen,
+    ownContextSeen: value.ownContextSeen,
+    tierObservedAtMs: value.tierObservedAtMs,
     tier: normalizeTier(value.tier),
     pendingToolCounts: normalizePendingTools(value.pendingToolCounts),
   };

@@ -1,3 +1,4 @@
+import { codexRecordMetadata } from './record-fact-metadata.js';
 const THREAD_SOURCES = new Set(["user", "subagent", "automation", "unknown"]);
 const SURFACES = new Set([
   "scheduled_task",
@@ -121,6 +122,8 @@ function classifyAgentScope(words, threadSource) {
  * parent/fork references, paths, titles, source labels, and nested objects.
  */
 export function classifySessionSurface(payload) {
+  const normalized = codexRecordMetadata(payload)?.surfaceClassification;
+  if (normalized !== undefined) return { ...normalized };
   const safePayload = payload && typeof payload === "object" ? payload : null;
   const words = collectSourceWords(safePayload);
   const threadSource = classifyThreadSource(words);

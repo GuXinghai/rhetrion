@@ -6,7 +6,7 @@ import { chmod, mkdir, mkdtemp, realpath, rename, rm, readFile, writeFile, appen
 import { appendFileSync, mkdirSync, writeFileSync, openSync, readSync, fstatSync, closeSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createParser, createToolFreeParser, digest, METHOD, TOOL_FREE_METHOD, MAX_STATE_BYTES, INFERENCE_TIMING_PARSER_VERSION } from '../src/providers/codex/logs.js';
+import { createParser, createToolFreeParser, digest, METHOD, TOOL_FREE_METHOD, MAX_STATE_BYTES, INFERENCE_TIMING_PARSER_VERSION, codexSourceOwnerFromPath } from '../src/providers/codex/logs.js';
 import { ingestTimingFile, ingestSshTimingSource, openTimingStore, readTimingRows,
   TIMING_STORE_SCHEMA_VERSIONS } from '../src/platform/inference-timing-store.js';
 import { createTimingFilesystem } from '../src/platform/inference-timing-filesystem.js';
@@ -79,6 +79,128 @@ test('local replay can associate an exact historical timing key across a saved p
   assert.notEqual(received[0].key, previousTurn);
   assert.ok(!JSON.stringify(saved).includes('synthetic-session'));
   assert.ok(!JSON.stringify(saved).includes('synthetic-turn'));
+});
+
+test('session_id-only timing sources ingest and resume without inventing a historical id alias', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-session-id-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const rows = fixture();
+  rows[0].payload = { session_id: 'synthetic-session' };
+  const file = join(root, 'source.jsonl');
+  await writeFile(file, lines(rows));
+  for (const [name, factory, method] of [
+    ['primary', createParser, METHOD], ['supplement', createToolFreeParser, TOOL_FREE_METHOD],
+  ]) {
+    const received = [], parser = factory(Buffer.alloc(32, 7), null, row => received.push(row), { legacyLocalKeys: true });
+    for (const [index, record] of rows.entries()) parser.record(record, index);
+    assert.equal(received.length, 1);
+    assert.equal(Object.hasOwn(received[0], 'legacyKey'), false, 'v25 derived old aliases only from id');
+    assert.equal(parser.state().legacyOwn, undefined);
+    const config = { ...options, createParser: factory, METHOD: method, parserVersion: INFERENCE_TIMING_PARSER_VERSION };
+    const directory = join(root, name);
+    let store = await openTimingStore(directory, config);
+    try {
+      await ingestTimingFile(store, file);
+      const expected = readTimingRows(store);
+      assert.equal(expected.length, 1);
+      assert.equal(expected[0].tokens, 100);
+      store.close(); store = await openTimingStore(directory, config);
+      assert.deepEqual(await ingestTimingFile(store, file), { bytes: 0, unchanged: true });
+      assert.deepEqual(readTimingRows(store), expected);
+      assert.equal(store.db.prepare('SELECT COUNT(*) n FROM timing_turn_alias').get().n, 0);
+    } finally { store.close(); }
+  }
+});
+
+test('a repeated bound owner header preserves a pending timing turn across restart while API and foreign headers refuse', () => {
+  for (const factory of [createParser, createToolFreeParser]) {
+    for (const fork of [false, true]) {
+      const rows = fixture();
+      if (fork) rows[0].payload.forked_from_id = 'synthetic-parent';
+      const config = { sourceOwner: 'synthetic-session', legacyLocalKeys: true }, key = Buffer.alloc(32, 7);
+      const received = [], before = factory(key, null, row => received.push(row), config);
+      rows.slice(0, 4).forEach((record, index) => before.record(record, index));
+      const state = structuredClone(before.state());
+      const resumed = factory(key, state, row => received.push(row), config);
+      resumed.record(rows[0], 4);
+      assert.equal(resumed.state().blocked, false);
+      rows.slice(4).forEach((record, index) => resumed.record(record, index + 5));
+      assert.equal(received.length, 1);
+      assert.equal(received[0].tokens, 100);
+      assert.equal(received[0].ttft, 200);
+      for (const payload of [{ id: 'synthetic-session', model_provider: 'synthetic-api' },
+        { id: 'synthetic-foreign' }]) {
+        const rejected = [], p = factory(key, structuredClone(before.state()), row => rejected.push(row), config);
+        p.record(rec(0, 'session_meta', payload), 4);
+        rows.slice(4).forEach((record, index) => p.record(record, index + 5));
+        assert.equal(rejected.length, 0);
+        if (!fork || payload.model_provider) assert.equal(p.state().blocked, true);
+      }
+    }
+  }
+});
+
+test('explicit parent or conflicting context cannot relabel own receipts while anonymous own context remains supported', () => {
+  for (const factory of [createParser, createToolFreeParser]) {
+    for (const identity of [{ thread_id: 'synthetic-parent' },
+      { thread_id: 'synthetic-session', thread_settings: { thread_id: 'synthetic-parent' } }]) {
+      const rows = fixture();
+      rows[0].payload.forked_from_id = 'synthetic-parent';
+      rows.splice(3, 0, rec(0, 'turn_context', { turn_id: 'synthetic-turn',
+        model: 'gpt-6.2-astra', effort: 'high', ...identity }));
+      const received = [], parser = factory(Buffer.alloc(32, 7), null, row => received.push(row),
+        { sourceOwner: 'synthetic-session', legacyLocalKeys: true });
+      rows.forEach((record, index) => parser.record(record, index));
+      assert.equal(received.length, 1);
+      assert.equal(received[0].model, 'gpt-5.6-sol');
+      assert.equal(received[0].tokens, 100);
+      assert.equal(received[0].ttft, 200);
+    }
+  }
+});
+
+test('a future global context cannot attribute an earlier turn while its independent timing remains readable', () => {
+  for (const contextAt of [-10, 50]) {
+    const rows = [
+      rec(0, 'session_meta', { id: 'synthetic-session' }),
+      rec(contextAt, 'turn_context', { turn_id: 'synthetic-other-turn', model: 'gpt-5.6-sol', effort: 'high' }),
+      rec(0, 'event_msg', { type: 'task_started', turn_id: 'synthetic-turn' }),
+      rec(10, 'event_msg', { type: 'item_completed', thread_id: 'synthetic-session', turn_id: 'synthetic-turn',
+        item: { type: 'Reasoning' }, started_at_ms: BASE, completed_at_ms: BASE + 10 }),
+      rec(20, 'token_usage_record', { thread_id: 'synthetic-session', turn_id: 'synthetic-turn', response_id: 'synthetic-response',
+        usage: { output_tokens: 100, reasoning_output_tokens: 50 },
+        turn_token_usage: { output_tokens: 100, reasoning_output_tokens: 50 } }),
+      rec(30, 'event_msg', { type: 'task_complete', turn_id: 'synthetic-turn', duration_ms: 30, time_to_first_token_ms: 8 }),
+    ];
+    const received = [], parser = createParser(Buffer.alloc(32, 7), null, row => received.push(row));
+    rows.forEach((record, index) => parser.record(record, index));
+    assert.equal(received.length, 1);
+    assert.equal(received[0].model, contextAt <= 0 ? 'gpt-5.6-sol' : null);
+    assert.equal(received[0].effort, contextAt <= 0 ? 'high' : null);
+    assert.equal(received[0].tokens, 100);
+    assert.equal(received[0].ttft, 8);
+    assert.equal(received[0].sample_duration, 20);
+    assert.equal(received[0].turn_duration, 30);
+  }
+});
+
+test('unknown model context preserves independent own completion and latency across local and bound fork turns', () => {
+  for (const factory of [createParser, createToolFreeParser]) {
+    for (const fork of [false, true]) {
+      const rows = fixture();
+      if (fork) rows[0].payload.forked_from_id = 'synthetic-parent';
+      rows[2].payload.model = null;
+      const received = [], parser = factory(Buffer.alloc(32, 7), null, row => received.push(row),
+        { sourceOwner: 'synthetic-session', legacyLocalKeys: true });
+      rows.forEach((record, index) => parser.record(record, index));
+      assert.equal(received.length, 1);
+      assert.equal(received[0].model, null);
+      assert.equal(received[0].effort, null);
+      assert.equal(received[0].tokens, 100);
+      assert.equal(received[0].ttft, 200);
+      assert.equal(received[0].turn_duration, 1000);
+    }
+  }
 });
 
 test('continued exact duplicate evidence survives replacement of either source and restart', async t => {
@@ -252,7 +374,7 @@ test('SSH projected turns survive empty and partial local copies and an exact tu
       else rows.shift();
       for(const row of rows) {
         if(n===2)row.timestamp=new Date(Date.parse(row.timestamp)+2000).toISOString();
-        if(row.payload.id)Object.assign(row.payload,{id:threadKey,ssh_source_owner:true});
+        if(row.payload.id)row.payload.id=threadKey;
         if(row.payload.thread_id)row.payload.thread_id=threadKey;
         if(row.payload.turn_id)row.payload.turn_id=projectId('turn', row.payload.turn_id);
         if(n===2&&row.payload.item){row.payload.started_at_ms+=2000;row.payload.completed_at_ms+=2000;}
@@ -264,7 +386,7 @@ test('SSH projected turns survive empty and partial local copies and an exact tu
       requests.push(request);
       const n=request.offset===undefined?1:2, stat=n===1?before:after;
       return {status:'page',stat,offset:stat.size,bytesRead:n===1?500:400,
-        anchor:'c'.repeat(64),deferred:false,threadKey,events:events(n)};
+        anchor:'c'.repeat(64),deferred:false,threadKey,observations:events(n)};
     }};
     const ingest=stat=>ingestSshTimingSource(store,{reader,namespace:'synthetic-host',source:{key,stat}});
     assert.equal((await ingest(before)).bytes,500);
@@ -364,6 +486,59 @@ test('blocked timing sources still complete parser upgrades and staged source re
       await ingestTimingFile(store, file);
       assert.deepEqual(readTimingRows(store), []);
       assert.equal(store.db.prepare('SELECT rebuild_kind FROM source').get().rebuild_kind, 'none');
+    } finally { store.close(); }
+  }
+});
+
+test('a locally bound fork previously blocked by the old parser recovers atomically and only once', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-fork-parser-repair-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const owner = '00000000-0000-4000-8000-000000000001';
+  const file = join(root, `rollout-2026-09-01T12-00-00-${owner}.jsonl`);
+  const rows = JSON.parse(JSON.stringify(fixture()).replaceAll('synthetic-session', owner));
+  rows[0].payload.forked_from_id = 'synthetic-parent';
+  const filler = lines(Array.from({ length: 128 }, () => rec(0, 'synthetic_ignored', { count: 1 })));
+  await writeFile(file, lines(rows) + filler);
+  const oldBlockedParser = (key, saved, onTurn) => createParser(key, saved, onTurn);
+  for (const [name, parser, method] of [
+    ['primary', createParser, METHOD], ['supplement', createToolFreeParser, TOOL_FREE_METHOD],
+  ]) {
+    const directory = join(root, name);
+    const config = { ...options, createParser: oldBlockedParser, METHOD: method,
+      parserVersion: INFERENCE_TIMING_PARSER_VERSION - 1 };
+    let store = await openTimingStore(directory, config);
+    await ingestTimingFile(store, file);
+    assert.equal(JSON.parse(store.db.prepare('SELECT state FROM source').get().state).blocked, true);
+    assert.deepEqual(readTimingRows(store), []);
+    const priorSource = store.db.prepare('SELECT * FROM source').get();
+    store.close();
+    const current = { ...config, createParser: parser, parserVersion: INFERENCE_TIMING_PARSER_VERSION,
+      sourceOwnerFromPath: codexSourceOwnerFromPath };
+    store = await openTimingStore(directory, current);
+    try {
+      const partial = await ingestTimingFile(store, file, { maxBytes: Buffer.byteLength(lines(rows)) });
+      assert.equal(partial.replayed, true);
+      assert.equal(partial.invalidated, false);
+      assert.equal(store.db.prepare('SELECT COUNT(*) n FROM parser_replay_turn').get().n, 1);
+      assert.deepEqual(readTimingRows(store), []);
+      const staged = store.db.prepare('SELECT * FROM source').get();
+      assert.equal(staged.parser_version, priorSource.parser_version);
+      assert.equal(staged.replay_parser_version, INFERENCE_TIMING_PARSER_VERSION);
+      const abort = new AbortController();
+      await assert.rejects(ingestTimingFile(store, file, { signal: abort.signal, onReadLine: () => abort.abort() }));
+      assert.deepEqual(store.db.prepare('SELECT * FROM source').get(), staged);
+      store.close(); store = await openTimingStore(directory, current);
+      const complete = await ingestTimingFile(store, file);
+      assert.equal(complete.invalidated, true);
+      const result = readTimingRows(store);
+      assert.equal(result.length, 1);
+      assert.equal(result[0].tokens, 100);
+      assert.equal(result[0].ttft, 200);
+      assert.equal(result[0].turn_duration, 1000);
+      assert.deepEqual(await ingestTimingFile(store, file), { bytes: 0, unchanged: true });
+      assert.deepEqual(readTimingRows(store), result);
+      assert.equal(store.db.prepare('SELECT COUNT(*) n FROM parser_replay_turn').get().n, 0);
+      assert.equal(store.db.prepare('SELECT parser_version FROM source').get().parser_version, INFERENCE_TIMING_PARSER_VERSION);
     } finally { store.close(); }
   }
 });

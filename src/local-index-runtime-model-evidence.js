@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {existsSync} from 'node:fs';
 import {join,dirname} from 'node:path';
 import {readCodexRuntimeLogBatch} from './platform/index.js';
-import {projectRuntimeModelEvidence} from './providers/codex/logs.js';
+import {projectRuntimeModelEvidence,codexResponseIdentity} from './providers/codex/logs.js';
 import {recognizedExportModelId} from './export/index.js';
 import {readExistingDeviceSalt,localDigest} from './local-index-identity.js';
 import {openLocalIndexStore,openLocalIndexEvidenceStore,createLocalIndexWriter,EVENT_FLAG_RUNTIME_MODEL} from './local-index-store.js';
@@ -11,8 +11,7 @@ import {sourceImpactSummary} from './local-index-impact.js';
 
 const CURSOR='runtime_model_capture_v1';
 const error=code=>Object.assign(new Error(code),{code});
-const responseKey=(salt,thread,response)=>localDigest(salt,'unified-index-response',createHash('sha256')
-  .update('codex-response-usage/v1\0').update(JSON.stringify([thread,response])).digest('hex'));
+const responseKey=(salt,thread,response)=>localDigest(salt,'unified-index-response',codexResponseIdentity(thread,response));
 function checkpoint(db){
   const raw=db.prepare('SELECT value FROM meta WHERE key=?').get(CURSOR)?.value;
   if(!raw)return {identity:null,lastId:0,status:'pending',errorCode:null};

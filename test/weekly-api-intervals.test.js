@@ -24,9 +24,13 @@ function usage(min,cost='1',options={}){
  if(options.review)Object.defineProperty(row,'weeklyApiOrigin',{value:{autoReview:true}});return row;
 }
 function corpus(observations,events){
- const snapshots=observations.map(([min,used,plan='plus',resetMin=10080])=>[
-  new Date(start+min*minute).toISOString(),start+min*minute,'openai_codex',plan,'codex','secondary',10080,
-  (start+resetMin*minute)/1000,used]);
+ const snapshots=observations.map(([min,used,plan='plus',resetMin=10080,sourceId=null,sourceOffset=min*100])=>{
+  const snapshot=[new Date(start+min*minute).toISOString(),start+min*minute,'openai_codex',plan,'codex','secondary',10080,
+   (start+resetMin*minute)/1000,used];
+  if(sourceId!==null)Object.defineProperty(snapshot,'weeklyApiQuotaOrigin',{
+   value:Object.freeze({sourceId,sourceOffset,slotOrder:0})});
+  return snapshot;
+ });
  return {weeklyRateLimitSnapshots:snapshots,planAttribution:{index:buildPlanAttributionIndex(
   snapshots.map(q=>({contextKey,observedAtMs:q[1],planType:q[3]})))},
   forEachRetainedUsage:async consume=>{for(const e of events)await consume(e);}};
@@ -173,6 +177,89 @@ test('interleaved stale quota readings cannot count a rebound as a second deduct
     [usage(2),usage(6),usage(9),usage(12)]);
   assert.deepEqual(conflict.rows.map(row=>row.quotaPp),[1,null,1]);
   assert.deepEqual(conflict.rows.map(row=>row.reason),[null,'quota_conflict',null]);
+});
+
+test('cross-source cache disagreement leaves a gap and resumes at actual percentages in the original cycle',async()=>{
+ const q=[[0,38,'plus',10080,1],[5,39,'plus',10080,1],
+  [10,40,'plus',10080,1],[10,39,'plus',10080,2],
+  [15,41,'plus',10080,1],[15,41,'plus',10080,2],[20,42,'plus',10080,2]];
+ const events=[usage(2,'1'),usage(7,'2'),usage(12,'3'),usage(17,'4')];
+ const result=await build(q,events);
+ assert.deepEqual(result.rows.map(r=>r.reason),[null,'quota_conflict','quota_conflict',null]);
+ assert.deepEqual(result.rows.map(r=>r.apiUsd),['1','2','3','4'],'gap cost is retained in its own interval');
+ assert.deepEqual(result.rows.map(r=>r.quotaPp),[1,null,null,1]);
+ assert.deepEqual(result.rows.filter(r=>r.quotaPosition).map(r=>r.quotaPosition),[
+  {cycleOrdinal:1,fromUsedPp:38,toUsedPp:39},{cycleOrdinal:1,fromUsedPp:41,toUsedPp:42}]);
+ assert.equal(result.rows.at(-1).weeklyUsd,400);
+ assert.notEqual(result.rows[0].segment,result.rows.at(-1).segment);
+ assert.deepEqual(await build([...q].reverse(),events),result,'input order cannot choose a winning source');
+ assert.deepEqual(await build([...q,q[2],q[3]],events),result,'replayed identical occurrences add no spend');
+ validateWeeklyApiIntervals(result);
+});
+
+test('a clean equal high-water reading reanchors without turning the missing deduction into spend',async()=>{
+ const result=await build([[0,39,'plus',10080,1],[5,40,'plus',10080,1],[5,39,'plus',10080,2],
+  [10,40,'plus',10080,1],[15,41,'plus',10080,1]],[usage(2),usage(7,'2'),usage(12,'3')]);
+ assert.deepEqual(result.rows.map(r=>r.reason),['quota_conflict','quota_conflict',null]);
+ assert.deepEqual(result.rows.at(-1).quotaPosition,{cycleOrdinal:1,fromUsedPp:40,toUsedPp:41});
+ assert.equal(result.rows.at(-1).apiUsd,'3');
+ assert.equal(result.rows.at(-1).quotaPp,1);
+ const plateau=await build([[0,40,'plus',10080,1],[5,40,'plus',10080,1],[5,39,'plus',10080,2]],[]);
+ assert.equal(plateau.rows.at(-1).reason,'quota_conflict','a pending conflict is not an unchanged clean tail');
+});
+
+test('recovery requires a shared advancing source, and each new disagreement opens another gap',async()=>{
+ const result=await build([[0,39,'plus',10080,1],[5,40,'plus',10080,1],[5,39,'plus',10080,2],
+  [10,41,'plus',10080,1],[15,42,'plus',10080,3],[20,43,'plus',10080,3],
+  [25,44,'plus',10080,3],[25,43,'plus',10080,2],[30,45,'plus',10080,3],[35,46,'plus',10080,3]],
+  [usage(2),usage(7),usage(12),usage(17),usage(22),usage(27),usage(32)]);
+ assert.deepEqual(result.rows.filter(r=>r.quotaPosition).map(r=>r.quotaPosition),[
+  {cycleOrdinal:1,fromUsedPp:42,toUsedPp:43},{cycleOrdinal:1,fromUsedPp:45,toUsedPp:46}]);
+ const replay=await build([[0,39,'plus',10080,1],[5,40,'plus',10080,1],[5,39,'plus',10080,2],
+  [10,41,'plus',10080,1,1000],[15,42,'plus',10080,1,1000]],[usage(2),usage(7),usage(12)]);
+ assert.equal(replay.rows.at(-1).quotaPosition,null,'the same physical occurrence cannot close a new interval');
+});
+
+test('missing provenance, same-source contradictions and mixed reset identities do not use local recovery',async()=>{
+ for(const q of [
+  [[0,39,'plus',10080,1],[5,40,'plus',10080,1],[5,39,'plus',10080,1,501],
+   [10,41,'plus',10080,1],[15,42,'plus',10080,1]],
+  [[0,39,'plus',10080,1],[5,40,'plus',10080,1],[5,39],
+   [10,41,'plus',10080,1],[15,42,'plus',10080,1]],
+  [[0,39,'plus',10080,1],[5,40,'plus',10080,1],[5,39,'plus',10081,2],
+   [10,41,'plus',10080,1],[15,42,'plus',10080,1]],
+  [[0,39,'plus',10080,1],[5,40,'plus',10080,1],[5,3,'plus',10080,2],
+   [10,41,'plus',10080,1],[15,42,'plus',10080,1]],
+ ]){
+  const result=await build(q,[usage(2),usage(7),usage(12)]);
+  assert.equal(result.rows.at(-1).quotaPosition,null);
+  assert.deepEqual(await build([...q].reverse(),[usage(2),usage(7),usage(12)]),result);
+ }
+ const q=[[0,19,'plus',10080,1],[0,19,'plus',10200,2],[0,19,'plus',10320,3],[5,20,'plus',10320,1]];
+ const result=await build(q,[usage(2)]);
+ assert.equal(result.rows[0].quotaPosition,null,'the full reset range, not pairwise arrival order, decides conflict');
+ assert.deepEqual(await build([q[0],q[2],q[1],q[3]],[usage(2)]),result);
+ const jitter=[[0,19,'plus',10080,1,0],[0,19,'plus',10081,1,1],[5,20,'plus',10081,1]];
+ const unchanged=await build(jitter,[usage(2)]);
+ assert.deepEqual(unchanged.rows[0].quotaPosition,{cycleOrdinal:1,fromUsedPp:19,toUsedPp:20},
+  'identical source readings keep the existing schedule-jitter tolerance');
+ assert.deepEqual(await build([...jitter].reverse(),[usage(2)]),unchanged);
+});
+
+test('a mixed account hidden inside a local gap still blocks later positions in that cycle',async()=>{
+ const q=[[0,38,'plus',10080,1],[5,39,'plus',10080,1],[10,40,'plus',10080,1],
+  [10,39,'plus',10080,2],[15,41,'plus',10080,1],[20,42,'plus',10080,1]];
+ const attributed=(at,scope,conflicted=false)=>{const event=usage(at);Object.defineProperty(event,'weeklyApiOrigin',{
+  value:{accountScope:scope,accountConflicted:conflicted}});return event;};
+ for(const events of [[attributed(2,1),attributed(7,2),attributed(12,1),attributed(17,1)],
+  [attributed(2,1),attributed(7,null,true),attributed(12,1),attributed(17,1)]]){
+  const result=await build(q,events);
+  assert.equal(result.rows[0].quotaPosition.toUsedPp,39);
+  assert.equal(result.rows.at(-1).quotaPosition,null,'a gap must not conceal positive account conflict');
+ }
+ const legacy=await build(q,[attributed(2,1),attributed(7,null),attributed(12,null),attributed(17,1)]);
+ assert.deepEqual(legacy.rows.at(-1).quotaPosition,{cycleOrdinal:1,fromUsedPp:41,toUsedPp:42},
+  'missing legacy usage labels neither certify ownership nor invent an account switch');
 });
 
 test('material falls with an unchanged schedule refuse the whole rebound interval',async()=>{

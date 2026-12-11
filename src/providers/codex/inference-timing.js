@@ -1,10 +1,12 @@
 // Diagnostic timing only. Qualified rows may feed the separately reviewed
 // daily performance projection, never accounting or transport authority.
-import { createHash, createHmac } from 'node:crypto';
-import { isCodexApiSession } from './tier-normalization.js';
+import { createHmac } from 'node:crypto';
+import { codexSourceHeader, codexRecordThreadOwnership, projectedCodexIdentity,
+  codexRolloutDeclaration, codexTimingMode as modeFromRawTier,
+  codexDeclarationAppliesAt, mergeCodexDeclarationField, parseCodexFactLine, decodeCodexFactRecord } from './source-facts.js';
 
 export const METHOD = 2;
-export const INFERENCE_TIMING_PARSER_VERSION = 25;
+export const INFERENCE_TIMING_PARSER_VERSION = 26;
 export const MAX_STATE_BYTES = 128 * 1024;
 const MAX_TIER_EVENTS = 512;
 const MAX_CONTEXT_HISTORY = 512;
@@ -27,31 +29,6 @@ export const digest = (key, domain, value) => createHmac('sha256', key)
 const integer = x => Number.isSafeInteger(x) && x >= 0;
 const stamp = x => typeof x === 'string' ? Date.parse(x) : NaN;
 const id = x => typeof x === 'string' && x.length > 0 && x.length <= 256;
-const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
-const PROJECTABLE_ID = /^[!-~]{1,256}$/u;
-// Match the remote content-free projection before applying the local keyed
-// digest. Unsupported local IDs retain their existing local-only identity.
-function projectedIdentity(kind, value) {
-  if (!PROJECTABLE_ID.test(value)) return value;
-  const normalized = kind === 'thread' && UUID.test(value) ? value.toLowerCase() : value;
-  return createHash('sha256').update(`codex-ssh-${kind}/v1\0`).update(normalized).digest('hex');
-}
-const TIER_RAW = /^[A-Za-z0-9._:-]{1,64}$/u;
-
-function modeFromRawTier(rawTier, source = 'rollout_thread_settings') {
-  if (rawTier === null) return { mode: 'unknown', modeSource: 'unobserved', invalid: false };
-  if (typeof rawTier !== 'string' || !TIER_RAW.test(rawTier)) {
-    return { mode: 'unknown', modeSource: 'unobserved', invalid: true };
-  }
-  const normalized = rawTier.toLowerCase();
-  return {
-    mode: ['priority', 'fast'].includes(normalized) ? 'fast'
-      : ['default', 'standard'].includes(normalized) ? 'standard'
-        : normalized === 'ultrafast' ? 'ultrafast' : 'other',
-    modeSource: source,
-    invalid: false,
-  };
-}
 
 function defaultContextMode() {
   return { modeOverride: false, mode: 'unknown', modeSource: 'unobserved', modeInvalid: false };
@@ -105,17 +82,22 @@ function normalizeSavedContextHistory(value) {
   for (const [key, entry] of Object.entries(rawEntries)) {
     const mode = entry && typeof entry === 'object' && !Array.isArray(entry)
       ? savedContextMode(entry) : null;
+    const modelAt = Object.hasOwn(entry ?? {}, 'modelAt') ? entry.modelAt : entry?.at;
+    const effortAt = Object.hasOwn(entry ?? {}, 'effortAt') ? entry.effortAt : entry?.at;
+    const modeAt = Object.hasOwn(entry ?? {}, 'modeAt') ? entry.modeAt : mode?.modeOverride ? entry?.at : null;
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)
         || !integer(entry.at)
         || (entry.model !== null && !MODELS.has(entry.model))
         || (entry.effort !== null && !EFFORTS.has(entry.effort))
-        || typeof entry.invalid !== 'boolean' || mode === null) {
+        || typeof entry.invalid !== 'boolean' || mode === null
+        || [modelAt, effortAt, modeAt].some(at => at !== null && (!integer(at) || at > entry.at))) {
       return { entries: {}, invalid: true };
     }
     entries[key] = {
       at: entry.at,
       model: entry.model,
       effort: entry.effort,
+      modelAt, effortAt, modeAt,
       invalid: entry.invalid,
       ...mode,
     };
@@ -208,17 +190,24 @@ function modeForTurn(turn) {
 }
 
 function savedBoundaryMode(turn, context) {
+  // A same-turn declaration after an unobserved start proves only a mixed
+  // cohort. Preserve that negative evidence across restart without promoting
+  // either declaration into a qualified start mode.
+  if (integer(turn.start) && turn.mode === 'unknown' && turn.modeSource === 'unobserved' && turn.modeMixed
+      && context?.modeOverride && !context.invalid && !context.modeInvalid
+      && integer(context.modeAt) && context.modeAt > turn.start) return true;
   if (!integer(turn.start) || turn.modeSource !== 'turn_context_service_tier' || !MODES.has(turn.mode)
-      || !context?.modeOverride || context.invalid || context.modeInvalid || context.at < turn.start) return false;
+      || !context?.modeOverride || context.invalid || context.modeInvalid
+      || !integer(context.modeAt ?? context.at) || (context.modeAt ?? context.at) < turn.start) return false;
   const repeatsBoundaryMode = context.mode === turn.mode && context.modeSource === turn.modeSource;
   // New checkpoints retain the start timestamp even when later context
   // records replace the most recent per-turn declaration.
   return turn.contextModeAt === turn.start && (repeatsBoundaryMode || turn.modeMixed)
-    || turn.contextModeAt === undefined && context.at === turn.start && repeatsBoundaryMode;
+    || turn.contextModeAt === undefined && (context.modeAt ?? context.at) === turn.start && repeatsBoundaryMode;
 }
 
 export function createParser(key, saved, onTurn, {
-  toolFree = false, boundSshSource = false, legacyLocalKeys = false,
+  toolFree = false, boundSshSource = false, sourceOwner = null, legacyLocalKeys = false,
 } = {}) {
   const s = saved ?? { own: null, blocked: false, model: null, effort: null, turns: {},
     legacyTotal: null,
@@ -229,6 +218,7 @@ export function createParser(key, saved, onTurn, {
     }
   };
   s.modelAt ??= null;
+  if (s.effortAt === undefined) s.effortAt = s.modelAt;
   const hadContextHistory = Object.hasOwn(s, 'contextHistory');
   const savedContextHistoryInvalid = s.contextHistoryInvalid === true;
   const contextHistory = normalizeSavedContextHistory(s.contextHistory);
@@ -280,8 +270,9 @@ export function createParser(key, saved, onTurn, {
     }
   }
   const hash = (domain, value) => digest(key, domain, value);
-  const sessionKey = value => hash('session', boundSshSource ? value : projectedIdentity('thread', value));
-  const turnKeyFor = value => hash('turn', `${s.own}/${boundSshSource ? value : projectedIdentity('turn', value)}`);
+  const sessionKey = value => hash('session', boundSshSource ? value : projectedCodexIdentity('thread', value));
+  const turnKeyFor = value => hash('turn', `${s.own}/${boundSshSource ? value : projectedCodexIdentity('turn', value)}`);
+  const threadOwnership = payload => codexRecordThreadOwnership(payload, { owner: s.own, identityKey: sessionKey });
   const bad = (t, reason) => {
     t.bad = true; t.problem ??= reason; t.windowBad = true;
     if (!['unreadable_evidence', 'item_interval', 'window_endpoint'].includes(reason)) t.fatal = true;
@@ -294,21 +285,6 @@ export function createParser(key, saved, onTurn, {
   const resetLegacy = (t, at) => {
     Object.assign(t.legacy, { first: null, lastItem: null, end: null, windowBad: false, toolSeen: false, previous: at });
   };
-  function markContextEvidenceInvalid(turnId = null) {
-    if (turnId && s.turns[turnId]) {
-      s.turns[turnId].attributionInvalid = true;
-      s.turns[turnId].modelStable = false;
-      s.turns[turnId].mixed = true;
-      return;
-    }
-    if (turnId) return;
-    s.contextHistoryInvalid = true;
-    for (const turn of Object.values(s.turns)) {
-      turn.attributionInvalid = true;
-      turn.modelStable = false;
-      turn.mixed = true;
-    }
-  }
   function applyContextMode(turn, at, evidence) {
     if (!evidence.modeOverride) return;
     if (evidence.modeInvalid || !integer(at) || at < turn.start) {
@@ -328,49 +304,36 @@ export function createParser(key, saved, onTurn, {
     turn.modeSource = evidence.modeSource;
     if (evidence.modeSource === 'turn_context_service_tier') turn.contextModeAt = at;
   }
-  function recordTurnContext(payload, at, turnId) {
-    const hasModel = Object.hasOwn(payload, 'model');
-    const hasServiceTier = Object.hasOwn(payload, 'service_tier');
-    const malformed = !integer(at) || !hasModel
-      || (payload.model !== null && typeof payload.model !== 'string')
-      || (Object.hasOwn(payload, 'effort')
-        && payload.effort !== null && typeof payload.effort !== 'string');
-    const model = MODELS.has(payload.model) ? payload.model : null;
-    const effort = EFFORTS.has(payload.effort) ? payload.effort : null;
+  function recordTurnContext(declaration, at, turnId) {
+    const hasServiceTier = declaration.tier.status !== 'omitted';
     const previous = turnId ? s.contextHistory[turnId] : null;
-    const modeEvidence = hasServiceTier
-      ? contextModeFromRawTier(payload.service_tier)
-      : previous ? {
-        modeOverride: previous.modeOverride === true,
-        mode: previous.mode ?? 'unknown',
-        modeSource: previous.modeSource ?? 'unobserved',
-        modeInvalid: previous.modeInvalid === true,
-      } : defaultContextMode();
-    const globalRegressed = s.modelAt !== null && (!integer(at) || at < s.modelAt);
-    const regressed = previous && (!integer(at) || at < previous.at);
-    const equalConflict = previous && integer(at) && at === previous.at
-      && (model !== previous.model || effort !== previous.effort
-        || hasServiceTier && (previous.modeOverride !== modeEvidence.modeOverride
-          || previous.mode !== modeEvidence.mode || previous.modeSource !== modeEvidence.modeSource
-          || previous.modeInvalid !== modeEvidence.modeInvalid));
-    if (malformed || globalRegressed || regressed || equalConflict || previous?.invalid) {
-      if (turnId) {
-        s.contextHistory[turnId] = {
-          at: integer(at) ? at : previous?.at ?? 0,
-          model,
-          effort,
-          invalid: true,
-          ...modeEvidence,
-        };
-      }
-      markContextEvidenceInvalid(turnId);
-      return;
-    }
+    const modelDeclaration = { ...declaration.model,
+      value: MODELS.has(declaration.model.value) ? declaration.model.value : null };
+    const effortDeclaration = { ...declaration.effort,
+      value: EFFORTS.has(declaration.effort.value) ? declaration.effort.value : null };
+    const modelField = mergeCodexDeclarationField(previous ? { value: previous.model, atMs: previous.modelAt } : null,
+      modelDeclaration, at);
+    const effortField = mergeCodexDeclarationField(previous ? { value: previous.effort, atMs: previous.effortAt } : null,
+      effortDeclaration, at);
+    const priorMode = previous?.modeOverride ? {
+      value: previous.modeInvalid ? null : { modeOverride: true, mode: previous.mode,
+        modeSource: previous.modeSource, modeInvalid: false }, atMs: previous.modeAt,
+    } : null;
+    const modeField = mergeCodexDeclarationField(priorMode, { status: declaration.tier.status,
+      value: contextModeFromRawTier(declaration.tier.rawTier) }, at,
+    (left, right) => left === right || left !== null && right !== null
+      && left.mode === right.mode && left.modeSource === right.modeSource && left.modeInvalid === right.modeInvalid);
+    const modeEvidence = modeField.value ?? (hasServiceTier || previous?.modeOverride
+      ? { modeOverride: true, mode: 'unknown', modeSource: 'unobserved', modeInvalid: true } : defaultContextMode());
+    const model = modelField.value, effort = effortField.value;
     if (turnId) {
-      s.contextHistory[turnId] = { at, model, effort, invalid: false, ...modeEvidence };
+      s.contextHistory[turnId] = { at: integer(at) ? Math.max(previous?.at ?? 0, at) : previous?.at ?? 0,
+        model, effort, modelAt: modelField.atMs, effortAt: effortField.atMs, modeAt: modeField.atMs,
+        invalid: !integer(at), ...modeEvidence };
       if (Object.keys(s.contextHistory).length > MAX_CONTEXT_HISTORY) {
         const current = s.contextHistory[turnId];
         s.contextHistory = { [turnId]: current };
+        s.contextHistoryPruned = true;
         for (const active of Object.values(s.turns)) {
           active.attributionInvalid = true;
           active.modelStable = false;
@@ -379,61 +342,53 @@ export function createParser(key, saved, onTurn, {
         return;
       }
     }
-    s.model = model;
-    s.effort = effort;
-    s.modelAt = at;
+    const globalModel = mergeCodexDeclarationField({ value: s.model, atMs: s.modelAt }, modelDeclaration, at);
+    const globalEffort = mergeCodexDeclarationField({ value: s.effort, atMs: s.effortAt }, effortDeclaration, at);
+    s.model = globalModel.value; s.modelAt = globalModel.atMs;
+    s.effort = globalEffort.value; s.effortAt = globalEffort.atMs;
     const turn = turnId ? s.turns[turnId] : null;
     if (turn) {
-      if ((turn.responses || turn.first !== null || turn.legacy.observed || turn.legacy.first !== null || turn.legacy.end !== null)
-        && (turn.model !== s.model || turn.effort !== s.effort)) turn.mixed = true;
+      const responseEvidenceSeen = turn.responses > 0 || turn.first !== null
+        || turn.legacy.observed > 0 || turn.legacy.first !== null || turn.legacy.end !== null;
+      if (turn.toolFree?.outputSeen && (turn.model !== model || turn.effort !== effort)) turn.toolFree.bad = true;
+      if (responseEvidenceSeen && turn.model !== model) turn.mixed = true;
+      if (responseEvidenceSeen && turn.effort !== effort) turn.effortMixed = true;
       if (!turn.modelObserved) {
-        if (s.model !== null) {
-          const responseEvidenceSeen = turn.responses > 0 || turn.first !== null
-            || turn.legacy.first !== null || turn.legacy.end !== null;
+        if (model !== null) {
           if (responseEvidenceSeen) turn.modelStable = false;
           else {
             turn.modelObserved = true;
-            turn.stableModel = s.model;
+            turn.stableModel = model;
           }
         }
-      } else if (turn.stableModel !== s.model) {
+      } else if (turn.stableModel !== model) {
         turn.modelStable = false;
       }
-      turn.model = s.model;
-      turn.effort = s.effort;
-      if (s.ownedFork) turn.forkContextObserved ||= model !== null;
-      applyContextMode(turn, at, modeEvidence);
+      turn.model = model; turn.modelAt = modelField.atMs;
+      turn.effort = effort; turn.effortAt = effortField.atMs;
+      if (s.ownedFork && integer(at)) turn.forkContextObserved = true;
+      if (hasServiceTier) applyContextMode(turn, modeField.atMs, modeEvidence);
       return;
     }
     // An unattributed settings change cannot silently leave a pending window
     // labelled with a previous model.
     for (const active of Object.values(s.turns)) {
-      if (active.model !== s.model || active.effort !== s.effort) active.mixed = true;
-      if (active.modelObserved && active.stableModel !== s.model) active.modelStable = false;
+      if (declaration.model.status !== 'omitted' && active.model !== s.model) active.mixed = true;
+      if (declaration.model.status !== 'omitted' && active.modelObserved && active.stableModel !== s.model) active.modelStable = false;
       if (hasServiceTier) active.modeInvalid = true;
     }
   }
-  function setTierEvent(payload, at) {
-    const settings = payload?.thread_settings;
-    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
-      markModeEvidenceInvalid(s);
-      return;
-    }
+  function setTierEvent(declaration, at) {
     // A settings event without a service tier is a model/settings update, not
     // evidence about speed. It must not manufacture a mode or reset the last
     // observed tier.
-    if (!Object.hasOwn(settings, 'service_tier')) return;
-    const rawTier = settings.service_tier;
-    if (!integer(at) || (rawTier !== null && typeof rawTier !== 'string')) {
-      markModeEvidenceInvalid(s);
-      if (integer(at) && (s.tier.lastAt === null || at >= s.tier.lastAt)) s.tier.lastAt = at;
-      return;
-    }
+    if (declaration.tier.status === 'omitted') return;
+    const normalized = modeFromRawTier(declaration.tier.status === 'malformed' ? undefined : declaration.tier.rawTier);
     // A raw token outside the bounded provider classification is not retained
     // and cannot establish a usable mode. Bounded but unrecognised values are
     // explicitly `other`, preserving the distinction without retaining the
     // provider token.
-    if (rawTier !== null && !TIER_RAW.test(rawTier)) {
+    if (!integer(at) || normalized.invalid) {
       markModeEvidenceInvalid(s);
       if (s.tier.lastAt === null || at >= s.tier.lastAt) s.tier.lastAt = at;
       return;
@@ -442,7 +397,6 @@ export function createParser(key, saved, onTurn, {
       markModeEvidenceInvalid(s);
       return;
     }
-    const normalized = modeFromRawTier(rawTier);
     if (s.tier.timeline.length >= MAX_TIER_EVENTS) {
       // A completed declaration is sufficient for future task-start lookup;
       // active turns already captured their mode. Keep the newest prior
@@ -519,33 +473,43 @@ export function createParser(key, saved, onTurn, {
     }
     if (!toolFree && !NEEDLES.some(n => bytes.includes(n))) return;
     let r;
-    try { r = JSON.parse(bytes.toString('utf8')); } catch {
+    try { r = parseCodexFactLine(bytes); } catch {
       s.diagnostics.malformed++;
       rejectToolFree();
       if (bytes.includes(TIER_NEEDLE)) markModeEvidenceInvalid(s);
       invalidate(); return;
     }
+    consumeRecord(r, offset);
+  }
+  function consumeRecord(r, offset) {
+    if (s.blocked) return;
     if (!r || typeof r !== 'object') { rejectToolFree(); return; }
     const p = r.payload;
     if (!p || typeof p !== 'object') { rejectToolFree(); return; }
     const at = stamp(r.timestamp);
     if (r.type === 'session_meta') {
-      if (boundSshSource && s.ownedFork && s.own && p.ssh_source_owner === false) {
+      const header = codexSourceHeader(p, { owner: s.own, sourceOwner, identityKey: sessionKey });
+      if (s.ownedFork && s.own && header.status === 'copied') {
         // A copied header cannot replace the file owner or seed its settings.
         // A turn crossing a copied-header boundary lacks continuous evidence.
         Object.assign(s, { turns: {}, contextHistory: {}, contextHistoryInvalid: false,
-          model: null, effort: null, modelAt: null, tier: defaultTierState(), legacyTotal: null });
+          contextHistoryPruned: false,
+          model: null, effort: null, modelAt: null, effortAt: null, tier: defaultTierState(), legacyTotal: null });
         return;
       }
-      const ownsHeader = boundSshSource && p.ssh_source_owner === true;
-      if (s.own || !id(p.id) || boundSshSource && !ownsHeader
-          || p.forked_from_id && !ownsHeader || isCodexApiSession(p)) { s.blocked = true; s.turns = {}; return; }
-      s.ownedFork = Boolean(ownsHeader && p.forked_from_id);
-      s.own = sessionKey(p.id);
-      if (legacyLocalKeys && !boundSshSource) s.legacyOwn = hash('session', p.id);
+      if (header.status === 'repeated' && header.bound && !header.api) return;
+      if (header.status !== 'owner' || boundSshSource && !header.bound
+          || header.fork && !header.bound || header.api) { s.blocked = true; s.turns = {}; return; }
+      s.ownedFork = Boolean(header.bound && header.fork);
+      s.own = header.owner;
+      if (legacyLocalKeys && !boundSshSource && id(p.id)) s.legacyOwn = hash('session', p.id);
       return;
     }
     if (!s.own) return;
+    if (r.type === 'event_msg' && p.type === 'token_count') {
+      const ownership = threadOwnership(p);
+      if (ownership === 'foreign' || ownership === 'conflict') return;
+    }
     if (r.type === 'compacted') { invalidate(); return; }
     const tid = id(p.turn_id) ? turnKeyFor(p.turn_id) : null;
     if (toolFree) {
@@ -580,18 +544,18 @@ export function createParser(key, saved, onTurn, {
         }
         if ((event && p.type === 'item_completed' || r.type === 'token_usage_record')
           && tid !== turnKey) f.bad = true;
-        if (r.type === 'turn_context' && f.outputSeen
-          && (p.model !== turn.model || p.effort !== turn.effort)) f.bad = true;
       }
     }
     if (r.type === 'event_msg' && p.type === 'thread_settings_applied') {
       if (toolFree) { rejectToolFree(); return; }
-      if (s.ownedFork && (!id(p.thread_id) || sessionKey(p.thread_id) !== s.own)) return;
-      setTierEvent(p, at);
+      if (s.ownedFork && threadOwnership(p) !== 'own') return;
+      const declaration = codexRolloutDeclaration(r, { owner: s.own, identityKey: sessionKey });
+      if (declaration) setTierEvent(declaration, at);
       return;
     }
     if (r.type === 'turn_context') {
-      recordTurnContext(p, at, tid);
+      const declaration = codexRolloutDeclaration(r, { owner: s.own, identityKey: sessionKey });
+      if (declaration) recordTurnContext(declaration, at, tid);
       return;
     }
     if (r.type === 'response_item') {
@@ -642,20 +606,25 @@ export function createParser(key, saved, onTurn, {
         for (const t of Object.values(s.turns)) t.legacy.windowBad = true;
       }
       const context = s.contextHistory[tid];
-      const contextAtStart = !s.contextHistoryInvalid && context?.at === at
-        && context.invalid === false;
-      const mode = contextAtStart && context.modeOverride
+      const contextAtStart = !s.contextHistoryInvalid && context?.invalid === false
+        && [context.modelAt, context.effortAt, context.modeAt, context.at].some(time => codexDeclarationAppliesAt(time, at));
+      const mode = contextAtStart && context.modeOverride && context.modeAt === at
         ? { mode: context.mode, source: context.modeSource, invalid: context.modeInvalid }
         : modeAt(s.tier, at);
-      const startModel = contextAtStart ? context.model : s.model;
-      const startEffort = contextAtStart ? context.effort : s.effort;
-      const modelKnownAtStart = contextAtStart && startModel !== null;
+      const inheritedContextAtStart = !s.contextHistoryPruned && codexDeclarationAppliesAt(s.modelAt, at);
+      const startModel = context ? !s.contextHistoryInvalid && !context.invalid
+        && codexDeclarationAppliesAt(context.modelAt, at) ? context.model : null : inheritedContextAtStart ? s.model : null;
+      const startEffort = context ? !s.contextHistoryInvalid && !context.invalid
+        && codexDeclarationAppliesAt(context.effortAt, at) ? context.effort : null
+        : !s.contextHistoryPruned && codexDeclarationAppliesAt(s.effortAt, at) ? s.effort : null;
+      const modelKnownAtStart = contextAtStart && codexDeclarationAppliesAt(context.modelAt, at) && startModel !== null;
       s.turns[tid] = { start: at, model: startModel, effort: startEffort, mixed: false,
+        modelAt: context ? context.modelAt : s.modelAt, effortAt: context ? context.effortAt : s.effortAt,
         modelObserved: modelKnownAtStart, stableModel: modelKnownAtStart ? startModel : null, modelStable: true,
         mode: mode.mode, modeSource: mode.source, modeMixed: false, modeInvalid: mode.invalid,
         ...(mode.source === 'turn_context_service_tier' ? { contextModeAt: at } : {}),
         boundaryInvalid: false, turnDurationProof: true,
-        forkContextObserved: s.ownedFork && modelKnownAtStart,
+        forkContextObserved: s.ownedFork && contextAtStart,
         attributionInvalid: !modelKnownAtStart && (s.contextHistoryInvalid || context?.invalid === true),
         ...(toolFree ? {
           toolFree: { bad: concurrent, outputSeen: false, lastAt: at, counts: 0, tokens: 0, reasoning: 0 },
@@ -686,7 +655,7 @@ export function createParser(key, saved, onTurn, {
       return;
     }
     if (r.type === 'event_msg' && p.type === 'item_completed') {
-      if (!id(p.thread_id) || sessionKey(p.thread_id) !== s.own) { bad(t, 'identity'); return; }
+      if (threadOwnership(p) !== 'own') { bad(t, 'identity'); return; }
       if (!['Reasoning', 'AgentMessage'].includes(p.item?.type)) return;
       const a = p.started_at_ms, b = p.completed_at_ms;
       const l = t.legacy;
@@ -704,7 +673,7 @@ export function createParser(key, saved, onTurn, {
     }
     if (r.type === 'token_usage_record') {
       t.modernSeen = true;
-      if (!id(p.thread_id) || sessionKey(p.thread_id) !== s.own || !id(p.response_id)) { bad(t, 'identity'); return; }
+      if (threadOwnership(p) !== 'own' || !id(p.response_id)) { bad(t, 'identity'); return; }
       const response = hash('response', p.response_id);
       if (t.seen[response]) { bad(t, 'duplicate_response'); t.first = null; t.lastItem = null; return; }
       if (t.responses >= 512) { bad(t, 'response_limit'); s.diagnostics.capacity++; return; }
@@ -733,30 +702,33 @@ export function createParser(key, saved, onTurn, {
       // direction. A full-turn duration must still never claim completion
       // before the task start itself.
       const turnBoundary = boundary && !t.boundaryInvalid && at >= t.start;
-      const turnDuration = turnBoundary && !p.error && t.modelObserved && t.modelStable
-        && !t.attributionInvalid && t.turnDurationProof ? elapsed : null;
+      const turnDuration = turnBoundary && !p.error && !t.fatal && t.turnDurationProof ? elapsed : null;
       const reconciled = integer(t.finalTokens) && t.tokens === t.finalTokens
         && t.reasoning === t.finalReasoning && Number.isSafeInteger(t.tokens);
-      const forkOwned = !s.ownedFork || t.forkContextObserved && reconciled && t.covered > 0 && !t.fatal;
+      // Own reconciled receipts prove attribution independently of whether
+      // response-window endpoints were observed. Missing TPS windows must not
+      // discard a separately proven completion, TTFT or full-turn duration.
+      const forkOwned = !s.ownedFork || t.forkContextObserved && reconciled && t.responses > 0 && !t.fatal;
       if (!forkOwned) {
         delete s.turns[tid]; delete s.contextHistory[tid]; return;
       }
-      const attributionInvalid = t.mixed || t.attributionInvalid;
+      const attributionInvalid = t.mixed || t.attributionInvalid || !t.modelStable
+        || t.model !== null && !codexDeclarationAppliesAt(t.modelAt, t.firstReceiptAt ?? at);
       // A delayed completion record cannot set the duration of the whole
       // turn. An ordered and reconciled response interval has its own bounds.
       const independentlyTimed = !t.boundaryInvalid && integer(at) && integer(elapsed) && elapsed > 0
         && integer(t.firstReceiptAt) && t.start <= t.firstReceiptAt && t.previous <= at
         && elapsed <= at - t.start && reconciled && t.covered > 0 && !t.fatal;
       const receiptBoundary = boundary || independentlyTimed;
-      const valid = receiptBoundary && reconciled && !t.bad && !attributionInvalid && !p.error
+      const valid = receiptBoundary && reconciled && !t.bad && !p.error
         && t.responses > 0 && t.covered === t.responses && t.duration > 0
         && t.first === null && t.duration <= elapsed + 2000;
       const firstToken = p.time_to_first_token_ms;
-      const ttft = !p.error && !attributionInvalid && !t.fatal && integer(firstToken) && firstToken <= elapsed
+      const ttft = !p.error && !t.fatal && integer(firstToken) && firstToken <= elapsed
         && (boundary || independentlyTimed && firstToken <= t.firstReceiptAt - t.start) ? firstToken : null;
-      const sampled = receiptBoundary && reconciled && !t.fatal && !attributionInvalid && !p.error
+      const sampled = receiptBoundary && reconciled && !t.fatal && !p.error
         && t.covered > 0 && t.duration > 0 && t.duration <= elapsed + 2000;
-      const legacy = boundary && !s.ownedFork && !t.modernSeen && !t.fatal && !attributionInvalid && !p.error
+      const legacy = boundary && !s.ownedFork && !t.modernSeen && !t.fatal && !p.error
         && t.legacy.covered > 0 && t.legacy.duration > 0 && t.legacy.duration <= elapsed + 2000
         && Number.isSafeInteger(t.legacy.tokens) && Number.isSafeInteger(t.legacy.reasoning);
       const mode = modeForTurn(t);
@@ -772,7 +744,8 @@ export function createParser(key, saved, onTurn, {
       // A fresh allowlist; never spread provider records into retained data.
       if (integer(at)) onTurn({ key: tid, ...(legacyKey !== null && legacyKey !== tid ? { legacyKey } : {}),
         offset, at, model: attributionInvalid ? null : t.model,
-        effort: attributionInvalid ? null : t.effort, tokens: reconciled ? t.tokens : null,
+        effort: attributionInvalid || t.model === null || t.effortMixed || !codexDeclarationAppliesAt(t.effortAt, t.firstReceiptAt ?? at)
+          ? null : t.effort, tokens: reconciled ? t.tokens : null,
         reasoning: reconciled ? t.reasoning : null, duration: valid ? t.duration : null,
         turn_duration: turnDuration, ...mode, api_service_tier: 'unknown',
         ttft, responses: t.responses, covered: t.covered,
@@ -782,8 +755,8 @@ export function createParser(key, saved, onTurn, {
         sample_responses: sampled ? t.covered : legacy ? t.legacy.covered : 0,
         sample_total_responses: t.modernSeen ? t.responses : t.legacy.observed,
         sample_method: sampled ? 'receipt' : legacy ? 'legacy' : null,
-        quality: valid ? 'complete' : !boundary ? 'invalid_boundary' : !reconciled ? 'usage_mismatch'
-            : t.attributionInvalid ? 'invalid_attribution' : t.mixed ? 'mixed_model'
+        quality: t.attributionInvalid ? 'invalid_attribution' : attributionInvalid ? 'mixed_model'
+            : valid ? 'complete' : !boundary ? 'invalid_boundary' : !reconciled ? 'usage_mismatch'
             : t.bad ? t.problem ?? 'invalid_evidence' : 'missing_window',
         ...(toolFree ? {
           sample_tokens: throughput ? t.modernSeen ? t.tokens : f.tokens : null,
@@ -799,9 +772,15 @@ export function createParser(key, saved, onTurn, {
       s.diagnostics.completed++;
     }
   }
-  return { line, state: () => {
+  return { line, record: (record, offset) => consumeRecord(decodeCodexFactRecord(record), offset), state: () => {
     if (Buffer.byteLength(JSON.stringify(s)) > MAX_STATE_BYTES) {
       s.diagnostics.capacity++; s.turns = {};
+      if (Buffer.byteLength(JSON.stringify(s)) > MAX_STATE_BYTES) {
+        const latest = Object.entries(s.contextHistory).reduce((current, entry) =>
+          current === null || entry[1].at >= current[1].at ? entry : current, null);
+        s.contextHistory = latest === null ? {} : { [latest[0]]: latest[1] };
+        s.contextHistoryPruned = true;
+      }
     }
     return s;
   } };
@@ -811,5 +790,5 @@ export function createParser(key, saved, onTurn, {
 // compatible with the existing timing database while the additive sidecar has
 // its own method and correlation key.
 export const TOOL_FREE_METHOD = 3;
-export const createToolFreeParser = (key, saved, onTurn, { legacyLocalKeys = false } = {}) =>
-  createParser(key, saved, onTurn, { toolFree: true, legacyLocalKeys });
+export const createToolFreeParser = (key, saved, onTurn, { sourceOwner = null, legacyLocalKeys = false } = {}) =>
+  createParser(key, saved, onTurn, { toolFree: true, sourceOwner, legacyLocalKeys });

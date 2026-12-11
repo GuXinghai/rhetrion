@@ -113,6 +113,85 @@ test("reporting implementation requires its reviewed public index", async () => 
   );
 });
 
+test("Codex fact roles permit the decoder facade and keep projections above its primitives", async () => {
+  const provider = "src/providers/codex/";
+  const dependencies = {
+    "logs.js": ["source-facts.js", "usage-projection.js"],
+    "source-facts.js": ["record-facts.js", "record-fact-metadata.js", "rollout-identity.js", "tier-normalization.js"],
+    "record-facts.js": ["log-normalization.js", "surface-classification.js", "record-fact-metadata.js"],
+    "log-normalization.js": ["record-fact-metadata.js", "rollout-identity.js"],
+    "surface-classification.js": ["record-fact-metadata.js"],
+    "usage-projection.js": ["source-facts.js", "response-usage.js", "log-normalization.js"],
+    "checkpoint-projection.js": ["source-facts.js"],
+    "collector-projection.js": ["source-facts.js"],
+    "response-usage.js": ["source-facts.js", "rollout-identity.js"],
+    "inference-timing.js": ["source-facts.js"],
+    "record-fact-metadata.js": [],
+    "rollout-identity.js": [],
+    "tier-normalization.js": [],
+  };
+  const files = Object.fromEntries(Object.entries(dependencies).map(([name, targets]) => [
+    `${provider}${name}`,
+    targets.map(target => `import "./${target}";`).join("\n") + "\nexport const value = true;",
+  ]));
+  files["src/consumer.js"] = 'import "./providers/codex/logs.js";';
+  files[`${provider}fixtures/usage-projection.js`] = 'import "../record-facts.js";';
+  files[`${provider}usage-projection.test.js`] = 'import "./record-facts.js";';
+  await withFixtureTree(files, async rootDirectory => {
+    const result = await checkArchitectureBoundaries({ baseline: [], rootDirectory });
+    assert.equal(result.ok, true, formatArchitectureBoundaryReport(result));
+  });
+});
+
+for (const [importer, target, kind = "import"] of [
+  ["usage-projection.js", "record-facts.js"],
+  ["new-projection.js", "record-facts.js", "dynamic-import"],
+  ["checkpoint-projection.js", "record-fact-metadata.js", "export-from"],
+  ["collector-projection.js", "logs.js"],
+  ["new-projection.mjs", "logs.js"],
+  ["response-usage.js", "record-facts.js"],
+  ["inference-timing.js", "record-fact-metadata.js"],
+  ["log-parser.js", "logs.js"],
+  ["logs.js", "record-facts.js", "export-from"],
+  ["log-normalization.js", "record-facts.js"],
+  ["record-facts.js", "source-facts.js"],
+  ["record-facts.js", "usage-projection.js"],
+  ["source-facts.js", "collector-projection.js"],
+  ["source-facts.js", "log-normalization.js"],
+  ["record-fact-metadata.js", "source-facts.js"],
+  ["rollout-identity.js", "inference-timing.js"],
+]) {
+  test(`Codex fact roles reject ${kind} from ${importer} to ${target}`, async () => {
+    const specifier = `./${target}`;
+    const source = kind === "export-from" ? `export * from ${JSON.stringify(specifier)};`
+      : kind === "dynamic-import" ? `const dependency = import(${JSON.stringify(specifier)});`
+        : `import ${JSON.stringify(specifier)};`;
+    const prefix = "src/providers/codex/";
+    await withFixtureTree({
+      [`${prefix}${importer}`]: source,
+      [`${prefix}${target}`]: "export const value = true;",
+    }, async rootDirectory => {
+      const result = await checkArchitectureBoundaries({ baseline: [], rootDirectory });
+      assert.equal(result.ok, false);
+      assert.deepEqual(result.violations.map(({ category, importer, target, kind }) => ({ category, importer, target, kind })), [{
+        category: "codex_provider_fact_dependency", importer: `${prefix}${importer}`,
+        target: `${prefix}${target}`, kind,
+      }]);
+      assert.match(formatArchitectureBoundaryReport(result), /\[codex_provider_fact_dependency\]/u);
+    });
+  });
+}
+
+test("external Codex fact consumers still require the public provider facade", async () => {
+  await withFixtureTree({
+    "src/consumer.js": 'import "./providers/codex/source-facts.js";',
+    "src/providers/codex/source-facts.js": "export const facts = true;",
+  }, async rootDirectory => {
+    const result = await checkArchitectureBoundaries({ baseline: [], rootDirectory });
+    assert.deepEqual(result.violations.map(({ category }) => category), ["source_owner_public_api"]);
+  });
+});
+
 test("retired contribution and telemetry trees cannot be recreated or baselined", async () => {
   for (const path of ["src/contribution/index.js", "packages/telemetry-contract/index.js"]) {
     await withFixtureTree({ [path]: "export const retired = true;" }, async (rootDirectory) => {
@@ -1569,6 +1648,7 @@ test("structural source-owner and cycle categories cannot be baselined", async (
     },
     async (rootDirectory) => {
       const baseline = [
+        "codex_provider_fact_dependency",
         "production_import_cycle",
         "retired_production_source_path",
         "source_owner_dependency_direction",
@@ -1588,8 +1668,9 @@ test("structural source-owner and cycle categories cannot be baselined", async (
       });
 
       assert.equal(result.ok, false);
-      assert.equal(result.baselineIssues.length, 4);
+      assert.equal(result.baselineIssues.length, 5);
       for (const category of [
+        "codex_provider_fact_dependency",
         "production_import_cycle",
         "retired_production_source_path",
         "source_owner_dependency_direction",

@@ -17,6 +17,23 @@ const REASONS = new Set([null, "reset_boundary", "quota_conflict", "plan_conflic
 const KEYS = ["startMs", "endMs", "planType", "segment", "quotaPp", "quotaPosition", "apiUsd", "weeklyUsd", "reason",
   "usageEvents", "unknownSpeedEvents", "excludedReviewEvents", "excludedReviewUsd", "priceCardIds"];
 const fail = code => Object.assign(new Error(code), { code });
+
+function quotaOrigin(snapshot) {
+  const origin = snapshot.weeklyApiQuotaOrigin;
+  return origin && Number.isSafeInteger(origin.sourceId) && origin.sourceId > 0
+    && Number.isSafeInteger(origin.sourceOffset) && origin.sourceOffset >= 0
+    && Number.isSafeInteger(origin.slotOrder) && origin.slotOrder >= 0 ? origin : null;
+}
+
+function advancingSource(before, after) {
+  for (const [sourceId, prior] of before.origins) {
+    const next = after.origins.get(sourceId);
+    if (next && (next.sourceOffset > prior.sourceOffset
+        || next.sourceOffset === prior.sourceOffset && next.slotOrder > prior.slotOrder)) return true;
+  }
+  return false;
+}
+
 export function unavailableWeeklyApiIntervals(reason = "weekly_api_intervals_unavailable") {
   return { schemaVersion: WEEKLY_API_INTERVAL_VERSION, status: "unavailable", reason,
     generatedAt: null, sourceGeneration: null, sourceFingerprint: null, rows: [] };
@@ -27,31 +44,75 @@ export function unavailableWeeklyApiIntervals(reason = "weekly_api_intervals_una
 export async function buildWeeklyApiIntervals({ corpus, endMs, generation, fingerprint, signal }) {
   const index = corpus.planAttribution.index;
   const readings = new Map();
+  let retainedOrigins = 0;
   for (const q of corpus.weeklyRateLimitSnapshots) {
+    signal?.throwIfAborted();
     if (q[2] !== "openai_codex" || q[4] !== "codex" || q[6] !== 10080 || q[1] > endMs
         || q[3] === "unknown") continue;
     if (!Number.isSafeInteger(q[1]) || !Number.isFinite(q[7]) || !Number.isFinite(q[8])
         || q[8] < 0 || q[8] > 100) throw fail("weekly_api_quota_invalid");
     const key = `${q[3]}:${q[1]}`;
-    const previous = readings.get(key);
-    if (previous && (Math.abs(previous.reset-q[7]*1000)>QUOTA_RESET_CLASSIFICATION_POLICY.resetScheduleJitterMs
-        || previous.used !== q[8])) { previous.conflict = true;previous.used=Math.max(previous.used,q[8]); }
-    else if (!previous) readings.set(key, { at: q[1], reset: q[7] * 1000, used: q[8], plan: q[3], conflict: false });
+    let reading = readings.get(key);
+    const reset = q[7] * 1000;
+    if (!reading) {
+      if (readings.size >= MAX_ROWS) throw fail("weekly_api_resource_limit");
+      reading = { at: q[1], reset, minimumReset: reset, used: q[8], minimumUsed: q[8],
+        plan: q[3], conflict: false, hardConflict: false, origins: new Map(), originsKnown: true };
+      readings.set(key, reading);
+    }
+    reading.conflict ||= reading.used !== q[8]
+      || Math.abs(reading.reset - reset) > QUOTA_RESET_CLASSIFICATION_POLICY.resetScheduleJitterMs;
+    reading.used = Math.max(reading.used, q[8]);
+    reading.minimumUsed = Math.min(reading.minimumUsed, q[8]);
+    reading.reset = Math.max(reading.reset, reset);
+    reading.minimumReset = Math.min(reading.minimumReset, reset);
+    const origin = quotaOrigin(q);
+    if (origin === null) reading.originsKnown = false;
+    else {
+      const prior = reading.origins.get(origin.sourceId);
+      if (prior && (prior.used !== q[8]
+          || Math.abs(prior.reset - reset) > QUOTA_RESET_CLASSIFICATION_POLICY.resetScheduleJitterMs)) {
+        reading.hardConflict = true;
+      }
+      if (!prior && ++retainedOrigins > MAX_ROWS) throw fail("weekly_api_resource_limit");
+      // Keep the last physical occurrence of an identical source reading so a
+      // replay cannot qualify as a later recovery endpoint.
+      if (!prior || origin.sourceOffset > prior.sourceOffset
+          || origin.sourceOffset === prior.sourceOffset && origin.slotOrder > prior.slotOrder) {
+        reading.origins.set(origin.sourceId, { ...origin, used: q[8], reset });
+      }
+    }
   }
   if (readings.size > MAX_ROWS) throw fail("weekly_api_resource_limit");
+  for (const reading of readings.values()) {
+    reading.conflict ||= reading.reset - reading.minimumReset
+      > QUOTA_RESET_CLASSIFICATION_POLICY.resetScheduleJitterMs;
+    // A value disagreement is local only when distinct, self-consistent source
+    // streams still identify the same window. Logging time is not a shared
+    // provider measurement identity. Missing provenance stays conservative.
+    reading.hardConflict ||= reading.conflict && (!reading.originsKnown
+      || reading.origins.size < 2 || reading.minimumReset !== reading.reset
+      || reading.used - reading.minimumUsed >= QUOTA_RESET_CLASSIFICATION_POLICY.materialDropPercentagePoints);
+  }
   const ordered = [...readings.values()].sort((a,b) => a.at-b.at || a.plan.localeCompare(b.plan));
-  const rows = [], anchors = new Map(), resets = new Map(); let segment = 0;
+  const rows = [], anchors = new Map(), resets = new Map(), rowCycles = new Map(); let segment = 0;
   for (const q of ordered) {
     signal?.throwIfAborted();
     const a = anchors.get(q.plan);
-    if (!a) { q.cycleOrdinal = 1; anchors.set(q.plan, q); continue; }
+    if (!a) {
+      q.cycleOrdinal = 1;
+      q.positionUncertain = q.hardConflict;
+      q.localValueGap = q.conflict && !q.hardConflict;
+      anchors.set(q.plan, q);
+      continue;
+    }
     const era = planEraForInterval(index, { contextKey, intervalStartMs: a.at, observedAtMs: q.at });
     const scheduleChanged = Math.abs(q.reset-a.reset) > QUOTA_RESET_CLASSIFICATION_POLICY.resetScheduleJitterMs;
     // These historical readings have no account scope for reset classification.
     // A material fall can still disqualify the interval without proving a reset.
     // Keep the high-water anchor even on a rapid rebound, so the fall cannot
     // turn duplicated usage into a new, apparently clean deduction.
-    if (a.used-q.used >= QUOTA_RESET_CLASSIFICATION_POLICY.materialDropPercentagePoints) a.tainted=true;
+    if (a.used-q.minimumUsed >= QUOTA_RESET_CLASSIFICATION_POLICY.materialDropPercentagePoints) a.tainted=true;
     const changedEra=era.status!=="matched"||era.era.planType!==q.plan;
     let reason = changedEra ? "plan_conflict" : scheduleChanged ? "reset_boundary"
       : q.conflict||a.conflict||a.tainted ? "quota_conflict" : null;
@@ -59,8 +120,18 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
     // evidence may lower the confirmed cycle baseline; counting its rebound
     // as another deduction would count the same quota twice. Retain the
     // original anchor and all usage until the next NEW high-water reading.
-    if(!changedEra&&!scheduleChanged&&q.used<=a.used){
-      if(q.conflict)a.tainted=true;
+    const pendingValueGap = a.localValueGap || a.conflict && !a.hardConflict;
+    const safeUpper = Math.max(a.used, a.valueGapUpper ?? a.used);
+    const canReanchor = pendingValueGap && !q.conflict && q.originsKnown && q.origins.size > 0
+      && q.at > a.at && q.used >= safeUpper;
+    if(!changedEra&&!scheduleChanged&&q.used<=a.used && !canReanchor){
+      if(q.conflict) {
+        if (q.hardConflict) a.tainted = true;
+        else {
+          a.localValueGap = true;
+          a.valueGapUpper = Math.max(safeUpper, q.used);
+        }
+      }
       continue;
     }
     // A schedule change fences off the old window. Only a forward schedule
@@ -68,13 +139,27 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
     const newCycle = !changedEra && !q.conflict && scheduleChanged && q.reset > a.reset && q.reset > q.at
       && (q.at >= a.reset || a.used - q.used >= QUOTA_RESET_CLASSIFICATION_POLICY.materialDropPercentagePoints);
     q.cycleOrdinal = a.cycleOrdinal + Number(newCycle);
-    q.positionUncertain = !newCycle && (a.positionUncertain || reason !== null);
+    q.positionUncertain = !newCycle && (a.positionUncertain || a.tainted || q.hardConflict
+      || changedEra || scheduleChanged);
+    q.localValueGap = !newCycle && !q.positionUncertain && (q.conflict || pendingValueGap && !canReanchor);
+    if (!newCycle && !q.positionUncertain && (pendingValueGap || a.reanchored)) {
+      const resumes = !pendingValueGap && !q.conflict && q.originsKnown && advancingSource(a, q);
+      if (!resumes) {
+        // The first clean absolute reading establishes an anchor, not spend
+        // across the missing interval. The next comparable endpoint may resume
+        // at its recorded percentage in this SAME cycle, never at zero.
+        reason = "quota_conflict";
+        q.reanchored = !q.conflict && q.originsKnown && q.origins.size > 0;
+      }
+    }
+    if (q.localValueGap) q.valueGapUpper = Math.max(safeUpper, q.used);
     const quotaPosition = !reason && !q.positionUncertain && a.at < a.reset && q.at < q.reset
       ? { cycleOrdinal: q.cycleOrdinal, fromUsedPp: a.used, toUsedPp: q.used } : null;
     const row = { startMs:a.at, endMs:q.at, planType:q.plan, segment,
       quotaPp:reason ? null : q.used-a.used, quotaPosition, apiUsd:"0", weeklyUsd:null, reason,
       usageEvents:0, unknownSpeedEvents:0, excludedReviewEvents:0, excludedReviewUsd:"0", priceCardIds:[] };
     resets.set(row, q.reset);
+    if (!newCycle) rowCycles.set(row, q.cycleOrdinal);
     rows.push(row);
     if (reason) segment++;
     anchors.set(q.plan, q);
@@ -85,9 +170,11 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
     const last = ordered.filter(q => q.plan === plan).at(-1);
     if (last?.at > a.at) {
       const row={startMs:a.at,endMs:last.at,planType:plan,segment:++segment,
-        quotaPp:null,quotaPosition:null,apiUsd:"0",weeklyUsd:null,reason:a.tainted||last.used<a.used?"quota_conflict":"awaiting_change",usageEvents:0,
+        quotaPp:null,quotaPosition:null,apiUsd:"0",weeklyUsd:null,
+        reason:a.tainted||a.localValueGap||a.conflict||last.conflict||last.used<a.used?"quota_conflict":"awaiting_change",usageEvents:0,
         unknownSpeedEvents:0,excludedReviewEvents:0,excludedReviewUsd:"0",priceCardIds:[]};
       resets.set(row, last.reset);
+      rowCycles.set(row, a.cycleOrdinal);
       rows.push(row);
     }
   }
@@ -222,8 +309,8 @@ export async function buildWeeklyApiIntervals({ corpus, endMs, generation, finge
     if(!p || p.endMs!==row.startMs || p.reason || row.reason || !sameAccount || !samePricing)segment++;
     row.segment=p&&p.endMs===row.startMs&&!p.reason&&!row.reason&&sameAccount&&samePricing?p.segment:segment;
     if(!row.reason)row.weeklyUsd=Number(row.apiUsd)/(row.quotaPp/100);
-    if (row.quotaPosition) {
-      const { cycleOrdinal } = row.quotaPosition;
+    const cycleOrdinal = rowCycles.get(row);
+    if (cycleOrdinal !== undefined) {
       const prior = positionedAccounts.get(row.planType);
       const withinCycle = prior?.cycleOrdinal === cycleOrdinal ? prior : { cycleOrdinal, account: null, conflicted: false };
       const account = accounts.get(row);

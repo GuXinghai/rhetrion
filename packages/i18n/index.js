@@ -20,6 +20,7 @@ export const LANGUAGE_OPTIONS = Object.freeze([
 ]);
 
 export const EN_US_CATALOG = Object.freeze({
+  "dashboard.warning.parentReplayProofUnavailable": "Some legacy usage or tool records are withheld because parent-history replay proof is unavailable. Independently verified response usage remains counted.",
   "x.importBridgeReady": "Local bridge is ready",
   "x.importWaiting": "Waiting for Chrome session import",
   "x.importFailed": "Could not configure the local bridge",
@@ -1377,6 +1378,7 @@ export const EN_US_CATALOG = Object.freeze({
 });
 
 export const ZH_HANS_CATALOG = Object.freeze({
+  "dashboard.warning.parentReplayProofUnavailable": "部分旧格式用量或工具记录缺少父会话历史的重放证明，暂不计入。已独立核验的响应用量仍会计入。",
   "x.importBridgeReady": "本机桥接已就绪",
   "x.importWaiting": "等待从 Chrome 导入会话",
   "x.importFailed": "本机桥接配置失败",
@@ -2734,6 +2736,7 @@ export const ZH_HANS_CATALOG = Object.freeze({
 });
 
 export const ES_CATALOG = Object.freeze({
+  "dashboard.warning.parentReplayProofUnavailable": "Algunos registros antiguos de uso o herramientas se omiten porque no hay pruebas de reproducción del historial principal. El uso de respuestas verificado de forma independiente sigue contando.",
   "x.importBridgeReady": "El puente local está listo",
   "x.importWaiting": "Esperando la importación de la sesión de Chrome",
   "x.importFailed": "No se pudo configurar el puente local",

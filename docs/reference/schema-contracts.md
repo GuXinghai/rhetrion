@@ -114,6 +114,51 @@ there is no relabeling, token reinterpretation or permanent legacy writer.
 
 ## Local export v1
 
+Complete Codex rollout JSON is decoded once at the provider fact boundary.
+Source ownership, declaration states and receipt quantity validation are shared;
+accounting finalization and timing qualification remain distinct projections.
+Unknown fields and content are omitted. Transient tool/surface/quota annotations
+and the separate local cwd channel are not arbitrary raw-record extensions.
+An unrecognized model subject also stays in transient private metadata only.
+Export injects the existing keyed projector and immediately retains its closed
+model descriptor, preserving prior HMAC bytes without serializing the source label.
+Same-turn declarations merge one field at a time through the fact core. Omission
+keeps that field's evidence and time; an older declaration cannot overwrite a
+newer one. Different values at the same time leave only that field unknown until
+a later declaration resolves it. Model, effort and tier eligibility cannot borrow
+one another's timestamps, and unknown model attribution does not erase independently
+proved timing or quantities.
+
+Current scanning uses `codex-log-scan-v17`, export checkpoint scanning uses
+`codex-export-checkpoint-scan-v0.12`, and timing parser provenance is 26. Timing
+schemas remain primary 14 and supplement 15; available older-parser sources use
+the existing bounded staged replacement. Previously blocked local forks can
+therefore recover without deleting history. A missing response-speed window
+does not itself invalidate an independently proved TTFT or full-turn duration.
+
+Export checkpoint state is `codex-checkpoint-state-v0.4`: its closed state keeps
+own-context proof separate from model presence and persists independent model and
+tier declaration times with each atomic checkpoint. Older workspace tuples are refused for resume;
+the workspace SQL schema does not change.
+
+SSH observation wire version 1 carries only closed observations and digest
+identities. Resume `factVersion:2` has 18 closed keys: the established ten, version,
+`contextAt`, `settingsAt`, and independent `modelAt`, `tierAt`, `effortAt`,
+`settingsModelAt`, `settingsTierAt`. Missing timestamps in legacy ten-key or v1
+13-key carry remain unknown; v1 can carry its previously proved model time forward.
+New receipts retain quantities while unproved attribution stays unknown. Omitted
+fields preserve their own same-turn evidence and time; explicit null clears only
+that field. A future tier declaration cannot invalidate an already proved model.
+This is resume-state versioning,
+not a claim that published older prefixes were replayed. Unknown future carry
+versions fail before SSH reads and stay source-local gaps. No new SQL tables
+or collector database/checkpoint schema are introduced by this consolidation.
+The collector's per-source projection anchor binds the existing cursor and legacy
+state to its new evidence fields. A missing or mismatched extension triggers bounded
+source-header revalidation; it does not authenticate the account. Original legacy
+state can continue independent token/quota updates, while extensions changed by an
+older writer lose unproved time or copy-boundary continuity until reconstructed.
+
 Bundles use `local-usage-metadata-bundle-v1`; record and receipt versions also
 have distinct local v1 identities. The compatibility tuple is
 `local-export-compatibility-v1`, with exact schema/policy/registry hashes and
@@ -216,6 +261,19 @@ accounting cache from the committed index, including when ingestion adds no
 facts. The persisted index and historical preservation envelopes retain their
 existing formats. The runtime validators accept only the current interval
 format.
+
+Quota interval calculation retains source occurrence order privately. A rollout
+timestamp records when a cached reading was logged; it does not establish a
+shared provider measurement across sessions. A same-window value disagreement
+between independently consistent sources leaves a gap. The first subsequent
+clean reading establishes a new absolute anchor; a later increasing reading
+from a common advancing source can resume positions in the original cycle.
+Neither the missing deduction nor its cost is allocated to the resumed interval.
+Missing provenance, material drops, unresolved plan/reset boundaries and positive
+account conflicts do not use this local recovery. Legacy unattributed evidence
+keeps its existing conditional status. Calculation method v2 invalidates older
+derived caches even when indexing adds no facts; raw observations and the
+persistent index schema are unchanged.
 
 Generic reset evidence assigns distinct cycle identities when a provider
 reuses a scheduled deadline. Exact duplicate observations retain coverage

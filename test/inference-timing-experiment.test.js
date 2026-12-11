@@ -60,9 +60,14 @@ test('missing, overlapping, duplicate, conflicting and mixed evidence fails clos
     x => { x[6].payload.started_at_ms = BASE + 500; },
     x => x.splice(5, 0, structuredClone(x[4])),
     x => { x[7].payload.turn_token_usage.output_tokens = 999; },
-    x => x.splice(6, 0, rec(201000, 'turn_context', { turn_id: 'synthetic-turn', model: 'gpt-5.6-luna', effort: 'high' })),
   ];
   for (const mutate of cases) { const x = fixture(); mutate(x); assert.equal(parse(x).result[0].duration, null); }
+  const mixed = fixture();
+  mixed.splice(6, 0, rec(201000, 'turn_context', { turn_id: 'synthetic-turn', model: 'gpt-5.6-luna', effort: 'high' }));
+  const independent = parse(mixed).result[0];
+  assert.equal(independent.model, null);
+  assert.equal(independent.duration, 2000);
+  assert.equal(independent.ttft, 100);
 });
 test('TTFT stays independent and missing TTFT does not become zero', () => {
   const x = fixture(); x.splice(3, 1); assert.equal(parse(x).result[0].ttft, 100);
@@ -110,7 +115,6 @@ test('partial windows still require unique identities, reconciliation and stable
   for (const mutate of [
     x => x.splice(5, 0, structuredClone(x[4])),
     x => { x[7].payload.turn_token_usage.output_tokens = 999; },
-    x => x.splice(6, 0, rec(201000, 'turn_context', { turn_id: 'synthetic-turn', model: 'gpt-5.6-luna', effort: 'high' })),
   ]) {
     const x = fixture(); mutate(x);
     assert.equal(parse(x).result[0].sample_duration, null);
@@ -169,7 +173,7 @@ test('unattributed model changes invalidate pending attribution and missing base
   const x = legacyFixture();
   x.splice(6, 0, rec(1100, 'turn_context', { model: 'gpt-5.6-luna', effort: 'high' }));
   const t = parse(x).result[0];
-  assert.equal(t.sample_duration, null); assert.equal(t.model, null);
+  assert.equal(t.sample_duration, 2000); assert.equal(t.model, null);
   const y = legacyFixture(); y.splice(1, 1);
   const partial = parse(y).result[0];
   assert.equal(partial.sample_responses, 1); assert.equal(partial.sample_total_responses, 2);
@@ -197,7 +201,7 @@ test('a bound SSH fork needs own response evidence, same-turn model and own spee
   x.splice(1,0,rec(0,'session_meta',{id:'synthetic-parent',ssh_source_owner:false}),
     event(0,'thread_settings_applied',{thread_id:'synthetic-parent',thread_settings:{service_tier:'fast'}}),
     event(0,'thread_settings_applied',{thread_id:'synthetic-session',thread_settings:{service_tier:'default'}}));
-  const options={boundSshSource:true};
+  const options={boundSshSource:true, sourceOwner:'synthetic-session'};
   assert.equal(parse(x).result.length,0,'raw local input cannot self-authorize a fork');
   const [verified]=parse(x,options).result;
   assert.equal(verified.sample_tokens,200);
@@ -205,7 +209,8 @@ test('a bound SSH fork needs own response evidence, same-turn model and own spee
   assert.equal(verified.ttft,100);
   const unbound=structuredClone(x);
   unbound[0].payload.ssh_source_owner=false;
-  assert.equal(parse(unbound,options).result.length,0);
+  assert.equal(parse(unbound,{boundSshSource:true}).result.length,0);
+  assert.equal(parse(unbound,options).result.length,1,'payload flags cannot override adapter ownership');
   const inherited=structuredClone(x);
   inherited.splice(3,1);
   assert.equal(parse(inherited,options).result[0].speed_mode,'unknown');
@@ -214,6 +219,53 @@ test('a bound SSH fork needs own response evidence, same-turn model and own spee
   assert.equal(parse(mismatched,options).result.length,0);
   const noModel=x.filter(record=>record.type!=='turn_context');
   assert.equal(parse(noModel,options).result.length,0);
+});
+
+test('a locally bound fork accepts only its own receipts and context without trusting payload owner flags', () => {
+  const rows = fixture();
+  rows[0].payload.forked_from_id = 'synthetic-parent';
+  const options = { sourceOwner: 'synthetic-session' };
+  const [turn] = parse(rows, options).result;
+  assert.equal(turn.tokens, 200);
+  assert.equal(turn.sample_tokens, 200);
+  assert.equal(turn.ttft, 100);
+  assert.equal(turn.turn_duration, 202000);
+  const copied = structuredClone(rows);
+  copied[0].payload.ssh_source_owner = true;
+  assert.equal(parse(copied).result.length, 0, 'payload cannot authorize local ownership');
+  assert.equal(parse(copied, { sourceOwner: 'synthetic-parent' }).result.length, 0);
+  const foreign = structuredClone(rows);
+  foreign.find(record => record.type === 'token_usage_record').payload.thread_id = 'synthetic-parent';
+  assert.equal(parse(foreign, options).result.length, 0);
+  assert.equal(parse(rows.filter(record => record.type !== 'turn_context'), options).result.length, 0);
+  const legacyOnly = legacyFixture();
+  legacyOnly[0].payload.forked_from_id = 'synthetic-parent';
+  assert.equal(parse(legacyOnly, options).result.length, 0, 'copied cumulative totals cannot prove fork usage');
+  const inherited = structuredClone(rows);
+  inherited.splice(1, 0, rec(0, 'session_meta', { id: 'synthetic-parent', model_provider: 'synthetic-api' }),
+    event(0, 'thread_settings_applied', { thread_id: 'synthetic-parent', thread_settings: { service_tier: 'fast' } }));
+  const [ownedAfterCopy] = parse(inherited, options).result;
+  assert.equal(ownedAfterCopy.tokens, 200);
+  assert.equal(ownedAfterCopy.speed_mode, 'unknown', 'copied settings cannot label the child');
+  assert.equal(ownedAfterCopy.model, 'gpt-6-astra');
+});
+
+test('a bound fork retains independent latency and completed-turn duration when receipt windows are absent', () => {
+  const rows = fixture().filter(record => record.payload.type !== 'item_completed');
+  rows[0].payload.forked_from_id = 'synthetic-parent';
+  const [turn] = parse(rows, { sourceOwner: 'synthetic-session' }).result;
+  assert.equal(turn.tokens, 200);
+  assert.equal(turn.responses, 2);
+  assert.equal(turn.duration, null);
+  assert.equal(turn.sample_method, null);
+  assert.equal(turn.ttft, 100);
+  assert.equal(turn.turn_duration, 202000);
+  assert.equal(turn.quality, 'window_endpoint');
+  const projected = structuredClone(rows);
+  projected[0].payload.ssh_source_owner = true;
+  const [remote] = parse(projected, { boundSshSource: true, sourceOwner: 'synthetic-session' }).result;
+  for (const field of ['tokens', 'responses', 'duration', 'sample_method', 'ttft', 'turn_duration', 'quality'])
+    assert.equal(remote[field], turn[field]);
 });
 async function setup(t) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'timing-test-'));

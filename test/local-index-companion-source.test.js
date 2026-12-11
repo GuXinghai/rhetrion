@@ -34,6 +34,7 @@ test("the v2 projection carries the snapshot envelope and a complete generation"
     assert.ok(spans.some(row => row.stage === "projection_report" && row.outcome === "completed"));
     for (const key of ENVELOPE_KEYS) assert.ok(key in actual, `envelope key ${key}`);
     assert.equal(actual.status, "available");
+    assert.equal(actual.parentReplayProofUnavailableSources, 0);
 
     // The facts the snapshot builder tests before it trusts a generation.
     const generation = actual.generation;

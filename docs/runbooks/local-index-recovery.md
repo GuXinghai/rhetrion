@@ -35,6 +35,16 @@ The store's schema and invariants are in
 storage boundary for paths is in
 [the v2 decision](../decisions/2026-10-12-local-index-v2-and-local-paths.md).
 
+Parser 25 replays available older local sources through the shared Codex fact
+owner. A missing source keeps its prior facts and provenance; do not delete state
+to force a newer stamp. `parentReplayProofUnavailableSources` identifies recorded
+legacy/tool proof gaps without blocking independently verified responses. A
+restored parent must first pass its own stable scan before child repair enters
+the bounded recovery queue. A damaged or missing inline parent leaves a local
+gap; an invalid exact paginated history base still requires its own recovery.
+Model-performance parser 26 uses its existing staged source replacements and
+keeps published observations until a complete replacement commits.
+
 ## Hard prohibitions
 
 Do not:
@@ -195,6 +205,12 @@ overwrite the baseline:
 node scripts/verify-local-index-preservation.mjs capture --index <index-copy> --baseline <new-local-baseline>
 node scripts/verify-local-index-preservation.mjs verify --index <index-copy> --baseline <saved-local-baseline>
 ```
+
+The commands use the reviewed protected reader. A cold WAL database without
+sidecars is held and opened in immutable mode so inspection cannot create WAL
+or SHM files. An existing WAL view requires both sidecars; an incomplete or
+changed file set is refused. Ordinary `readOnly: true` alone does not provide
+this guarantee. Run ad hoc SQL only on a protected recovery copy.
 
 Keep the baseline in protected local recovery storage. It contains counts,
 hashes, internal source numbers and frozen cursors, never paths or payload rows;

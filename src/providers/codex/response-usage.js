@@ -2,7 +2,10 @@
 // cumulative prefix remains explicitly unverified; legacy quota observations
 // remain independent of this selection.
 // Raw provider identities stay inside this bounded, scan-local reconciler.
-import {codexTierObservation, isCodexApiSession} from './tier-normalization.js';
+import {codexTierObservation} from './tier-normalization.js';
+import { codexSourceHeader, codexRecordThreadOwnership, codexRolloutDeclaration,
+  decodeCodexFactRecord, codexReceiptUsage, mergeCodexDeclarationField, projectCodexModelDeclaration } from './source-facts.js';
+import { codexResponseIdentitySubject } from './rollout-identity.js';
 const KEYS = ['input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
   'output_tokens', 'reasoning_output_tokens', 'total_tokens'];
 const id = value => typeof value === 'string' && value.length > 0 && value.length <= 256
@@ -14,17 +17,9 @@ const zero = () => Object.fromEntries(KEYS.map(k => [k, 0]));
 export const RESPONSE_MODEL_RECOVERY_VERSION = 2;
 function fail(code) { const error = new Error(code); error.code = code; throw error; }
 function usage(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail('codex_response_usage_invalid');
-  const result = {};
-  for (const k of KEYS) {
-    const n = value[k] ?? (k === 'cache_write_input_tokens' ? 0 : null);
-    if (!Number.isSafeInteger(n) || n < 0) fail('codex_response_usage_invalid');
-    result[k] = n;
-  }
-  if (result.input_tokens + result.output_tokens !== result.total_tokens
-      || result.cached_input_tokens + result.cache_write_input_tokens > result.input_tokens
-      || result.reasoning_output_tokens > result.output_tokens) fail('codex_response_usage_invalid');
-  return result;
+  const fact = codexReceiptUsage(value);
+  if (fact.status !== 'observed') fail('codex_response_usage_invalid');
+  return fact.raw;
 }
 function difference(total, response) {
   const prior = Object.fromEntries(KEYS.map(k => [k, total[k] - response[k]]));
@@ -37,8 +32,9 @@ function explicitUsage(value) {
 }
 
 export function createResponseUsagePlan({ identityKey, maximumResponses = 100_000,
-  maximumRecords = 250_000 } = {}) {
+  maximumRecords = 250_000, projectModelDeclaration = null } = {}) {
   if (typeof identityKey !== 'function') throw new TypeError('identityKey is required');
+  if (projectModelDeclaration !== null && typeof projectModelDeclaration !== 'function') throw new TypeError('projectModelDeclaration must be a function or null');
   if (!Number.isSafeInteger(maximumResponses) || maximumResponses < 0 || maximumResponses > 100_000
       || !Number.isSafeInteger(maximumRecords) || maximumRecords < 1 || maximumRecords > 250_000) {
     throw new TypeError('Response usage limits are invalid');
@@ -46,59 +42,109 @@ export function createResponseUsagePlan({ identityKey, maximumResponses = 100_00
   const responses = new Map(), turns = new Map(), legacy = new Map(), foreignTurns = new Set(), checkpoints=new Map();
   let own = null, activeTurn = null, settingsModel = null, records = 0, modern = false, legacyTotal = null, legacyTotalAt = NaN;
   let settingsRevision=0,pendingCheckpoint=null,settingsTier=null,tierRevision=0;
+  let settingsModelAt=null,settingsTierAt=null;
+  let safeSettingsModel=null,safeSettingsModelAt=null,safeSettingsRevision=0;
+  const sameSafe=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  function safeModelField(target, field) {
+    const projected=projectModelDeclaration===null?undefined:projectCodexModelDeclaration(target,projectModelDeclaration);
+    return projected===undefined?field:{status:'observed',value:projected};
+  }
   let excludedApiSession = false;
   const diagnostics = { responses: 0, duplicateResponses: 0, foreignResponses: 0,
     unattributedModels: 0, unverifiedPrefixTurns: 0, modelsRecovered:0 };
   function turn(key) {
     let t = turns.get(key);
     if (!t) { t = { total: zero(), model: null, modelAt: null, hasResponses: false,
-      unverifiedPrefix: false,context:null,tierContext:null,lastResponseRecord:-1,routingSeen:false }; turns.set(key, t); }
+      unverifiedPrefix: false,context:null,tierContext:null,safeModel:null,safeModelAt:null,safeContext:null,lastResponseRecord:-1,routingSeen:false }; turns.set(key, t); }
     return t;
   }
   return {
-    observe(record, locator) {
+    threadOwnership: record => codexRecordThreadOwnership(record?.payload, { owner: own }),
+    declaration: record => codexRolloutDeclaration(record, { owner: own }),
+    observe(input, locator) {
+      const record = decodeCodexFactRecord(input);
       if (++records > maximumRecords) fail('codex_response_usage_resource_limit');
       const p = record?.payload;
       if (record?.type === 'session_meta') {
-        const thread = id(p?.id) ? p.id : null;
-        // An inline fork can copy its ancestor's header immediately after
-        // its own. Only the owning thread's metadata describes this source.
-        own ??= thread;
-        if (thread === own) excludedApiSession ||= isCodexApiSession(p);
+        const header = codexSourceHeader(p, { owner: own });
+        if (header.status === 'owner' || header.status === 'repeated') {
+          own = header.owner;
+          excludedApiSession ||= header.api;
+        } else if (header.status === 'copied') {
+          // Copied metadata is a boundary, never a replacement owner or a
+          // request-settings declaration for new work in this source.
+          activeTurn = null; settingsModel = null; settingsTier = null;
+          settingsModelAt = null; settingsTierAt = null;
+          safeSettingsModel=null;safeSettingsModelAt=null;safeSettingsRevision++;
+          settingsRevision++; tierRevision++; pendingCheckpoint = null;
+        }
         return;
+      }
+      if (record?.type === 'event_msg') {
+        const ownership=codexRecordThreadOwnership(p,{owner:own});
+        if(ownership==='foreign'||ownership==='conflict')return;
       }
       if(record?.type==='compacted'){
         pendingCheckpoint=null;
         const latest=p?.latest_token_usage_record;
         // A checkpoint retains the latest usage as resume state; that may be a
         // different response. It establishes no association unless both IDs agree.
-        if(!own||!id(p?.compaction_response_id)||!latest||latest.thread_id!==own
+        if(!own||!id(p?.compaction_response_id)||!latest
+          ||codexRecordThreadOwnership(latest,{owner:own})!=='own'
           ||p.compaction_response_id!==latest.response_id||!id(latest.turn_id)||!id(latest.response_id))return;
-        const key=identityKey(JSON.stringify([own,latest.response_id]));
+        const key=identityKey(codexResponseIdentitySubject(latest.thread_id,latest.response_id));
         const cp={raw:usage(latest.usage),total:usage(latest.turn_token_usage),turn:latest.turn_id,
+          previousModelDeclaration:projectModelDeclaration===null?null:
+            projectCodexModelDeclaration(p.resume_metadata?.previous_turn_settings,projectModelDeclaration)??null,
           previousModel:id(p.resume_metadata?.previous_turn_settings?.model)?p.resume_metadata.previous_turn_settings.model:null,
           previousTier:codexTierObservation({type:'turn_context',payload:p.resume_metadata?.previous_turn_settings}),
-          at:Date.parse(record.timestamp),record:records,context:null,
+          at:Date.parse(record.timestamp),record:records,context:null,safeContext:null,
           explicit:explicitUsage(latest.usage)!==null&&explicitUsage(latest.turn_token_usage)!==null};
         const list=checkpoints.get(key)??[];list.push(cp);checkpoints.set(key,list);pendingCheckpoint=cp;
         return;
       }
       if (record?.type === 'turn_context') {
+        const declaration=codexRolloutDeclaration(record, { owner: own });
+        if (declaration === null) return;
         activeTurn = id(p?.turn_id) ? p.turn_id : null;
-        if (activeTurn && typeof p.model === 'string') {
+        if (activeTurn) {
           const t=turn(activeTurn),replacement=pendingCheckpoint?.turn===activeTurn;
-          const tier=codexTierObservation(record);
-          const context={model:id(p.model)?p.model:null,at:Date.parse(record.timestamp),record:records,
-            settingsRevision,tierRevision,direct:!replacement,validAtCapture:!settingsModel||settingsModel===p.model,
-            tier:tier?.status==='observed'?{rawTier:tier.rawTier,tierSource:tier.tierSource,timestamp:record.timestamp}
-              :tier?.status==='malformed'||replacement||!settingsTier
-                ||Date.parse(settingsTier.timestamp)>Date.parse(record.timestamp)?null:settingsTier};
-          if(replacement)pendingCheckpoint.context=context;
-          t.model=context.model;t.modelAt=context.at;t.context=context;t.tierContext=context;
-        } else if(activeTurn) {
-          // An unusable request context supplies no tier association. Keep the
-          // independent model policy, but never revive an older tier context.
-          turn(activeTurn).tierContext=null;
+          if(projectModelDeclaration!==null&&declaration.model.status!=='omitted'){
+            const priorAt=t.safeModelAt;
+            const safe=mergeCodexDeclarationField({value:t.safeModel,atMs:t.safeModelAt},safeModelField(p,declaration.model),declaration.atMs,sameSafe);
+            t.safeModel=safe.value;t.safeModelAt=safe.atMs;
+            if(!(Number.isFinite(priorAt)&&declaration.atMs<priorAt)){
+              t.safeContext=safe.value===null?null:{value:safe.value,at:safe.atMs,record:records,
+                settingsRevision:safeSettingsRevision,direct:!replacement,
+                validAtCapture:safeSettingsModel===null||sameSafe(safeSettingsModel,safe.value)};
+              if(replacement)pendingCheckpoint.safeContext=t.safeContext;
+            }
+          }
+          const priorModelAt=t.modelAt;
+          const model=mergeCodexDeclarationField({value:t.model,atMs:t.modelAt},declaration.model,declaration.atMs);
+          t.model=model.value;t.modelAt=model.atMs;
+          const tier=declaration.tier;
+          if(tier?.status!=='omitted') {
+            const prior=t.tierContext;
+            const merged=mergeCodexDeclarationField({value:prior?.tier?.rawTier??null,
+              atMs:prior?.tierAt??null},{status:tier?.status,value:tier?.rawTier},declaration.atMs);
+            const older=Number.isFinite(prior?.tierAt)&&declaration.atMs<prior.tierAt;
+            if(!older)t.tierContext={at:declaration.atMs,tierAt:merged.atMs,record:records,
+              tierRevision,direct:!replacement,tier:merged.value===null?null:
+                {rawTier:merged.value,tierSource:tier.tierSource,timestamp:new Date(merged.atMs).toISOString()}};
+          } else if((!t.tierContext||t.tierContext.tierRevision!==tierRevision)&&!replacement&&settingsTier
+              &&Date.parse(settingsTier.timestamp)<=declaration.atMs) {
+            t.tierContext={at:declaration.atMs,tierAt:Date.parse(settingsTier.timestamp),record:records,
+              tierRevision,direct:true,tier:settingsTier};
+          }
+          if(declaration.model.status!=='omitted'
+              &&!(Number.isFinite(priorModelAt)&&declaration.atMs<priorModelAt)) {
+            const context=model.value===null?null:{model:model.value,at:model.atMs,record:records,
+              settingsRevision,tierRevision,direct:!replacement,
+              validAtCapture:!settingsModel||settingsModel===model.value,tier:t.tierContext?.tier??null};
+            t.context=context;
+            if(replacement)pendingCheckpoint.context=context;
+          }
         }
         pendingCheckpoint=null;
         return;
@@ -110,17 +156,30 @@ export function createResponseUsagePlan({ identityKey, maximumResponses = 100_00
       }
       if (record?.type === 'event_msg' && p?.type === 'thread_settings_applied') {
         pendingCheckpoint=null;
-        if (typeof p.thread_settings?.model === 'string') {
-          if(settingsModel!==p.thread_settings.model)settingsRevision++;
-          settingsModel=p.thread_settings.model;
+        const ownership=codexRecordThreadOwnership(p,{owner:own});
+        if(ownership==='foreign'||ownership==='conflict')return;
+        const declaration=codexRolloutDeclaration(record, { owner: own });
+        if(projectModelDeclaration!==null&&declaration.model.status!=='omitted'){
+          const safe=mergeCodexDeclarationField({value:safeSettingsModel,atMs:safeSettingsModelAt},
+            safeModelField(p.thread_settings,declaration.model),declaration.atMs,sameSafe);
+          if(!sameSafe(safe.value,safeSettingsModel))safeSettingsRevision++;
+          safeSettingsModel=safe.value;safeSettingsModelAt=safe.atMs;
         }
-        const tier=codexTierObservation(record);
-        if(tier?.status==='observed'){
-          if(!settingsTier||settingsTier.rawTier!==tier.rawTier)tierRevision++;
-          settingsTier=Number.isFinite(Date.parse(record.timestamp))
-            ?{rawTier:tier.rawTier,tierSource:tier.tierSource,timestamp:record.timestamp}:null;
-        } else if(tier?.status==='malformed'){
-          tierRevision++;settingsTier=null;
+        if (declaration.model.status !== 'omitted') {
+          const merged=mergeCodexDeclarationField({value:settingsModel,atMs:settingsModelAt},declaration.model,declaration.atMs);
+          if(settingsModel!==merged.value)settingsRevision++;
+          settingsModel=merged.value;settingsModelAt=merged.atMs;
+        }
+        const tier=declaration.tier;
+        if(tier?.status!=='omitted'){
+          const merged=mergeCodexDeclarationField({value:settingsTier?.rawTier??null,atMs:settingsTierAt},
+            {status:tier?.status,value:tier?.rawTier},declaration.atMs);
+          if(!settingsTier||settingsTier.rawTier!==merged.value)tierRevision++;
+          if(!(Number.isFinite(settingsTierAt)&&declaration.atMs<settingsTierAt)) {
+            settingsTier=Number.isFinite(merged.atMs)
+              ?{rawTier:merged.value,tierSource:tier.tierSource,timestamp:new Date(merged.atMs).toISOString()}:null;
+          }
+          settingsTierAt=merged.atMs;
         }
         return;
       }
@@ -157,10 +216,10 @@ export function createResponseUsagePlan({ identityKey, maximumResponses = 100_00
       if (own === null) fail('codex_response_usage_session_unattributed');
       // A copied ancestor response belongs to the original thread, never to
       // the child that happens to contain its replayed JSONL line.
-      if (p.thread_id !== own) { diagnostics.foreignResponses++; foreignTurns.add(p.turn_id); return; }
+      if (codexRecordThreadOwnership(p,{owner:own}) !== 'own') { diagnostics.foreignResponses++; foreignTurns.add(p.turn_id); return; }
       modern = true;
       const raw = usage(p.usage), total = usage(p.turn_token_usage);
-      const key = identityKey(JSON.stringify([p.thread_id, p.response_id]));
+      const key = identityKey(codexResponseIdentitySubject(p.thread_id, p.response_id));
       if (typeof key !== 'string' || !/^[a-f0-9]{64}$/u.test(key)) fail('codex_response_usage_identity_invalid');
       const previous = responses.get(key);
       if (previous) {
@@ -213,8 +272,15 @@ export function createResponseUsagePlan({ identityKey, maximumResponses = 100_00
       const capturedTier=tierContext?.direct&&tierContext.at<=Date.parse(record.timestamp)
         &&(frozenTier||tierContext.tierRevision===tierRevision);
       const requestTier=capturedTier?tierContext.tier:null;
+      const safeContext=t.safeContext;
+      const safeFrozen=safeContext?.direct&&safeContext.validAtCapture&&safeContext.record>t.lastResponseRecord
+        &&(t.hasResponses||!t.unverifiedPrefix);
+      const modelDeclaration=projectModelDeclaration===null?null:
+        safeContext&&safeContext.at<=Date.parse(record.timestamp)&&!t.routingSeen
+          &&(safeFrozen||safeContext.settingsRevision===safeSettingsRevision&&safeContext.validAtCapture)
+          ?safeContext.value:null;
       t.total = total; t.hasResponses = true;t.lastResponseRecord=records;
-      responses.set(key, { key, locator, raw, total, turn: p.turn_id, model,originalModel,record:records,requestTier,
+      responses.set(key, { key, locator, raw, total, turn: p.turn_id, model,originalModel,modelDeclaration,record:records,requestTier,
         cacheWriteAssumedZero: p.usage.cache_write_input_tokens == null,
         observedAtMs: Date.parse(record.timestamp) });
       diagnostics.responses++;
@@ -222,13 +288,17 @@ export function createResponseUsagePlan({ identityKey, maximumResponses = 100_00
     finish() {
       for(const [key,list]of checkpoints){
         const r=responses.get(key);if(!r)continue;
-        const candidates=[],tierCandidates=[];
+        const candidates=[],tierCandidates=[],safeCandidates=[];
         for(const cp of list){
           if(cp.turn!==r.turn||!same(cp.raw,r.raw)||!same(cp.total,r.total))fail('codex_response_usage_checkpoint_conflict');
           const context=cp.context;
           const candidate=!turns.get(r.turn)?.routingSeen&&cp.record>r.record&&cp.at>=r.observedAtMs&&context&&context.record>cp.record&&context.at>=cp.at
             &&cp.previousModel&&cp.previousModel===context.model?cp.previousModel:null;
           candidates.push(candidate);
+          const safe=cp.safeContext;
+          safeCandidates.push(!turns.get(r.turn)?.routingSeen&&cp.record>r.record&&cp.at>=r.observedAtMs
+            &&safe&&safe.record>cp.record&&safe.at>=cp.at&&cp.previousModel&&cp.previousModelDeclaration
+            &&sameSafe(cp.previousModelDeclaration,safe.value)?cp.previousModelDeclaration:null);
           // The replacement context describes the resumed request. Only an
           // independent prior-settings declaration agreeing with it can attest
           // the earlier compactor's tier, and every checkpoint must agree.
@@ -241,8 +311,11 @@ export function createResponseUsagePlan({ identityKey, maximumResponses = 100_00
         // previous-model attempt may fall back. Never choose either side then.
         if(r.originalModel===null){
           r.model=candidates.length&&candidates.every(m=>m&&m===candidates[0])?candidates[0]:null;
-          r.requestTier=tierCandidates.length&&tierCandidates.every(t=>t&&t.rawTier===tierCandidates[0]?.rawTier)
-            ?tierCandidates[0]:null;
+          r.requestTier=r.requestTier??(tierCandidates.length&&tierCandidates.every(t=>t&&t.rawTier===tierCandidates[0]?.rawTier)
+            ?tierCandidates[0]:null);
+        }
+        if(projectModelDeclaration!==null&&r.modelDeclaration===null){
+          r.modelDeclaration=safeCandidates.length&&safeCandidates.every(value=>value&&sameSafe(value,safeCandidates[0]))?safeCandidates[0]:null;
         }
       }
       diagnostics.unattributedModels=0;diagnostics.modelsRecovered=0;
@@ -252,12 +325,14 @@ export function createResponseUsagePlan({ identityKey, maximumResponses = 100_00
       }
       const byLocator = new Map([...responses.values()].map(r => [r.locator, {
         key:r.key,locator:r.locator,raw:r.raw,model:r.model,
+        ...(projectModelDeclaration===null?{}:{modelDeclaration:r.modelDeclaration}),
         cacheWriteAssumedZero:r.cacheWriteAssumedZero,observedAtMs:r.observedAtMs,
-        requestTier:r.model===null?null:r.requestTier,
+        requestTier:r.requestTier,
         verificationKey:identityKey(JSON.stringify(['codex-response-evidence/v1',r.key,
           r.turn,r.raw,r.total,r.observedAtMs,r.cacheWriteAssumedZero,r.model,
-          r.model===null||r.requestTier===null?null:[r.requestTier.rawTier,
-            r.requestTier.tierSource,Date.parse(r.requestTier.timestamp)]])),
+          r.requestTier===null?null:[r.requestTier.rawTier,
+            r.requestTier.tierSource,Date.parse(r.requestTier.timestamp)],
+          ...(projectModelDeclaration===null?[]:[r.modelDeclaration])])),
       }]));
       const suppressed = new Set();
       const byTurn = new Map();
@@ -326,6 +401,8 @@ export function createResponseUsagePlan({ identityKey, maximumResponses = 100_00
         fail('codex_response_usage_legacy_scope_unattributed');
       }
       return { modern, diagnostics, excludedApiSession, responseAt: locator => byLocator.get(locator) ?? null,
+        threadOwnership: record => codexRecordThreadOwnership(record?.payload, { owner: own }),
+        declaration: record => codexRolloutDeclaration(record, { owner: own }),
         suppressLegacyAt: locator => suppressed.has(locator) };
     },
   };

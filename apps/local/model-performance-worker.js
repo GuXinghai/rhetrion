@@ -6,7 +6,7 @@ import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { MODEL_PERFORMANCE_MAX_WINDOWS, MODEL_PERFORMANCE_SOURCE_DIAGNOSTICS } from './model-performance-snapshots.js';
 import { openTimingStore, ingestTimingFile, ingestSshTimingSource, readTimingRows, readTimingProjectionState, createCompressedTimingReader,
   createSshCodexRolloutReader, timingLogicalSourcePath } from '../../src/platform/index.js';
-import { createModelPerformanceContext } from '../../src/application/index.js';
+import { createModelPerformanceContext, codexSshRolloutReaderOptions } from '../../src/application/index.js';
 import { REVIEWED_CODEX_MODEL_IDS } from '@app-usagemonitor/codex-catalog';
 
 // The Windows native SQLite guard retains the two nearest parent-directory
@@ -106,9 +106,9 @@ async function run() {
   let discoveredDigests = null;
   const sshConfiguration = workerData.sshConfiguration;
   const sshTargets = sshConfiguration?.status === 'configured'
-    ? sshConfiguration.aliases.map(alias => ({ alias, reader: createSshCodexRolloutReader({ alias,
+    ? sshConfiguration.aliases.map(alias => ({ alias, reader: createSshCodexRolloutReader(codexSshRolloutReaderOptions({ alias,
       executable: sshConfiguration.executable,
-      reviewedModelIds: REVIEWED_CODEX_MODEL_IDS, timeoutMs: 8000 }) })) : [];
+      reviewedModelIds: REVIEWED_CODEX_MODEL_IDS, timeoutMs: 8000 })) })) : [];
   let sshFiles = [], sshCursor = 0, sshDiscoveryAt = 0, sshDiscoveryFailed = false;
   const diagnostics = new Set();
   const sourceFailures = new Map();

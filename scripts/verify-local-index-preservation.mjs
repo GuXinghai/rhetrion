@@ -1,7 +1,7 @@
 import { lstat, open, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DatabaseSync } from "node:sqlite";
+import { withProtectedSqliteReadSnapshot } from "../src/platform/index.js";
 import { capturePreservationBaseline, verifyPreservationBaseline } from "./lib/local-index-preservation.mjs";
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
@@ -31,17 +31,19 @@ export async function runPreservation({ mode, index, baseline }) {
   await regularFile(index);
   if (mode === "verify") await regularFile(baseline, 16 * 1024 * 1024);
   const input = mode === "verify" ? JSON.parse(await readFile(baseline, "utf8")) : null;
-  const db = new DatabaseSync(index, { readOnly: true, timeout: 1000 });
-  let output;
-  try {
-    db.exec("PRAGMA query_only=ON; BEGIN");
-    if (mode === "capture") {
-      const value = capturePreservationBaseline(db);
-      const check = verifyPreservationBaseline(db, value);
-      if (!check.allOriginalFactsUnchanged) fail("preservation_capture_integrity_failed");
-      output = value;
-    } else output = verifyPreservationBaseline(db, input);
-  } finally { db.close(); }
+  const output = await withProtectedSqliteReadSnapshot({
+    path: index,
+    read(db) {
+      db.exec("PRAGMA query_only=ON");
+      if (mode === "capture") {
+        const value = capturePreservationBaseline(db);
+        const check = verifyPreservationBaseline(db, value);
+        if (!check.allOriginalFactsUnchanged) fail("preservation_capture_integrity_failed");
+        return value;
+      }
+      return verifyPreservationBaseline(db, input);
+    },
+  });
   if (mode === "capture") {
     // No overwrite, including existing files, symlinks and the original index.
     const bytes = JSON.stringify(output);

@@ -1304,6 +1304,18 @@ test("history coverage only becomes complete from coherent archive evidence", ()
       .pricing.historyCoverage.status,
     "complete",
   );
+  const localGap = normalizeDashboardPayload({ pricing: { historyCoverage: {
+    ...complete, parentReplayProofUnavailableSources: 2,
+  } } }).pricing.historyCoverage;
+  assert.equal(localGap.parentReplayProofUnavailableSources, 2);
+  assert.equal(localGap.status, "complete", "local proof gap does not invalidate independently proven accounting");
+  assert.equal(localGap.cumulativeUsageCoverageStatus, "complete");
+  for (const invalid of [undefined, null, -1, 0.5, "2", {}, Number.MAX_SAFE_INTEGER + 1]) {
+    const coverage = normalizeDashboardPayload({ pricing: { historyCoverage: {
+      ...complete, parentReplayProofUnavailableSources: invalid,
+    } } }).pricing.historyCoverage;
+    assert.equal(coverage.parentReplayProofUnavailableSources, null);
+  }
   const missingCounts = normalizeDashboardPayload({ pricing: { historyCoverage: {
     ...complete,
     sourceCount: undefined,
@@ -1422,6 +1434,7 @@ test("history coverage only becomes complete from coherent archive evidence", ()
       responseUnverifiedPrefixTurns: null,
       cumulativeUsageCoverageStatus: "unknown",
       cumulativePrefixUnattributed: null,
+      parentReplayProofUnavailableSources: null,
     },
   );
   assert.equal(

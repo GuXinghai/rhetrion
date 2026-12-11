@@ -1278,6 +1278,163 @@ test("collector propagates only timestamped tier state, preserves omissions, and
   }
 });
 
+test("EOF seed rejects an unterminated declaration even when its JSON is parseable", async () => {
+  const fixture = await collectorFixture();
+  try {
+    await writeFile(fixture.rollout, JSON.stringify({ timestamp: "2026-07-23T00:00:00.000Z",
+      type: "turn_context", payload: { model: "incomplete-model", service_tier: "fast" } }));
+    const options = { ...fixture, refreshStale: false,
+      clock: () => Date.parse("2026-07-23T00:01:00.000Z") };
+    assert.equal((await runCollectorOnce(options)).rolloutRecordsWritten, 0);
+    await appendFile(fixture.rollout, `\n${tokenRecord("2026-07-23T00:01:02.000Z", usage(10), usage(10))}\n`);
+    await runCollectorOnce(options);
+    const [record] = await readLines(fixture.dataFile);
+    assert.equal(record.model, "unknown");
+    assert.equal(record.tierSemantics.codexSpeedMode, "unknown");
+    assert.equal(record.components.input_uncached_tokens, 10);
+    assert.equal((await readFile(fixture.checkpointFile, "utf8")).includes("incomplete-model"), false);
+  } finally {
+    await rm(fixture.root, { recursive: true });
+  }
+});
+
+test("an old v0.3 writer cannot carry newer source proof across its changed cursor and model", async () => {
+  const owner = "11111111-1111-4111-8111-111111111111";
+  const fixture = await collectorFixture([
+    JSON.stringify({ timestamp: "2026-07-23T00:00:00.000Z", type: "session_meta", payload: { id: owner } }),
+    JSON.stringify({ timestamp: "2026-07-23T00:00:01.000Z", type: "turn_context", payload: { model: "gpt-initial" } }),
+    tokenRecord("2026-07-23T00:00:02.000Z", usage(10), usage(10)),
+  ]);
+  try {
+    const canonicalPath = join(fixture.sessions, `rollout-2026-07-23T00-00-00-${owner}.jsonl`);
+    await rename(fixture.rollout, canonicalPath);
+    fixture.rollout = canonicalPath;
+    const options = { ...fixture, refreshStale: false, backfill: true,
+      clock: () => Date.parse("2026-07-23T00:01:00.000Z") };
+    await runCollectorOnce(options);
+    const checkpoint = JSON.parse(await readFile(fixture.checkpointFile, "utf8"));
+    const [source] = Object.values(checkpoint.files);
+    assert.match(source.collectorProjectionAnchor, /^[a-f0-9]{64}$/u);
+    const priorAnchor = source.collectorProjectionAnchor;
+    // Simulate the old writer: its own fields advance, unknown extensions survive.
+    await appendFile(fixture.rollout, `${tokenRecord("2026-07-23T00:00:03.000Z", usage(20), usage(10))}\n`);
+    source.offset = (await statNative(fixture.rollout)).size;
+    source.currentModel = "gpt-old-writer";
+    source.previousTotals = usage(20);
+    source.tailSeeded = true;
+    await commitLocalCollectorState({ stateFile: fixture.stateFile, checkpoint, records: [] });
+    await appendFile(fixture.rollout, `${tokenRecord("2026-07-23T00:00:04.000Z", usage(30), usage(10), 21)}\n`);
+    const uncertain = await runCollectorOnce(options);
+    assert.equal(uncertain.rolloutRecordsWritten, 0);
+    const updated = JSON.parse(await readFile(fixture.checkpointFile, "utf8"));
+    const [unproven] = Object.values(updated.files);
+    assert.equal(unproven.currentModel, null);
+    assert.equal(unproven.currentModelAt, null);
+    assert.equal(unproven.collectorCopiedHistory, null);
+    assert.equal(unproven.previousTotals.total_tokens, 30);
+    assert.notEqual(unproven.collectorProjectionAnchor, priorAnchor);
+    await appendFile(fixture.rollout, `${JSON.stringify({ timestamp: "2026-07-23T00:00:05.000Z",
+      type: "turn_context", payload: { thread_id: owner, model: "gpt-current" } })}\n`
+      + `${tokenRecord("2026-07-23T00:00:06.000Z", usage(40), usage(10), 22)}\n`);
+    assert.equal((await runCollectorOnce(options)).rolloutRecordsWritten, 1);
+    const records = await readLines(fixture.dataFile);
+    assert.equal(records.length, 2);
+    assert.equal(records[1].model, "gpt-current");
+    assert.equal(records[1].components.input_uncached_tokens, 10);
+    assert.equal((await runCollectorOnce(options)).rolloutRecordsWritten, 0);
+  } finally {
+    await rm(fixture.root, { recursive: true });
+  }
+});
+
+test("a legacy checkpoint without projection fields preserves counters but cannot date its model", async () => {
+  const fixture = await collectorFixture([
+    tokenRecord("2026-07-23T00:00:01.000Z", usage(10), usage(10)),
+  ]);
+  try {
+    const options = { ...fixture, refreshStale: false, backfill: true,
+      clock: () => Date.parse("2026-07-23T00:01:00.000Z") };
+    await runCollectorOnce(options);
+    const checkpoint = JSON.parse(await readFile(fixture.checkpointFile, "utf8"));
+    const [source] = Object.values(checkpoint.files);
+    for (const key of ["currentModelAt", "collectorBlocked", "collectorCopiedHistory", "collectorProjectionAnchor"]) delete source[key];
+    source.currentModel = "gpt-undated";
+    await commitLocalCollectorState({ stateFile: fixture.stateFile, checkpoint, records: [] });
+    await appendFile(fixture.rollout, `${tokenRecord("2026-07-23T00:00:02.000Z", usage(20), usage(10), 21)}\n`);
+    assert.equal((await runCollectorOnce(options)).rolloutRecordsWritten, 1);
+    const records = await readLines(fixture.dataFile);
+    assert.equal(records[1].model, "unknown");
+    assert.equal(records[1].components.input_uncached_tokens, 10);
+    assert.equal(records[1].windows[0].usedPercent, 21);
+  } finally {
+    await rm(fixture.root, { recursive: true });
+  }
+});
+
+test("API header outside the tail seed excludes legacy spend and truncation clears its old source flags", async () => {
+  const owner = "11111111-1111-4111-8111-111111111111";
+  const fixture = await collectorFixture([
+    JSON.stringify({ timestamp: "2026-07-23T00:00:00.000Z", type: "session_meta",
+      payload: { id: owner, model_provider: "openai", auth_mode: "apikey" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "irrelevant", padding: "x".repeat(2048) } }),
+    JSON.stringify({ timestamp: "2026-07-23T00:00:00.500Z", type: "session_meta",
+      payload: { id: "22222222-2222-4222-8222-222222222222" } }),
+    tokenRecord("2026-07-23T00:00:01.000Z", usage(10), usage(10)),
+  ]);
+  try {
+    const canonicalPath = join(fixture.sessions, `rollout-2026-07-23T00-00-00-${owner}.jsonl`);
+    await rename(fixture.rollout, canonicalPath);
+    fixture.rollout = canonicalPath;
+    const options = { ...fixture, refreshStale: false, maximumRecentPreludeBytes: 1024,
+      clock: () => Date.parse("2026-07-23T00:01:00.000Z") };
+    await runCollectorOnce(options);
+    const initial = JSON.parse(await readFile(fixture.checkpointFile, "utf8"));
+    assert.equal(Object.values(initial.files)[0].collectorBlocked, "api_session");
+    assert.equal(Object.values(initial.files)[0].collectorCopiedHistory, true);
+    await appendFile(fixture.rollout, `${tokenRecord("2026-07-23T00:01:02.000Z", usage(20), usage(10), 21)}\n`);
+    assert.equal((await runCollectorOnce(options)).rolloutRecordsWritten, 0);
+    await writeFile(fixture.rollout, `${[
+      JSON.stringify({ timestamp: "2026-07-23T00:01:03.000Z", type: "session_meta",
+        payload: { id: owner, auth_mode: "chatgpt" } }),
+      JSON.stringify({ timestamp: "2026-07-23T00:01:04.000Z", type: "turn_context", payload: { model: "gpt-rebuilt" } }),
+      tokenRecord("2026-07-23T00:01:05.000Z", usage(5), usage(5), 22),
+    ].join("\n")}\n`);
+    assert.equal((await runCollectorOnce(options)).rolloutRecordsWritten, 1);
+    const rebuilt = JSON.parse(await readFile(fixture.checkpointFile, "utf8"));
+    const [source] = Object.values(rebuilt.files);
+    assert.equal(source.collectorBlocked, undefined);
+    assert.equal(source.collectorCopiedHistory, false);
+    assert.equal(rebuilt.diagnostics.filesTruncated, 1);
+    assert.equal((await readLines(fixture.dataFile))[0].model, "gpt-rebuilt");
+  } finally {
+    await rm(fixture.root, { recursive: true });
+  }
+});
+
+test("oversized context prefix cannot salvage a model or retain prior tier and counter seeds", async () => {
+  const fixture = await collectorFixture([
+    JSON.stringify({ timestamp: "2026-07-23T00:00:00.000Z", type: "turn_context",
+      payload: { model: "gpt-prior", service_tier: "fast" } }),
+    tokenRecord("2026-07-23T00:00:01.000Z", usage(10), usage(10)),
+    JSON.stringify({ timestamp: "2026-07-23T00:00:02.000Z", type: "turn_context",
+      payload: { model: "incomplete-model", omitted_content: "x".repeat(2048) } }),
+    tokenRecord("2026-07-23T00:00:03.000Z", usage(25), usage(15), 2),
+  ]);
+  try {
+    const result = await runCollectorOnce({ ...fixture, refreshStale: false, backfill: true,
+      maximumBufferedLineBytes: 1024, clock: () => Date.parse("2026-07-23T00:01:00.000Z") });
+    assert.equal(result.diagnostics.oversizedLinesSkipped, 1);
+    const records = await readLines(fixture.dataFile);
+    assert.equal(records.length, 2);
+    assert.equal(records[1].model, "unknown");
+    assert.equal(records[1].tierSemantics.codexSpeedMode, "unknown");
+    assert.equal(records[1].components.input_uncached_tokens, 15);
+    assert.equal((await readFile(fixture.checkpointFile, "utf8")).includes("incomplete-model"), false);
+  } finally {
+    await rm(fixture.root, { recursive: true });
+  }
+});
+
 test("collector marks tier unavailable when a setting timestamp follows the usage timestamp", async () => {
   const fixture = await collectorFixture([
     tierRecord("2026-07-23T00:00:03.000Z", "priority"),
@@ -1296,6 +1453,42 @@ test("collector marks tier unavailable when a setting timestamp follows the usag
   } finally {
     await rm(fixture.root, { recursive: true });
   }
+});
+
+test("collector tail seeds and durable resumes retain equal-time declaration conflicts until later evidence", async () => {
+  const declaration = (timestamp, model, serviceTier) => JSON.stringify({ timestamp,
+    type: "turn_context", payload: { model, service_tier: serviceTier } });
+  const fixture = await collectorFixture([
+    declaration("2026-07-23T00:00:01.000Z", "gpt-a", "fast"),
+    declaration("2026-07-23T00:00:01.000Z", "gpt-b", "default"),
+  ]);
+  try {
+    const options = { ...fixture, refreshStale: false,
+      clock: () => Date.parse("2026-07-23T00:01:00.000Z") };
+    assert.equal((await runCollectorOnce(options)).rolloutRecordsWritten, 0);
+    await appendFile(fixture.rollout, `${[
+      declaration("2026-07-23T00:00:01.000Z", "gpt-a", "fast"),
+      tokenRecord("2026-07-23T00:01:02.000Z", usage(10), usage(10), 20),
+    ].join("\n")}\n`);
+    assert.equal((await runCollectorOnce(options)).rolloutRecordsWritten, 1);
+    const [unknown] = await readLines(fixture.dataFile);
+    assert.equal(unknown.model, "unknown");
+    assert.equal(unknown.tierSemantics.codexSpeedMode, "unknown");
+    assert.equal(unknown.components.input_uncached_tokens, 10);
+    assert.equal(unknown.windows[0].usedPercent, 20);
+    await appendFile(fixture.rollout, `${[
+      declaration("2026-07-23T00:01:03.000Z", "gpt-restored", "fast"),
+      declaration("2026-07-23T00:01:02.500Z", "gpt-older", "default"),
+      tokenRecord("2026-07-23T00:01:04.000Z", usage(20), usage(10), 21),
+    ].join("\n")}\n`);
+    assert.equal((await runCollectorOnce(options)).rolloutRecordsWritten, 1);
+    const records = await readLines(fixture.dataFile);
+    assert.equal(records[1].model, "gpt-restored");
+    assert.equal(records[1].tierSemantics.codexSpeedMode, "fast");
+    assert.equal(records[1].components.input_uncached_tokens, 10);
+    assert.equal(records[1].windows[0].usedPercent, 21);
+    assert.equal((await runCollectorOnce(options)).rolloutRecordsWritten, 0);
+  } finally { await rm(fixture.root, { recursive: true }); }
 });
 
 test("a partial final line is deferred and consumed after completion", async () => {
@@ -2918,7 +3111,7 @@ test("idle reconciliation does not rewrite the full checkpoint every cycle", asy
 });
 
 
-test("inline fork replay stays out of the ledger and the baseline rebases across a resume", async () => {
+test("inline fork without parent proof withholds spend across a resume and preserves own quota", async () => {
   const fixture = await collectorFixture([
     tokenRecord("2026-07-23T00:00:01.000Z", usage(10), usage(10), 1),
   ]);
@@ -2964,9 +3157,8 @@ test("inline fork replay stays out of the ledger and the baseline rebases across
       0,
     );
 
-    // The fork's first genuine turn arrives after a restart. Its delta must
-    // be measured from the replayed baseline (400 - 300 = its own 100), not
-    // charged the whole inherited total.
+    // An own turn after restart permits an independent quota observation.
+    // This collector has no complete parent snapshot proof for legacy spend.
     await appendFile(forkFile, `${[
       turn,
       tokenRecord("2026-07-23T00:05:03.000Z", usage(400), usage(100), 4),
@@ -2984,8 +3176,12 @@ test("inline fork replay stays out of the ledger and the baseline rebases across
     const usageRecords = records.filter((row) => row.kind === "codex_rollout_usage_snapshot"
       && row.components !== null);
     const forkUsage = usageRecords.filter((row) => row.model === "gpt-test");
-    assert.equal(forkUsage.length, 1);
-    assert.equal(forkUsage[0].components.input_uncached_tokens, 100);
+    assert.equal(forkUsage.length, 0);
+    const ownQuota = records.filter((row) => row.kind === "codex_rollout_usage_snapshot"
+      && row.model === "gpt-test");
+    assert.equal(ownQuota.length, 1);
+    assert.equal(ownQuota[0].components, null);
+    assert.equal(ownQuota[0].windows[0].usedPercent, 4);
     assert.equal(
       records.filter((row) => row.kind === "codex_tool_class_event"
         && row.toolClass !== undefined
@@ -2994,12 +3190,17 @@ test("inline fork replay stays out of the ledger and the baseline rebases across
     );
 
     const checkpoint = JSON.parse(await readFile(fixture.checkpointFile, "utf8"));
-    assert.equal(checkpoint.diagnostics.forkReplayEventsSkipped, 2);
+    assert.equal(checkpoint.diagnostics.forkReplayEventsSkipped, 3);
     assert.equal(checkpoint.diagnostics.forkReplayToolCallsSkipped, 1);
     const forkState = Object.values(checkpoint.files)
       .find((state) => state.isInlineFork === true);
     assert.ok(forkState);
     assert.equal(forkState.ownTurnContextSeen, true);
+    assert.equal(forkState.previousTotals.total_tokens, 400);
+    const third = await runCollectorOnce({ ...fixture, refreshStale: false, backfill: true,
+      backfillSinceAt: "2026-07-20T00:00:00.000Z", clock });
+    assert.equal(third.rolloutRecordsWritten, 0);
+    assert.equal((await readLines(fixture.dataFile)).length, records.length);
   } finally {
     await rm(fixture.root, { recursive: true });
   }
@@ -3063,12 +3264,13 @@ test("a truncated fork file re-arms the replay boundary on rescan", async () => 
     const forkUsage = records.filter((row) => row.kind === "codex_rollout_usage_snapshot"
       && row.components !== null
       && row.components.input_uncached_tokens > 10);
-    assert.equal(forkUsage.length, 1);
-    assert.equal(forkUsage[0].components.input_uncached_tokens, 100);
+    assert.equal(forkUsage.length, 0);
+    assert.equal(records.filter((row) => row.kind === "codex_rollout_usage_snapshot"
+      && row.model === "gpt-test" && row.components === null).length, 1);
 
     const checkpoint = JSON.parse(await readFile(fixture.checkpointFile, "utf8"));
     assert.equal(checkpoint.diagnostics.filesTruncated, 1);
-    assert.equal(checkpoint.diagnostics.forkReplayEventsSkipped, 4);
+    assert.equal(checkpoint.diagnostics.forkReplayEventsSkipped, 5);
     const forkState = Object.values(checkpoint.files)
       .find((state) => state.isInlineFork === true);
     assert.ok(forkState);

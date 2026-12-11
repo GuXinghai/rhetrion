@@ -2603,6 +2603,28 @@ test("outdated quota analysis leaves the v0.26 cache in place until a successful
   assertWindowsOwnerOnly(cacheFile);
 });
 
+test("v1 quota calculations rebuild from unchanged evidence without mutating the stored cache on failure", async t => {
+  const cacheFile = await ownerOnlyCacheFixture(t, "usage-monitor-quota-recovery-method-");
+  const options = { cacheFile, now: () => NOW, scan: scanner([usageEvent({
+    timestamp: new Date(NOW).toISOString(), components: { input_uncached_tokens: 1_000 },
+  })]) };
+  const previous = await seedOwnerOnlyCache(options);
+  previous.weeklyCalibrationInput.analysisMethodVersion = "local-quota-analysis-v1";
+  await writeTestCache(cacheFile, previous);
+  assert.throws(() => assertReplaySafeAccountingCache(previous));
+  assert.equal((await readReplaySafeAccountingCache({ cacheFile })).errorCode, "cache_accounting_semantics_outdated");
+  const failure = new Error("synthetic unchanged-evidence rebuild failure");
+  await assert.rejects(refreshReplaySafeAccountingCache({
+    ...options, buildCache: async () => { throw failure; },
+  }), failure);
+  assert.deepEqual(await readTestCache(cacheFile), previous);
+  const rebuilt = await refreshReplaySafeAccountingCache(options);
+  assert.equal(rebuilt.schemaVersion, previous.schemaVersion);
+  assert.equal(rebuilt.weeklyCalibrationInput.analysisMethodVersion, ACCOUNTING_QUOTA_ANALYSIS_METHOD_VERSION);
+  assert.notEqual(rebuilt.weeklyCalibrationInput.analysisMethodVersion, previous.weeklyCalibrationInput.analysisMethodVersion);
+  assert.deepEqual((await readReplaySafeAccountingCache({ cacheFile })).cache, rebuilt);
+});
+
 test("a replay cache from an older official price registry is withheld", async () => {
   const directory = await mkdtemp(join(tmpdir(), "usage-monitor-pricing-cache-"));
   const cacheFile = syntheticCacheStateFile(directory, "accounting.json");

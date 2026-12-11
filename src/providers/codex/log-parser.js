@@ -16,10 +16,13 @@ import {
   throwIfAborted,
   tokenComponentPresence,
 } from "./log-normalization.js";
-import { codexTierObservation, normalizeProviderTier } from "./tier-normalization.js";
+import { normalizeProviderTier } from "./tier-normalization.js";
 import { createResponseUsagePlan } from './response-usage.js';
 import { projectCompactionUsageLine } from './compaction-usage-receipt.js';
 import { CODEX_WORK_LIFECYCLE_EVENT_TYPES, codexWorkLifecycle } from './work-lifecycle.js';
+import { codexLegacyUsageEligible, codexRolloutDeclaration, codexDeclarationAppliesAt,
+  codexRecordThreadOwnership,
+  mergeCodexDeclarationField, parseCodexFactLine, projectCodexModelDeclaration } from './source-facts.js';
 
 // Tolerance when deciding that a cumulative delta "materially exceeds" the
 // co-reported per-turn `last_token_usage`. The counters are exact integers
@@ -74,7 +77,9 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
     resourceGuard = null,
     maximumTotalBytes = Number.POSITIVE_INFINITY,
     signal = null,
+    expectedSessionId = null,
   ) {
+    let complete = true;
     for await (const line of boundedScannerLines(
       source,
       resourceGuard,
@@ -86,11 +91,13 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
       if (!line.includes('"token_count"') && !line.includes('"response_item"')) continue;
       let record;
       try {
-        record = JSON.parse(line);
+        record = parseCodexFactLine(line);
       } catch {
         // Excluded rollouts support in-memory lineage only; their parse errors are not emitted.
+        complete = false;
         continue;
       }
+      if (["foreign", "conflict"].includes(codexRecordThreadOwnership(record.payload, { owner: expectedSessionId }))) continue;
       if (!Number.isFinite(rolloutTimestampMs(record?.timestamp))) continue;
       if (record.type === "response_item") {
         if (extractToolObservations(record.payload).length > 0) {
@@ -102,8 +109,11 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
       const total = normalizeTokenUsage(record.payload?.info?.total_token_usage);
       const last = normalizeTokenUsage(record.payload?.info?.last_token_usage);
       const key = cumulativeSnapshotKey(total, last);
+      if ((record.payload?.info?.total_token_usage != null && total === null)
+          || (record.payload?.info?.last_token_usage != null && last === null)) complete = false;
       if (key) target.add(key);
     }
+    return complete;
   }
 
   async function collectTierTimeline(
@@ -130,7 +140,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         '"type":"token_usage_record"','"type":"compacted"','"type":"model_reroute"'].some(needle => line.includes(needle))) continue;
       let record;
       try {
-        record = JSON.parse(line);
+        record = parseCodexFactLine(line);
       } catch {
         if (line.includes('"type":"token_usage_record"')) {
           const error = new Error('codex_response_usage_invalid');error.code = error.message;throw error;
@@ -149,7 +159,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
       } else {
         responseReconciliation?.observe(null, ordinal);
       }
-      const observation = codexTierObservation(record);
+      const observation = responseReconciliation?.declaration(record)?.tier ?? null;
       if (observation === null || observation.status === "omitted") continue;
       if (timestamp === null) continue;
       if (observation.status === "malformed") {
@@ -172,9 +182,13 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
     // earlier request even when the clock ties or moves backwards.
     let effective = null;
     return timeline.map((observation) => {
-      if (effective === null || observation.timestampMs >= effective.timestampMs) {
-        effective = observation;
-      }
+      const merged = mergeCodexDeclarationField(effective === null ? null : {
+        value: { rawTier: effective.rawTier, tierSource: effective.tierSource }, atMs: effective.timestampMs,
+      }, { status: "observed", value: { rawTier: observation.rawTier, tierSource: observation.tierSource } },
+      observation.timestampMs, (a, b) => a?.rawTier === b?.rawTier);
+      effective = { ...observation, rawTier: merged.value?.rawTier ?? null,
+        tierSource: merged.value?.tierSource ?? observation.tierSource,
+        timestampMs: merged.atMs, timestamp: new Date(merged.atMs).toISOString() };
       return { ordinal: observation.ordinal, effective };
     });
   }
@@ -189,11 +203,13 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
     }
     const current = lower === 0 ? null : timeline[lower - 1].effective;
     return current === null ? inheritedTier
-      : current.timestampMs <= timestampMs ? current : null;
+      : codexDeclarationAppliesAt(current.timestampMs, timestampMs) ? current : null;
   }
 
   async function collectHistorySeed(source, {
     seedModel = null,
+    seedModelDeclaration = null,
+    projectModelDeclaration = null,
     seedTotals = null,
     seedTotalsPresence = null,
     seedTier = null,
@@ -202,11 +218,24 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
     resourceGuard = null,
     maximumTotalBytes = Number.POSITIVE_INFINITY,
     signal = null,
+    expectedSessionId = null,
   } = {}) {
     let model = seedModel;
+    let modelDeclaration = seedModelDeclaration;
+    let modelDeclarationAtMs = null;
+    let modelAtMs = null;
     let totals = seedTotals;
     let totalsPresence = seedTotalsPresence;
     let ownTier = null;
+    function mergeOwnTier(observation, timestampMs) {
+      const merged = mergeCodexDeclarationField(ownTier === null ? null : {
+        value: { rawTier: ownTier.rawTier, tierSource: ownTier.tierSource }, atMs: ownTier.timestampMs,
+      }, { status: "observed", value: { rawTier: observation.rawTier, tierSource: observation.tierSource } },
+      timestampMs, (a, b) => a?.rawTier === b?.rawTier);
+      ownTier = { rawTier: merged.value?.rawTier ?? null,
+        tierSource: merged.value?.tierSource ?? observation.tierSource,
+        timestamp: new Date(merged.atMs).toISOString(), timestampMs: merged.atMs, inherited: true };
+    }
     const snapshots = includeSnapshots
       ? new Set(seedSnapshots ?? [])
       : null;
@@ -223,20 +252,31 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
           ))) continue;
       let record;
       try {
-        record = JSON.parse(line);
+        record = parseCodexFactLine(line);
       } catch {
         // The source's ordinary complete scan owns diagnostics and rejection.
         continue;
       }
       const timestampMs = rolloutTimestampMs(record?.timestamp);
       if (!Number.isFinite(timestampMs)) continue;
+      if (record.type !== "session_meta"
+          && ["foreign", "conflict"].includes(codexRecordThreadOwnership(record.payload, { owner: expectedSessionId }))) continue;
       if (record.type === "turn_context") {
-        if (typeof record.payload?.model === "string") model = record.payload.model;
-        const observation = codexTierObservation(record);
-        if (observation?.status === "observed" && (ownTier === null || timestampMs >= ownTier.timestampMs)) {
-          ownTier = { rawTier: observation.rawTier, tierSource: observation.tierSource,
-            timestamp: new Date(timestampMs).toISOString(), timestampMs, inherited: true };
+        const declaration = codexRolloutDeclaration(record, { owner: expectedSessionId });
+        if (declaration === null) continue;
+        if (declaration.model.status !== "omitted") {
+          const merged = mergeCodexDeclarationField({ value: model, atMs: modelAtMs }, declaration.model, declaration.atMs);
+          model = merged.value; modelAtMs = merged.atMs;
+          if (projectModelDeclaration !== null) {
+            const projected = projectCodexModelDeclaration(record.payload, projectModelDeclaration);
+            const safe = mergeCodexDeclarationField({ value: modelDeclaration, atMs: modelDeclarationAtMs },
+              projected === undefined ? declaration.model : { status: "observed", value: projected }, declaration.atMs,
+              (a, b) => JSON.stringify(a) === JSON.stringify(b));
+            modelDeclaration = safe.value; modelDeclarationAtMs = safe.atMs;
+          }
         }
+        const observation = declaration.tier;
+        if (observation?.status === "observed") mergeOwnTier(observation, timestampMs);
         continue;
       }
       if (record.type === "response_item") {
@@ -247,20 +287,22 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
       }
       if (record.type !== "event_msg") continue;
       if (record.payload?.type === "thread_settings_applied") {
-        const settings = record.payload?.thread_settings;
-        if (!settings || typeof settings !== "object"
-            || Array.isArray(settings)
-            || !Object.hasOwn(settings, "service_tier")) continue;
-        const rawTier = settings.service_tier;
-        if (rawTier !== null && typeof rawTier !== "string") continue;
-        if (ownTier === null || timestampMs >= ownTier.timestampMs) {
-          ownTier = {
-            rawTier,
-            timestamp: new Date(timestampMs).toISOString(),
-            timestampMs,
-            inherited: true,
-          };
+        const declaration = codexRolloutDeclaration(record, { owner: expectedSessionId });
+        if (declaration === null) continue;
+        if (declaration.model.status !== "omitted") {
+          const merged = mergeCodexDeclarationField({ value: model, atMs: modelAtMs }, declaration.model, declaration.atMs);
+          model = merged.value; modelAtMs = merged.atMs;
+          if (projectModelDeclaration !== null) {
+            const projected = projectCodexModelDeclaration(record.payload.thread_settings, projectModelDeclaration);
+            const safe = mergeCodexDeclarationField({ value: modelDeclaration, atMs: modelDeclarationAtMs },
+              projected === undefined ? declaration.model : { status: "observed", value: projected }, declaration.atMs,
+              (a, b) => JSON.stringify(a) === JSON.stringify(b));
+            modelDeclaration = safe.value; modelDeclarationAtMs = safe.atMs;
+          }
         }
+        const observation = declaration.tier;
+        if (observation?.status !== "observed") continue;
+        mergeOwnTier(observation, timestampMs);
         continue;
       }
       if (record.payload?.type !== "token_count") continue;
@@ -281,6 +323,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
     }
     return Object.freeze({
       model,
+      modelDeclaration,
       totals,
       totalsPresence,
       tier: ownTier ?? seedTier,
@@ -290,6 +333,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
 
   async function parseRollout(source, {
     forked,
+    parentReplayProof = false,
     inheritedSnapshots,
     rolloutSnapshots,
     collectOwnSnapshots = false,
@@ -314,13 +358,18 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
     maximumTotalBytes = Number.POSITIVE_INFINITY,
     signal = null,
     seedModel = null,
+    seedModelDeclaration = null,
+    projectModelDeclaration = null,
     seedTotals = null,
     seedTotalsPresence = null,
     seedTier = null,
     expectedSessionId = null,
   }) {
+    const invalidBefore = Number(diagnostics.malformedAccountingRecords ?? 0)
+      + Number(diagnostics.malformedUsageRecords ?? 0);
     const reconciliation = createResponseUsagePlan({ identityKey: value =>
-      createSha256().update('codex-response-usage/v1\0').update(value).digest('hex') });
+      createSha256().update('codex-response-usage/v1\0').update(value).digest('hex'),
+      projectModelDeclaration });
     const tierTimeline = await collectTierTimeline(
       source,
       diagnostics,
@@ -335,15 +384,27 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
     if (responsePlan.excludedApiSession) {
       // A subscription child can still replay this API parent's records.
       // Keep the existing content-free replay keys, never its usage totals.
-      if (collectOwnSnapshots) await collectCumulativeSnapshotKeys(
-        source, rolloutSnapshots, resourceGuard, maximumTotalBytes, signal,
+      const replayProofComplete = !collectOwnSnapshots || await collectCumulativeSnapshotKeys(
+        source, rolloutSnapshots, resourceGuard, maximumTotalBytes, signal, expectedSessionId,
       );
-      return { openTasksAtEnd: 0 };
+      return { openTasksAtEnd: 0, replayProofComplete };
     }
     diagnostics.responseUnverifiedPrefixTurns =
       (diagnostics.responseUnverifiedPrefixTurns ?? 0)
       + responsePlan.diagnostics.unverifiedPrefixTurns;
     let currentModel = seedModel;
+    let currentModelDeclaration = seedModelDeclaration;
+    let currentModelDeclarationAtMs = null;
+    function mergeModelDeclaration(record, declaration) {
+      if (projectModelDeclaration === null || declaration.model.status === "omitted") return;
+      const target = declaration.kind === "context" ? record.payload : record.payload.thread_settings;
+      const projected = projectCodexModelDeclaration(target, projectModelDeclaration);
+      const merged = mergeCodexDeclarationField({ value: currentModelDeclaration, atMs: currentModelDeclarationAtMs },
+        projected === undefined ? declaration.model : { status: "observed", value: projected }, declaration.atMs,
+        (a, b) => JSON.stringify(a) === JSON.stringify(b));
+      currentModelDeclaration = merged.value; currentModelDeclarationAtMs = merged.atMs;
+    }
+    let currentModelAtMs = null;
     let previousTotals = seedTotals;
     let previousTotalsPresence = seedTotalsPresence;
     // Set when the cumulative baseline was re-anchored on a counter
@@ -354,6 +415,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
     const openTaskIds = new Set();
     let sourceRecordOrdinal = 0;
     let sessionMetaSeen = false;
+    let ownContextSeen = false;
     const leadingRateLimitGate = createLeadingRateLimitGate();
 
     // Every movement of the cumulative baseline goes through here, including
@@ -403,7 +465,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
       if (!CODEX_LOG_RELEVANT_LINE_NEEDLES.some((needle) => line.includes(needle))) continue;
       let record;
       try {
-        record = JSON.parse(line);
+        record = parseCodexFactLine(line);
       } catch {
         diagnostics.malformedLines += 1;
         if (line.includes('"turn_context"')
@@ -424,6 +486,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         sessionMetaSeen = true;
         continue;
       }
+      if (["foreign", "conflict"].includes(responsePlan.threadOwnership(record))) continue;
       const timestampMs = rolloutTimestampMs(record?.timestamp);
       if (!Number.isFinite(timestampMs)) {
         diagnostics.malformedTimestamps += 1;
@@ -438,15 +501,32 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
       const timestamp = new Date(timestampMs).toISOString();
 
       if (record.type === "turn_context") {
-        if (typeof record.payload?.model === "string") currentModel = record.payload.model;
+        const declaration = responsePlan.declaration(record);
+        if (declaration === null) continue;
+        ownContextSeen = true;
+        mergeModelDeclaration(record, declaration);
+        if (declaration.model.status !== "omitted") {
+          const merged = mergeCodexDeclarationField({ value: currentModel, atMs: currentModelAtMs },
+            declaration.model, declaration.atMs);
+          currentModel = merged.value; currentModelAtMs = merged.atMs;
+        }
         continue;
       }
 
       if (record.type === "event_msg" && record.payload?.type === "thread_settings_applied") {
+        const declaration = responsePlan.declaration(record);
+        if (declaration === null) continue;
+        mergeModelDeclaration(record, declaration);
+        if (declaration.model.status !== "omitted") {
+          const merged = mergeCodexDeclarationField({ value: currentModel, atMs: currentModelAtMs },
+            declaration.model, declaration.atMs);
+          currentModel = merged.value; currentModelAtMs = merged.atMs;
+        }
         continue;
       }
 
       if (record.type === "event_msg" && CODEX_WORK_LIFECYCLE_EVENT_TYPES.includes(record.payload?.type)) {
+        if (["foreign", "conflict"].includes(responsePlan.threadOwnership(record))) continue;
         if (timestampMs > endMs) continue;
         const work=codexWorkLifecycle(record);
         if (work===null) {
@@ -471,6 +551,8 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
               continue;
             }
           }
+          if (!codexLegacyUsageEligible({ inlineFork: forked, parentProof: parentReplayProof,
+            ownContextSeen })) continue;
           const stableId = record.payload?.call_id ?? record.payload?.id;
           const toolKey = [sourceDedupeScope, sourceRecordOrdinal, stableId ?? "no-provider-id", record.payload?.type].join("|");
           if (seenToolCalls.has(toolKey)) {
@@ -483,7 +565,8 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
             await onToolCall?.({
               timestamp,
               timestampMs,
-              model: currentModel ?? "unknown",
+              model: (currentModelAtMs === null || codexDeclarationAppliesAt(currentModelAtMs, timestampMs))
+                ? currentModel ?? "unknown" : "unknown",
               surfaceClassification,
               ...(sourceScopeId ? { sourceScopeId } : {}),
               ...(sourceOccurrenceScopeId ? { sourceOccurrenceScopeId } : {}),
@@ -510,9 +593,11 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         seenEvents.add(key);
         const presence = tokenComponentPresence(response.raw);
         if (response.cacheWriteAssumedZero) presence.cache_write_input_tokens = false;
-        const tier = response.model === null ? null : Object.hasOwn(response,'requestTier')
+        const tier = Object.hasOwn(response,'requestTier')
           ?response.requestTier:tierAt(tierTimeline, timestampMs, seedTier, sourceRecordOrdinal);
-        await onUsage({ timestamp, model: response.model ?? 'unknown',
+        await onUsage({ timestamp, ...(projectModelDeclaration === null
+          ? { model: response.model ?? 'unknown' }
+          : { modelDeclaration: response.modelDeclaration ?? projectModelDeclaration(response.model) }),
           raw: response.raw, rawAvailability: presence, components: canonicalComponents(response.raw),
           componentAvailability: canonicalComponentAvailability(presence, response.raw),
           tierSemantics: normalizeProviderTier(tier?.rawTier ?? null, {
@@ -551,7 +636,7 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         await gateUnobservedRateLimits(record.payload, timestampMs);
         continue;
       }
-      if (forked && currentModel === null) {
+      if (forked && !ownContextSeen) {
         if (total) rebaseTotals(total, totalPresence);
         diagnostics.unattributedForkReplayEventsSkipped += 1;
         continue;
@@ -630,9 +715,16 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
         diagnostics.lastOnlyEvents += 1;
       }
       if (responsePlan.suppressLegacyAt(sourceRecordOrdinal)) continue;
+      if (!codexLegacyUsageEligible({ inlineFork: forked, parentProof: parentReplayProof,
+        ownContextSeen })) {
+        diagnostics.unattributedForkReplayEventsSkipped += 1;
+        continue;
+      }
       if (!usage || (usage.input_tokens === 0 && usage.output_tokens === 0)) continue;
 
-      const model = record.payload?.model ?? info?.model ?? currentModel ?? "unknown";
+      const qualifiedModel = currentModelAtMs === null
+        || codexDeclarationAppliesAt(currentModelAtMs, timestampMs) ? currentModel : null;
+      const model = record.payload?.model ?? info?.model ?? qualifiedModel ?? "unknown";
       const eventKey = [sourceDedupeScope, sourceRecordOrdinal, "token_count"].join("|");
       if (seenEvents.has(eventKey)) {
         diagnostics.replayedEventsSkipped += 1;
@@ -642,7 +734,13 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
       const effectiveTier = tierAt(tierTimeline, timestampMs, seedTier, sourceRecordOrdinal);
       await onUsage({
         timestamp,
-        model,
+        ...(projectModelDeclaration === null ? { model } : { modelDeclaration:
+          record.payload?.model !== null && record.payload?.model !== undefined
+            ? projectCodexModelDeclaration(record.payload, projectModelDeclaration) ?? projectModelDeclaration(record.payload.model)
+            : info?.model !== null && info?.model !== undefined
+              ? projectCodexModelDeclaration(info, projectModelDeclaration) ?? projectModelDeclaration(info.model)
+              : (currentModelDeclarationAtMs === null || codexDeclarationAppliesAt(currentModelDeclarationAtMs, timestampMs)
+                ? currentModelDeclaration : null) ?? projectModelDeclaration(qualifiedModel) }),
         raw: usage,
         rawAvailability: usagePresence,
         components: canonicalComponents(usage),
@@ -665,7 +763,9 @@ export function createCodexLogParser({ lineReader, createSha256 }) {
       withheld: [],
       released: leadingRateLimitGate.flush(),
     });
-    return { openTasksAtEnd: openTaskIds.size };
+    return { openTasksAtEnd: openTaskIds.size,
+      replayProofComplete: Number(diagnostics.malformedAccountingRecords ?? 0)
+        + Number(diagnostics.malformedUsageRecords ?? 0) === invalidBefore };
   }
 
   return {

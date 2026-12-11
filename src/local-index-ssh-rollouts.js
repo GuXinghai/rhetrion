@@ -8,6 +8,14 @@ import { ensureLocalIndexSshQuotaPercent, readLocalIndexSshGeneration, reasoning
 import { normalizeProviderTier } from "./providers/codex/logs.js";
 
 const WORK_VERSION = 1;
+async function readSshSource(reader, controls) {
+  try { return await reader.read(controls); }
+  catch (error) {
+    if (error?.code !== 'codex_ssh_fact_version_unavailable') throw error;
+    // A future resume contract blocks this source, not unrelated ingestion.
+    return { status: 'fact_state_unavailable' };
+  }
+}
 function selectRolloutBatch(target) {
   const [newest, ...backlog] = target.inventory;
   if (!newest) return [];
@@ -73,7 +81,7 @@ export function createLocalIndexSshPoller(targets, { now = Date.now } = {}) {
         let cursor = prior ? JSON.parse(prior.lineage_json) : {};
         let workThrough = prior?.scanned_bytes > 0 && cursor.workVersion !== WORK_VERSION ? prior.scanned_bytes : null;
         const position = workThrough === null ? cursor : cursor.workBackfill ?? { previous: cursor.previous };
-        let page = await target.reader.read({ key: candidate.key, ...position, workThrough,
+        let page = await readSshSource(target.reader, { key: candidate.key, ...position, workThrough,
           workAnchor: workThrough === null ? null : cursor.anchor,
           workPrefixDigest: workThrough === null ? null : cursor.prefixDigest ?? null, signal });
         signal?.throwIfAborted();
@@ -81,7 +89,7 @@ export function createLocalIndexSshPoller(targets, { now = Date.now } = {}) {
         if (page.status === "replaced" && prior) {
           // The old source's offsets remain the checkpoints for its retained
           // facts. The replacement starts at its own offset zero.
-          page = await target.reader.read({ key: candidate.key, workThrough: null, signal });
+          page = await readSshSource(target.reader, { key: candidate.key, workThrough: null, signal });
           signal?.throwIfAborted();
           if (page.status === "page" && page.offset > 0) {
             olderSourceId = prior.id;

@@ -15,6 +15,7 @@ import {
   LOCAL_INDEX_COMPANION_PROJECTION_WORKER_CONTRACT,
   LOCAL_INDEX_COMPANION_PROJECTION_WORKER_ERROR,
   runLocalIndexCompanionProjectionWorkerThread,
+  validLocalIndexCompanionWorkerResult,
 } from "../src/local-index-companion-projection-off-main-worker.js";
 import { refreshLocalIndex } from "../src/local-index-refresh.js";
 import { createWorkspace } from "./helpers/local-index-facts.js";
@@ -37,6 +38,17 @@ const assertFixed = code => error => error.code === code && error.message === co
 async function missingResult() {
   return readLocalIndexCompanionProjection({ ...OPTIONS, mode: "deferred" });
 }
+
+test("the worker accepts only nullable nonnegative source proof gap counts", async () => {
+  const result = await missingResult();
+  assert.equal(result.parentReplayProofUnavailableSources, null);
+  for (const count of [null, 0, 2]) {
+    assert.equal(validLocalIndexCompanionWorkerResult({ ...result, parentReplayProofUnavailableSources: count }), true);
+  }
+  for (const count of [-1, 0.1, "2", {}, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(validLocalIndexCompanionWorkerResult({ ...result, parentReplayProofUnavailableSources: count }), false);
+  }
+});
 
 test("the real worker preserves synthetic companion figures and leaves the parent event loop available", async () => {
   const workspace = createWorkspace({ variety: true, files: 4, events: 600, days: 6, seed: 73 });

@@ -130,6 +130,62 @@ test('quota layout preserves reset order, fractional widths and explicit gaps',(
  assert.equal(bars[0].children[0].textContent,'96% → 97% · 100');
 });
 
+test('quota following advances after a local gap without changing the cycle or percentage labels',()=>{
+ const {chart,find}=fixture();
+ const first=positioned(0,1,38,39,'1');
+ const gap={...positioned(1,1,39,40,'1','quota_conflict'),quotaPosition:null};
+ const recovered=positioned(3,1,41,42,'2');
+ const publish=(list,end)=>chart.update(data({projection:{status:'available',rows:list},
+  generatedAt:new Date(start+end*hour).toISOString(),endMs:start+end*hour}));
+ publish([first],1);find('weekly-api-view-quota').onclick();
+ assert.equal(chart.root.children[1].children[2].children[0].textContent,'38% → 39%');
+ publish([first,gap],2);
+ publish([first,gap,recovered],4);
+ assert.equal(chart.root.children[1].children[2].children[0].textContent,'41% → 42%');
+ const svg=chart.root.children.at(-1).children[0];
+ const bars=svg.children.filter(e=>e.tagName==='rect');
+ assert.deepEqual(bars.map(e=>e.children[0].textContent),['38% → 39% · 100','41% → 42% · 200']);
+ assert.equal(svg.children.filter(e=>e.getAttribute('class')==='weekly-api-quota-break').length,1);
+ assert.equal(recovered.quotaPosition.cycleOrdinal,first.quotaPosition.cycleOrdinal);
+ publish([first,gap,recovered,{...positioned(4,1,42,43,'3'),segment:recovered.segment}],5);
+ assert.equal(chart.root.children[1].children[2].children[0].textContent,'42% → 43%');
+ find('weekly-api-view-time').onclick();
+ const sigma=find('weekly-api-sigma');sigma.value='0';sigma.onchange();
+ const path=svg.children.find(e=>e.tagName==='path');
+ assert.equal((path.getAttribute('d').match(/M/g)??[]).length,2,'time paths do not connect across the refused interval');
+});
+
+test('manual quota selection stays pinned through updates and mode changes; a new scope follows again',()=>{
+ const {chart,find}=fixture();const first=positioned(0,1,38,39,'1'),second=positioned(1,1,39,40,'2');
+ const publish=(list,end,extra={})=>chart.update(data({projection:{status:'available',rows:list},
+  generatedAt:new Date(start+end*hour).toISOString(),endMs:start+end*hour,...extra}));
+ publish([first,second],2);find('weekly-api-view-quota').onclick();
+ const slider=find('weekly-api-time');slider.value='2';slider.oninput();
+ const selected=chart.reading().selected;
+ const third=positioned(2,1,40,41,'3');publish([first,second,third],3);
+ assert.equal(chart.reading().selected,selected);
+ assert.equal(chart.root.children[1].children[2].children[0].textContent,'39% → 40%');
+ find('weekly-api-view-time').onclick();find('weekly-api-view-quota').onclick();
+ assert.equal(chart.reading().selected,selected);
+ assert.equal(chart.root.children[1].children[2].children[0].textContent,'39% → 40%');
+ publish([first,third],4);
+ assert.equal(chart.root.children[1].children[0].textContent,'—','a removed pinned interval cannot silently select the latest bar');
+ publish([first,second,third],4,{period:'7d'});
+ assert.equal(chart.root.children[1].children[2].children[0].textContent,'40% → 41%');
+ const fourth=positioned(3,1,41,42,'4');publish([first,second,third,fourth],5,{period:'7d'});
+ assert.equal(chart.root.children[1].children[2].children[0].textContent,'41% → 42%');
+});
+
+test('manual time selection at the latest endpoint remains pinned instead of inferring follow from its timestamp',()=>{
+ const {chart,find}=fixture();const first=positioned(0,1,10,11,'1');
+ chart.update(data({projection:{status:'available',rows:[first]},endMs:start+hour}));
+ const svg=chart.root.children.at(-1).children[0];svg.listeners.pointerdown({clientX:886});
+ assert.equal(chart.reading().selected,start+hour);
+ chart.update(data({projection:{status:'available',rows:[first,positioned(1,1,11,12,'2')]},
+  generatedAt:new Date(start+5*hour).toISOString(),endMs:start+2*hour}));
+ assert.equal(chart.reading().selected,start+hour);
+});
+
 test('quota average requires four priced intervals and accepts a genuine zero',()=>{
  const flat=[0,1,2,3].map(i=>positioned(i,1,i,i+1,'0'));
  assert.equal(quotaWeeklyUsdAverage(flat),0);

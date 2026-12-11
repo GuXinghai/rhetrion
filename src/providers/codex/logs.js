@@ -2,7 +2,7 @@ import { createCodexLogIngestion } from "./log-ingestion.js";
 import { createCodexLogParser } from "./log-parser.js";
 import { createCodexLogSources } from "./log-sources.js";
 
-export const CODEX_LOG_SCAN_VERSION = "codex-log-scan-v16";
+export const CODEX_LOG_SCAN_VERSION = "codex-log-scan-v17";
 
 const FILESYSTEM_METHODS = Object.freeze([
   "defaultCodexHome",
@@ -158,3 +158,13 @@ export {
   MAX_STATE_BYTES,
 } from "./inference-timing.js";
 export { projectRuntimeModelEvidence } from './runtime-model-evidence.js';
+export {
+  CODEX_SOURCE_FACT_VERSION, codexSourceHeader, codexRecordThreadOwnership,
+  codexLegacyUsageEligible, codexRolloutDeclaration, codexSourceOwnerFromPath, parseCodexFactLine,
+  mergeCodexDeclarationField,
+} from './source-facts.js';
+export { codexResponseIdentity, codexResponseIdentitySubject } from './rollout-identity.js';
+export { createCodexUsageProjection } from './usage-projection.js';
+export { createCodexCheckpointProjection } from './checkpoint-projection.js';
+export { createCodexCollectorProjection } from './collector-projection.js';
+export { createCodexSshObservationProjector } from './ssh-observation-projection.js';

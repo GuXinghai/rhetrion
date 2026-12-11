@@ -1,13 +1,13 @@
 import { mkdir, mkdtemp, writeFile } from "./helpers/windows-source-fixture.js";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, rm } from "node:fs/promises";
+import { open, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as zlib from "node:zlib";
 import { populateCheckpointedCodexSources } from "../src/codex-export-checkpoint-scan.js";
 import { exportCompatibilityTuple } from "../src/export-contract.js";
-import { deriveParticipantId } from "../src/export-identity.js";
+import { deriveParticipantId, deriveModelFingerprint } from "../src/export-identity.js";
 import { createExportResourceGuard } from "../src/export-resource-policy.js";
 import { createCodexExportSourcePlan } from "../src/export-source-plan.js";
 import {
@@ -16,6 +16,7 @@ import {
   localSafeRecords,
 } from "../src/local-node-runtime.js";
 import { stableJson } from "../src/storage.js";
+import { extractRolloutUsage } from "../src/local-index-extract.js";
 
 const { createLocalExportWorkspace } = localExportSourcePipeline.controller;
 const { buildExportWorkspaceDescriptor, createExportWorkspace } =
@@ -213,6 +214,154 @@ test("checkpoint response tiers stay captured at the request across later settin
   }
 });
 
+test('legacy, response and compaction exports retain the exact private model fingerprint across resume', async () => {
+  const privateSubject = 'synthetic internal model /private/model-canary';
+  const later = 'synthetic later model /private/later-canary';
+  const stamp = second => `2026-07-24T12:00:${String(second).padStart(2, '0')}.000Z`;
+  for (const kind of ['legacy', 'response', 'compaction']) {
+    // Compaction's reviewed bounded receipt accepts scalar model labels only.
+    const subject = kind === 'compaction' ? 'synthetic-unreviewed-model' : privateSubject;
+    const root = await mkdtemp(join(tmpdir(), 'safe-model-subject-'));
+    const home = join(root, 'codex');
+    await mkdir(join(home, 'sessions'), { recursive: true });
+    const owner = 'synthetic-private-model-owner', turn = 'synthetic-private-model-turn';
+    const context = second => ({ timestamp: stamp(second), type: 'turn_context', payload: { turn_id: turn, model: subject } });
+    const receipt = { timestamp: stamp(3), type: 'token_usage_record', payload: {
+      thread_id: owner, turn_id: turn, response_id: 'synthetic-private-model-response',
+      usage: usage({ input: 100 }), turn_token_usage: usage({ input: 100 }) } };
+    const records = [{ timestamp: stamp(0), type: 'session_meta', payload: { id: owner } },
+      ...(kind === 'compaction' ? [receipt,
+        { timestamp: stamp(4), type: 'compacted', payload: { compaction_response_id: receipt.payload.response_id,
+          latest_token_usage_record: receipt.payload, resume_metadata: { previous_turn_settings: { model: subject } } } },
+        context(5)] : [context(1),
+        ...(kind === 'response' ? [{ timestamp: stamp(2), type: 'event_msg', payload: {
+          type: 'thread_settings_applied', thread_settings: { model: later } } }, receipt]
+          : [JSON.parse(tokenCount(stamp(3), usage({ input: 100 }), usage({ input: 100 }), 1))])]),
+    ];
+    await writeFile(join(home, 'sessions', 'rollout-2026-07-24T12-00-00-model.jsonl'), records.map(JSON.stringify).join('\n') + '\n');
+    try {
+      const legacy = await legacyResult(home);
+      for (const interruptAfterBatch of [3, records.length + 3]) {
+        const saved = await checkpointResult({ root, home, label: `${kind}-${interruptAfterBatch}`,
+          maximumLinesPerBatch: 1, interruptAfterBatch, additionalPrivateCanaries: [subject, later] });
+        assert.deepEqual(saved.records, legacy.records, kind);
+        const events = saved.records.filter(row => row.recordType === 'usageEvent');
+        assert.equal(events.length, 1, kind);
+        assert.equal(events[0].record.modelId, 'unknown');
+        assert.equal(events[0].record.modelFingerprint, deriveModelFingerprint(SECRET, subject), kind);
+        assert.equal(stableJson(saved.records).includes(subject), false);
+        assert.equal(stableJson(saved.records).includes(later), false);
+        assert.deepEqual(saved.privateCanariesPresent, []);
+      }
+    } finally { await rm(root, { recursive: true }); }
+  }
+});
+
+test('checkpoint explicit model clearing preserves subsequent legacy quantity across resume', async () => {
+  const timestamp = '2026-07-24T12:00:01.000Z';
+  const result = await checkpointRecordsFixture([
+    { timestamp, type: 'session_meta', payload: { id: 'synthetic-cleared-model' } },
+    { timestamp, type: 'turn_context', payload: { model: 'gpt-5.6-sol', effort: 'high' } },
+    JSON.parse(tokenCount('2026-07-24T12:00:02.000Z', usage({ input: 100 }), usage({ input: 100 }), 1)),
+    { timestamp: '2026-07-24T12:00:03.000Z', type: 'turn_context', payload: { model: null, effort: null } },
+    JSON.parse(tokenCount('2026-07-24T12:00:04.000Z', usage({ input: 200 }), usage({ input: 100 }), 2)),
+  ], { interruptAfterBatch: 4 });
+  const events = result.records.filter(row => row.recordType === 'usageEvent');
+  assert.equal(events.length, 2);
+  assert.deepEqual(events.map(row => row.record.totalInputContextTokens), [100, 100]);
+  assert.deepEqual(events.map(row => row.record.modelId), ['gpt-5.6-sol', 'unknown']);
+});
+
+test('fork context proof survives a null model and checkpoint resume without treating settings as context', async () => {
+  const parent = 'synthetic-context-proof-parent', child = 'synthetic-context-proof-child';
+  const stamp = second => `2026-07-24T12:00:${String(second).padStart(2, '0')}.000Z`;
+  const records = [
+    { timestamp: stamp(0), type: 'session_meta', payload: { id: child, forked_from_id: parent } },
+    { timestamp: stamp(1), type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: { model: 'gpt-5.6-sol' } } },
+    JSON.parse(tokenCount(stamp(2), usage({ input: 200 }), usage({ input: 100 }), 2)),
+    { timestamp: stamp(3), type: 'turn_context', payload: { model: null } },
+    JSON.parse(tokenCount(stamp(4), usage({ input: 300 }), usage({ input: 100 }), 3)),
+  ];
+  const parentRecords = [
+    { timestamp: stamp(0), type: 'session_meta', payload: { id: parent } },
+    { timestamp: stamp(0), type: 'turn_context', payload: { model: 'gpt-5.6-sol' } },
+    JSON.parse(tokenCount(stamp(0), usage({ input: 100 }), usage({ input: 100 }), 1)),
+  ];
+  const result = await checkpointRecordsFixture(records, { additionalRecords: [parentRecords], interruptAfterBatch: 7 });
+  const events = result.records.filter(row => row.recordType === 'usageEvent');
+  assert.equal(events.length, 2, 'parent usage and the proven child turn, never the settings-only prefix');
+  assert.deepEqual(events.map(row => row.record.totalInputContextTokens), [100, 100]);
+  assert(events.some(row => row.record.modelId === 'unknown'));
+  const quota = result.records.filter(row => row.recordType === 'quotaSnapshot');
+  assert.equal(quota.length, 4, 'independent quota from the null-model context is retained');
+});
+
+test('checkpoint context ownership and observation time survive resume without hiding exact quantities', async () => {
+  const owner = 'synthetic-checkpoint-owner', foreign = 'synthetic-checkpoint-foreign';
+  const stamp = second => `2026-07-24T12:00:${String(second).padStart(2, '0')}.000Z`;
+  const result = await checkpointRecordsFixture([
+    { timestamp: stamp(0), type: 'session_meta', payload: { id: owner } },
+    { timestamp: stamp(0), type: 'turn_context', payload: { thread_id: foreign, model: 'gpt-5.6-terra' } },
+    { timestamp: stamp(0), type: 'event_msg', payload: { type: 'task_started', thread_id: foreign, turn_id: 'synthetic-foreign-task' } },
+    JSON.parse(tokenCount(stamp(1), usage({ input: 100 }), usage({ input: 100 }), 1)),
+    { timestamp: stamp(50), type: 'turn_context', payload: { model: 'gpt-5.6-sol' } },
+    JSON.parse(tokenCount(stamp(10), usage({ input: 200 }), usage({ input: 100 }), 2)),
+  ], { interruptAfterBatch: 5 });
+  const events = result.records.filter(row => row.recordType === 'usageEvent');
+  assert.deepEqual(events.map(row => row.record.modelId), ['unknown', 'unknown']);
+  assert.deepEqual(events.map(row => row.record.totalInputContextTokens), [100, 100]);
+  assert.equal(result.openTasks, 0);
+});
+
+test('checkpoint declaration conflicts and older updates keep their time boundary across atomic resume', async () => {
+  const stamp = second => `2026-07-24T12:00:${String(second).padStart(2, '0')}.000Z`;
+  const context = (second, model, service_tier) => ({ timestamp: stamp(second), type: 'turn_context', payload: { model, service_tier } });
+  const token = (second, input) => JSON.parse(tokenCount(stamp(second), usage({ input }), usage({ input: 100 }), input / 100));
+  const records = [
+    { timestamp: stamp(0), type: 'session_meta', payload: { id: 'synthetic-time-merge' } },
+    context(10, 'gpt-5.6-sol', 'priority'), context(5, 'gpt-5.6-terra', 'default'), token(11, 100),
+    context(10, 'gpt-5.6-terra', 'default'), token(12, 200),
+    context(10, 'gpt-5.6-sol', 'priority'), token(13, 300),
+    context(14, 'gpt-5.6-sol', 'priority'), token(15, 400),
+  ];
+  const complete = await checkpointRecordsFixture(records);
+  for (const interruptAfterBatch of [5, 15, 17]) {
+    const resumed = await checkpointRecordsFixture(records, { interruptAfterBatch });
+    assert.deepEqual(resumed.records, complete.records);
+  }
+  const events = complete.records.filter(row => row.recordType === 'usageEvent')
+    .sort((a, b) => a.record.eventTime.localeCompare(b.record.eventTime));
+  assert.deepEqual(events.map(row => row.record.totalInputContextTokens), [100, 100, 100, 100]);
+  assert.deepEqual(events.map(row => row.record.modelId), ['gpt-5.6-sol', 'unknown', 'unknown', 'gpt-5.6-sol']);
+  assert.deepEqual(events.map(row => row.record.speedMode), ['fast', 'unknown', 'unknown', 'fast']);
+});
+
+test('foreign legacy counters and quota do not affect own or anonymous checkpoint baselines after resume', async () => {
+  const owner = 'synthetic-checkpoint-counter-owner';
+  const stamp = second => `2026-07-24T12:00:${String(second).padStart(2, '0')}.000Z`;
+  const foreign = JSON.parse(tokenCount(stamp(3), usage({ input: 10000 }), usage({ input: 10000 }), 61));
+  foreign.payload.thread_id = 'synthetic-checkpoint-parent';
+  const conflicted = JSON.parse(tokenCount(stamp(4), usage({ input: 20000 }), usage({ input: 20000 }), 80));
+  Object.assign(conflicted.payload, { thread_id: owner, thread_settings: { thread_id: 'synthetic-checkpoint-parent' } });
+  const own = JSON.parse(tokenCount(stamp(5), usage({ input: 300 }), null, 3));
+  own.payload.thread_id = owner;
+  const records = [
+    { timestamp: stamp(0), type: 'session_meta', payload: { id: owner } },
+    { timestamp: stamp(1), type: 'turn_context', payload: { model: 'gpt-5.6-sol' } },
+    JSON.parse(tokenCount(stamp(2), usage({ input: 100 }), usage({ input: 100 }), 1)),
+    foreign, conflicted, own, JSON.parse(tokenCount(stamp(6), usage({ input: 400 }), null, 4)),
+  ];
+  const complete = await checkpointRecordsFixture(records);
+  const resumed = await checkpointRecordsFixture(records, { interruptAfterBatch: 11 });
+  assert.deepEqual(resumed.records, complete.records);
+  const events = complete.records.filter(row => row.recordType === 'usageEvent')
+    .sort((a, b) => a.record.eventTime.localeCompare(b.record.eventTime));
+  assert.deepEqual(events.map(row => row.record.totalInputContextTokens), [100, 200, 100]);
+  const quota = complete.records.filter(row => row.recordType === 'quotaSnapshot');
+  assert.equal(quota.length, 6);
+  assert(quota.every(row => row.record.usedPercent < 5));
+});
+
 test("checkpoint legacy tiers cannot read a later setting at the same or an earlier timestamp", async () => {
   const timestamp = "2026-07-24T12:00:01.000Z";
   for (const laterTimestamp of [timestamp, "2026-07-24T12:00:00.000Z"]) {
@@ -359,6 +508,60 @@ test('owned response chains include missing ordinary and compaction usage across
   }finally{await rm(root,{recursive:true});}
 });
 
+test('orphan fork own receipts and unproved legacy history agree across scanner, index and resumed export', async () => {
+  const thread = '11111111-1111-4111-8111-111111111111';
+  const parent = '22222222-2222-4222-8222-222222222222';
+  const stamp = n => `2026-07-24T12:00:${String(n).padStart(2, '0')}.000Z`;
+  const vector = n => usage({ input: 100 * n, cached: 80 * n, output: 20 * n, reasoning: 8 * n });
+  const response = (n, owner, turn, id) => ({ timestamp: stamp(n), type: 'token_usage_record',
+    payload: { thread_id: owner, turn_id: turn, response_id: id,
+      usage: vector(1), turn_token_usage: vector(1) } });
+  for (const modern of [false, true]) {
+    const root = await mkdtemp(join(tmpdir(), 'orphan-response-parity-'));
+    const home = join(root, 'codex');
+    const file = join(home, 'sessions', `rollout-2026-07-24T12-00-00-${thread}.jsonl`);
+    await mkdir(join(home, 'sessions'), { recursive: true });
+    const records = [
+      { timestamp: stamp(0), type: 'session_meta', payload: { id: thread, forked_from_id: parent } },
+      { timestamp: stamp(0), type: 'session_meta', payload: { id: parent, auth_mode: 'apikey' } },
+      { timestamp: stamp(1), type: 'turn_context', payload: { turn_id: 'synthetic-parent-turn', model: 'gpt-5.6-sol' } },
+      ...(modern ? [response(2, parent, 'synthetic-parent-turn', 'synthetic-parent-response')] : []),
+      JSON.parse(tokenCount(stamp(2), vector(1), vector(1), 12)),
+      ...(modern ? [
+        { timestamp: stamp(3), type: 'turn_context', payload: { turn_id: 'synthetic-own-turn', model: 'gpt-5.6-sol', service_tier: 'default' } },
+        { timestamp: stamp(3), type: 'event_msg', payload: { type: 'task_started', turn_id: 'synthetic-own-turn' } },
+        response(4, thread, 'synthetic-own-turn', 'synthetic-own-response'),
+        JSON.parse(tokenCount(stamp(4), vector(2), vector(1), 13)),
+      ] : []),
+    ];
+    await writeFile(file, records.map(row => JSON.stringify(row)).join('\n') + '\n');
+    let handle;
+    try {
+      const scanned = await legacyResult(home);
+      const saved = await checkpointResult({ root, home, label: modern ? 'modern' : 'legacy',
+        maximumLinesPerBatch: 1, interruptAfterBatch: 4 });
+      handle = await open(file, 'r');
+      const indexed = [];
+      await extractRolloutUsage(handle, { size: (await handle.stat()).size, isFork: true,
+        onEvent: event => indexed.push(event) });
+      for (const result of [scanned, saved]) {
+        const events = result.records.filter(row => row.recordType === 'usageEvent');
+        assert.equal(events.length, modern ? 1 : 0);
+        if (modern) assert.equal(events[0].record.totalInputContextTokens, 100);
+      }
+      assert.equal(indexed.filter(event => event.components !== null).length, modern ? 1 : 0);
+      if (modern) {
+        assert.equal(saved.openTasks, 1);
+        assert(saved.records.some(row => row.recordType === 'quotaSnapshot'));
+        assert(indexed.some(event => event.quota.length > 0));
+      }
+    } finally {
+      await handle?.close();
+      await rm(root, { recursive: true });
+    }
+  }
+});
+
 test("compressed parent and child histories retain checkpoint batch/resume parity", {
   skip: typeof zlib.zstdCompressSync !== "function" && "Native Zstd requires Node 22.15 or newer",
 }, async () => {
@@ -373,7 +576,7 @@ test("compressed parent and child histories retain checkpoint batch/resume parit
   } finally { await rm(value.root, { recursive: true }); }
 });
 
-async function checkpointResult({ root, home, label, maximumLinesPerBatch, interruptAfterBatch = null }) {
+async function checkpointResult({ root, home, label, maximumLinesPerBatch, interruptAfterBatch = null, additionalPrivateCanaries = [] }) {
   const plan = await createCodexExportSourcePlan({ codexHome: home, startAt: START_AT, endAt: END_AT });
   const descriptor = buildExportWorkspaceDescriptor({
     participantId: deriveParticipantId(SECRET),
@@ -412,7 +615,7 @@ async function checkpointResult({ root, home, label, maximumLinesPerBatch, inter
       records: workspaceEnvelopes(workspace),
       openTasks:plan.sources.reduce((n,source)=>n+workspace.sourceOpenTaskKeys(source.sourceKey).length,0),
       diagnostics: workspace.scanDiagnostics().codes,
-      privateCanariesPresent: PRIVATE_CHECKPOINT_CANARIES
+      privateCanariesPresent: [...PRIVATE_CHECKPOINT_CANARIES, ...additionalPrivateCanaries]
         .filter((canary) => databaseBytes.includes(Buffer.from(canary))),
     };
   } finally {

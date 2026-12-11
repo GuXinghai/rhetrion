@@ -127,7 +127,44 @@ const APPLICATIONS_BY_ROOT = Object.freeze(
   [...ARCHITECTURE_APPLICATIONS]
     .sort((left, right) => right.root.length - left.root.length),
 );
+const CODEX_PROVIDER_ROOT = "src/providers/codex/";
+const CODEX_RECORD_DECODER = `${CODEX_PROVIDER_ROOT}record-facts.js`;
+const CODEX_SOURCE_FACTS = `${CODEX_PROVIDER_ROOT}source-facts.js`;
+const CODEX_RECORD_METADATA = `${CODEX_PROVIDER_ROOT}record-fact-metadata.js`;
+// These are module roles, not a ledger of exceptions. General record decoding
+// enters through source-facts; lower-level identity/annotation modules cannot
+// acquire projection state by importing back up the stack. This dependency gate
+// does not prove that arbitrary handwritten policy has not been duplicated.
+const CODEX_FACT_PROVIDER_DEPENDENCIES = new Map([
+  [CODEX_RECORD_DECODER, new Set([
+    `${CODEX_PROVIDER_ROOT}log-normalization.js`,
+    `${CODEX_PROVIDER_ROOT}surface-classification.js`,
+    CODEX_RECORD_METADATA,
+  ])],
+  [CODEX_SOURCE_FACTS, new Set([
+    CODEX_RECORD_DECODER,
+    CODEX_RECORD_METADATA,
+    `${CODEX_PROVIDER_ROOT}rollout-identity.js`,
+    `${CODEX_PROVIDER_ROOT}tier-normalization.js`,
+  ])],
+  [CODEX_RECORD_METADATA, new Set()],
+  [`${CODEX_PROVIDER_ROOT}rollout-identity.js`, new Set()],
+]);
+const CODEX_METADATA_IMPORTERS = new Set([
+  CODEX_RECORD_DECODER,
+  CODEX_SOURCE_FACTS,
+  `${CODEX_PROVIDER_ROOT}log-normalization.js`,
+  `${CODEX_PROVIDER_ROOT}surface-classification.js`,
+]);
+const CODEX_RECORD_PROJECTIONS = new Set([
+  `${CODEX_PROVIDER_ROOT}inference-timing.js`,
+  `${CODEX_PROVIDER_ROOT}log-ingestion.js`,
+  `${CODEX_PROVIDER_ROOT}log-parser.js`,
+  `${CODEX_PROVIDER_ROOT}log-sources.js`,
+  `${CODEX_PROVIDER_ROOT}response-usage.js`,
+]);
 const NON_BASELINABLE_ARCHITECTURE_CATEGORIES = new Set([
+  "codex_provider_fact_dependency",
   "production_import_cycle",
   "retired_production_source_path",
   "reporting_owner_public_entrypoint",
@@ -149,6 +186,12 @@ const VERIFIED_NATIVE_BINDING_REQUIRE_EXPRESSION =
   "requireBinding = (path) => require(path)";
 
 export const ARCHITECTURE_BOUNDARY_CATEGORIES = Object.freeze({
+  codex_provider_fact_dependency: Object.freeze({
+    description:
+      "Codex record projections must enter general decoding and annotations through source-facts, and fact primitives must not depend on projection state or the public facade.",
+    remediation:
+      "Use source-facts.js for general record facts; keep record-facts.js, record-fact-metadata.js and rollout-identity.js within their reviewed dependency roles.",
+  }),
   reporting_owner_public_entrypoint: Object.freeze({
     description:
       "The reporting owner must expose its reviewed public entrypoint whenever reporting implementation source is present.",
@@ -475,6 +518,18 @@ function sourceOwnerPublicApiViolation(importer, target) {
     importerOwner.key !== destinationOwner.key
     && !REVIEWED_SOURCE_OWNER_PUBLIC_ENTRYPOINTS.has(target)
   );
+}
+
+function codexProviderFactDependencyViolation(importer, target) {
+  if (!importer.startsWith(CODEX_PROVIDER_ROOT)
+      || !target.startsWith(CODEX_PROVIDER_ROOT)) return false;
+  if (target === CODEX_RECORD_DECODER && importer !== CODEX_SOURCE_FACTS) return true;
+  if (target === CODEX_RECORD_METADATA && !CODEX_METADATA_IMPORTERS.has(importer)) return true;
+  const allowed = CODEX_FACT_PROVIDER_DEPENDENCIES.get(importer);
+  if (allowed && !allowed.has(target)) return true;
+  const projection = CODEX_RECORD_PROJECTIONS.has(importer)
+    || importer.slice(0, -extname(importer).length).endsWith("-projection");
+  return projection && target === `${CODEX_PROVIDER_ROOT}logs.js`;
 }
 
 function sourceOwnerDependencyDirectionViolation(importer, target) {
@@ -1394,6 +1449,17 @@ export async function checkArchitectureBoundaries({
       if (sourceOwnerPublicApiViolation(importer, target)) {
         detectedViolations.push({
           category: "source_owner_public_api",
+          importer,
+          kind: imported.kind,
+          line: imported.line,
+          specifier: imported.specifier,
+          target,
+        });
+        continue;
+      }
+      if (codexProviderFactDependencyViolation(importer, target)) {
+        detectedViolations.push({
+          category: "codex_provider_fact_dependency",
           importer,
           kind: imported.kind,
           line: imported.line,

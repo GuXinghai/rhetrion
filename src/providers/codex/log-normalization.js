@@ -1,5 +1,7 @@
 import { normalizeProviderPlanType } from "./plan-normalization.js";
 import { CODEX_WORK_LIFECYCLE_EVENT_TYPES } from './work-lifecycle.js';
+export { codexSessionMetaIdentity } from './rollout-identity.js';
+import { codexRecordMetadata } from './record-fact-metadata.js';
 import {
   sanitizeProviderQuotaLimitDisplayName,
   sanitizeProviderQuotaLimitId,
@@ -159,22 +161,6 @@ export function canonicalComponentAvailability(presence, raw) {
   };
 }
 
-const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
-
-function normalizeSessionIdentity(value) {
-  if (typeof value !== "string" || value.length === 0) return null;
-  return UUID_VALUE.test(value) ? value.toLowerCase() : value;
-}
-
-export function codexSessionMetaIdentity(payload) {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
-  // Codex's `id` is the stable thread identity. `session_id` is a separate
-  // runtime-session identity and is only the compatibility fallback for old
-  // records that predate the stable thread field.
-  return normalizeSessionIdentity(payload.id)
-    ?? normalizeSessionIdentity(payload.session_id);
-}
-
 function validOptionalRateLimitField(rateLimits, key, predicate) {
   if (!Object.hasOwn(rateLimits, key) || rateLimits[key] === null) return true;
   return predicate(rateLimits[key]);
@@ -187,6 +173,8 @@ function validOptionalRateLimitField(rateLimits, key, predicate) {
  * closed so accounting corruption cannot be mistaken for a sparse update.
  */
 export function canonicalRateLimitSnapshot(rateLimits) {
+  const normalized = codexRecordMetadata(rateLimits)?.quotaSnapshot;
+  if (normalized !== undefined) return normalized;
   if (!rateLimits || typeof rateLimits !== "object" || Array.isArray(rateLimits)) return null;
   const recognizedFields = [
     "limit_id", "limit_name", "primary", "secondary", "credits",
@@ -351,6 +339,8 @@ function nestedToolNames(input) {
  * inputs are inspected only in memory and are never returned.
  */
 export function extractToolObservations(payload) {
+  const normalized = codexRecordMetadata(payload)?.toolObservations;
+  if (normalized !== undefined) return normalized.map(item => ({ ...item }));
   if (!payload || typeof payload !== "object") return [];
   const server = SERVER_TOOL_TYPES[payload.type];
   if (server) {
