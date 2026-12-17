@@ -44,7 +44,7 @@
     {
       "schemaName": "usage-event.schema.json",
       "schemaId": "https://app-usagemonitor.local/schemas/local-export-v1/usage-event.schema.json",
-      "schemaSha256": "6ea7eb7563357d792328604c41697becfdfa0d658cda64ee8c4e8fbbc1fff272",
+      "schemaSha256": "c2032d7ea5d15fe7fd955c53878a01a4cdabe3f17e5a5447360b242e1cef879a",
       "propertyCount": 40
     }
   ],

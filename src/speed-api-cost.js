@@ -1,4 +1,5 @@
-import { priceCodexUsageEvent, resolveEffectiveSpeedMode } from "@app-usagemonitor/accounting";
+import { priceLocalUsageEvent } from "./local-api-billing.js";
+import { resolveEffectiveSpeedMode } from "@app-usagemonitor/accounting";
 import { ExactUsdSum } from "./reporting/index.js";
 
 // A speed-specific API counterfactual, separate from subscription quota weights.
@@ -12,7 +13,7 @@ export function speedApiPrice(event, components, standardPrice, declaredMode = "
   let priced = standardPrice;
   if (resolved.mode !== "standard") {
     const tier = { fast: "priority", ultrafast: "ultrafast" }[resolved.mode];
-    priced = priceTier ? priceTier(tier, event, components) : priceCodexUsageEvent({ ...event, components }, {
+    priced = priceTier ? priceTier(tier, event, components) : priceLocalUsageEvent({ ...event, components }, {
       apiServiceTier: tier, priceEpochBasis: "event_time",
     });
   }

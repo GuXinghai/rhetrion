@@ -310,7 +310,8 @@ test("controller initializes persisted cadence and projects truthful settings st
         },
         refreshIntervalSeconds: 300,
         refreshPaused: false,
-      unknownSpeedPolicy: { mode: "standard", customFastRatioBps: null },
+        billingPolicy: { longContext: true, astraThird: false },
+        unknownSpeedPolicy: { mode: "standard", customFastRatioBps: null },
         startAtLogin: {
           status: "disabled",
           canSet: true,
@@ -1348,6 +1349,17 @@ test("manual notification test preserves settings and coordinator policy and bou
   const unsupported = fixture({ actionOverrides: { notificationDelivery: { sendTest: () => ({ status: "unsupported" }) } } });
   await assert.rejects(unsupported.controller.handlers.sendTestNotification({}), { code: "desktop_notifications_unavailable" });
   await assert.rejects(fixture().controller.handlers.sendTestNotification({}), { code: "desktop_notifications_unavailable" });
+});
+
+test("billing preferences reach the initial child and request a single restart after save", async () => {
+  const applied = [];
+  const value = fixture({ actionOverrides: { onBillingPolicyChanged: (policy, restart) => applied.push([policy, restart]) } });
+  await value.controller.initialize();
+  const policy = { longContext: true, astraThird: true };
+  const saved = await value.controller.handlers.setBillingPolicy({ value: policy });
+  assert.deepEqual(saved.settings.billingPolicy, policy);
+  assert.deepEqual(applied, [[DESKTOP_DEFAULT_SETTINGS.billingPolicy, false], [policy, true]]);
+  await value.controller.dispose();
 });
 
 test("unknown-speed saving synchronizes policy without scheduling a refresh or changing pause", async () => {

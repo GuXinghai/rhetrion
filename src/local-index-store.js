@@ -2138,7 +2138,8 @@ const SOURCE_GAP_IDENTITY_PREDICATE = `g.repair_status IN ('open','queued')
   AND g.byte_start=0 AND g.byte_end IS NOT NULL
   AND EXISTS (SELECT 1 FROM source_change c WHERE c.source_id=g.source_id
     AND c.mode='quarantine_gap' AND c.reason=g.reason AND c.created_at_ms=g.created_at_ms
-    AND c.old_file_id=c.new_file_id AND c.new_file_id=s.file_id AND c.old_size_bytes=g.byte_end
+    AND c.old_file_id=c.new_file_id AND c.new_file_id=s.file_id
+    AND (c.old_size_bytes=g.byte_end OR c.new_size_bytes=g.byte_end)
     AND NOT EXISTS (SELECT 1 FROM source_change later WHERE later.source_id=g.source_id
       AND later.change_id>c.change_id AND (later.new_file_id IS NULL OR later.new_file_id<>s.file_id
         OR later.old_file_id IS NOT NULL AND later.old_file_id<>s.file_id)))`;

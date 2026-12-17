@@ -129,17 +129,21 @@ test('same-account quota publishes a changed value at the same timestamp without
   assert.equal((await store.publishQuota()).published,false);
 });
 
-test('all work-hour windows expire and are withheld when a new balance publishes',async()=>{
+test('work-hour windows follow the latest balance until expiry or a reset change',async()=>{
   const candidate=await scopedCandidate(1,'synthetic-account-a');
-  const windows=Object.fromEntries([1,3,7].map(days=>[days,[{level:'composite',hours:days+4}]]));
+  const windows=Object.fromEntries([1,3,7].map(days=>[days,[{level:'composite',hours:days+4},{level:'heavy',hours:null}]]));
+  candidate.overview.quota.windows[0].durationMinutes=10080;
   candidate.overview.workload={...candidate.overview.workload,
     planAttribution:{estimationPlanType:'pro'},
     allowance:{remainingPercent:99,observedAt:instant(1),points:[]},
     workHoursByWindow:{resetAt:instant(120),windows}};
   let now=Date.parse(instant(1));
-  const next=quota(2);
-  next.quota.windows[0].durationMinutes=10080;
-  next.quotaWindows[0].durationMinutes=10080;
+  let next;
+  function weekly(minute,remainingPercent,extra={}){
+    next=quota(minute);
+    for(const row of [...next.quota.windows,...next.quotaWindows])
+      Object.assign(row,{durationMinutes:10080,remainingPercent,usedPercent:100-remainingPercent,...extra});
+  }
   const store=new LocalCompanionDataStore({builder:async()=>candidate,quotaReader:async()=>next,snapshotNow:()=>now});
   await store.initialize();
   const forecast=()=>store.getOverview().workload.workHoursByWindow;
@@ -151,6 +155,20 @@ test('all work-hour windows expire and are withheld when a new balance publishes
   now=Date.parse(instant(120));
   unavailable();
   now=Date.parse(instant(2));
+  weekly(2,99);
+  assert.equal((await store.publishQuota()).published,true);
+  assert.deepEqual(forecast().windows,windows);
+  for(const [minute,remaining] of [[3,66],[4,0],[5,33],[6,99]]){
+    now=Date.parse(instant(minute));
+    weekly(minute,remaining);
+    assert.equal((await store.publishQuota()).published,true);
+    for(const days of [1,3,7]){
+      const rows=forecast().windows[days];
+      assert.ok(Math.abs(rows[0].hours-(days+4)*remaining/99)<1e-10);
+      assert.equal(rows[1].hours,null);
+    }
+  }
+  weekly(7,98,{resetAt:instant(240)});
   assert.equal((await store.publishQuota()).published,true);
   unavailable();
 });

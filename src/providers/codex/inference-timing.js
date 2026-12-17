@@ -1,3 +1,4 @@
+import { CODEX_PERFORMANCE_MODEL_IDS } from '@app-usagemonitor/codex-catalog';
 // Diagnostic timing only. Qualified rows may feed the separately reviewed
 // daily performance projection, never accounting or transport authority.
 import { createHmac } from 'node:crypto';
@@ -6,13 +7,13 @@ import { codexSourceHeader, codexRecordThreadOwnership, projectedCodexIdentity,
   codexDeclarationAppliesAt, mergeCodexDeclarationField, parseCodexFactLine, decodeCodexFactRecord } from './source-facts.js';
 
 export const METHOD = 2;
-export const INFERENCE_TIMING_PARSER_VERSION = 26;
+// Replay available sources to recover per-response timing before aggregation.
+export const INFERENCE_TIMING_PARSER_VERSION = 28;
 export const MAX_STATE_BYTES = 128 * 1024;
 const MAX_TIER_EVENTS = 512;
 const MAX_CONTEXT_HISTORY = 512;
-const MODELS = new Set(['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra',
-  'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex',
-  'gpt-5.3-codex-spark', 'gpt-5.2-codex', 'gpt-5.2', 'auto-review']);
+// The parser retains this raw timing identity only. It is not a report model.
+const MODELS = new Set([...CODEX_PERFORMANCE_MODEL_IDS, 'auto-review']);
 const EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 // Response items dominate source bytes; avoid scanning each payload for every
 // other event name before finding its top-level type.
@@ -204,6 +205,42 @@ function savedBoundaryMode(turn, context) {
   // records replace the most recent per-turn declaration.
   return turn.contextModeAt === turn.start && (repeatsBoundaryMode || turn.modeMixed)
     || turn.contextModeAt === undefined && (context.modeAt ?? context.at) === turn.start && repeatsBoundaryMode;
+}
+
+// TTFT arrives at turn completion and belongs only to the first response.
+// Keep one bounded observation across checkpoints, never a list of responses.
+function finishFirstResponse(turn, ttft) {
+  const first = turn.firstSample;
+  if (!first) return;
+  const { start, end, last, tokens, reasoning, reasoningStart } = first;
+  const tokenAt = ttft === null ? null : turn.start + ttft;
+  let anchor = start;
+  if (tokenAt !== null && tokenAt >= end) anchor = null;
+  else if (tokenAt !== null && reasoning === 0 && first.messageOnly) anchor = tokenAt;
+  else if (tokenAt !== null && reasoning > 0 && reasoningStart !== null) {
+    // Output tokens include reasoning. A positive reasoning interval may
+    // predate the first streamed event; never trim that work from its count.
+    anchor = reasoningStart < tokenAt && first.reasoningMeasured ? reasoningStart : tokenAt;
+  } else if (!usableItemWindow(first)) anchor = null;
+  if (anchor !== null && anchor >= turn.start && anchor < end && anchor <= last) {
+    turn.duration += start - anchor;
+    return;
+  }
+  // Withdraw just this response. Reconciliation, TTFT and later samples
+  // are independent of whether this particular interval can be measured.
+  turn.duration -= end - start;
+  turn.coveredTokens -= tokens;
+  turn.coveredReasoning -= reasoning;
+  turn.covered--;
+  turn.bad = true;
+  turn.problem ??= 'window_endpoint';
+}
+
+function usableItemWindow({ start, last, end, reasoning, messageOnly }) {
+  // A collapsed item supplies no timing. For text alone, a window dominated
+  // by receipt delivery cannot establish generation time without independent
+  // first-token evidence. Tool output can legitimately follow reasoning.
+  return last > start && (!messageOnly || reasoning > 0 || last - start > end - last);
 }
 
 export function createParser(key, saved, onTurn, {
@@ -669,6 +706,10 @@ export function createParser(key, saved, onTurn, {
       }
       t.first = t.first === null ? a : Math.min(t.first, a);
       t.lastItem = t.lastItem === null ? b : Math.max(t.lastItem, b);
+      if (p.item.type === 'Reasoning' && (t.reasoningStart == null || a < t.reasoningStart)) {
+        t.reasoningStart = a;
+        t.reasoningMeasured = b > a;
+      }
       return;
     }
     if (r.type === 'token_usage_record') {
@@ -687,11 +728,17 @@ export function createParser(key, saved, onTurn, {
       t.tokens += n; t.reasoning += reasoning;
       t.finalTokens = p.turn_token_usage?.output_tokens ?? null;
       t.finalReasoning = p.turn_token_usage?.reasoning_output_tokens ?? null;
-      if (!t.windowBad && t.first !== null && at > t.first && t.lastItem <= at) {
+      const sample = { start: t.first, end: at, last: t.lastItem, tokens: n, reasoning,
+        reasoningStart: t.reasoningStart ?? null, reasoningMeasured: t.reasoningMeasured === true,
+        messageOnly: t.reasoningStart == null };
+      if (!t.windowBad && n > 0 && t.first !== null && at > t.first && t.lastItem <= at
+          && (t.responses === 1 || usableItemWindow(sample))) {
+        if (t.responses === 1) t.firstSample = sample;
         t.duration += at - t.first; t.covered++;
         t.coveredTokens += n; t.coveredReasoning += reasoning;
       } else bad(t, 'window_endpoint');
       t.previous = at; t.first = null; t.lastItem = null; t.windowBad = false;
+      t.reasoningStart = null; t.reasoningMeasured = false;
       return;
     }
     if (r.type === 'event_msg' && p.type === 'task_complete') {
@@ -720,12 +767,13 @@ export function createParser(key, saved, onTurn, {
         && integer(t.firstReceiptAt) && t.start <= t.firstReceiptAt && t.previous <= at
         && elapsed <= at - t.start && reconciled && t.covered > 0 && !t.fatal;
       const receiptBoundary = boundary || independentlyTimed;
-      const valid = receiptBoundary && reconciled && !t.bad && !p.error
-        && t.responses > 0 && t.covered === t.responses && t.duration > 0
-        && t.first === null && t.duration <= elapsed + 2000;
       const firstToken = p.time_to_first_token_ms;
       const ttft = !p.error && !t.fatal && integer(firstToken) && firstToken <= elapsed
         && (boundary || independentlyTimed && firstToken <= t.firstReceiptAt - t.start) ? firstToken : null;
+      finishFirstResponse(t, ttft);
+      const valid = receiptBoundary && reconciled && !t.bad && !p.error
+        && t.responses > 0 && t.covered === t.responses && t.duration > 0
+        && t.first === null && t.duration <= elapsed + 2000;
       const sampled = receiptBoundary && reconciled && !t.fatal && !p.error
         && t.covered > 0 && t.duration > 0 && t.duration <= elapsed + 2000;
       const legacy = boundary && !s.ownedFork && !t.modernSeen && !t.fatal && !p.error

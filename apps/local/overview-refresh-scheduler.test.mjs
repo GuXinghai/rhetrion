@@ -5,6 +5,43 @@ import { attachOverviewRefreshIntervalChannel } from "./overview-refresh-schedul
 import { EventEmitter } from "node:events";
 const settle=async()=>{for(let i=0;i<6;i++)await Promise.resolve();};
 
+test("minute polls preserve the overview deadline and never overlap or replay missed work", async () => {
+  let now = 0, finish;
+  const modes = [], timers = new Map();
+  const scheduler = createOverviewRefreshScheduler({
+    pollQuota: true, clock: () => now,
+    setTimer(fn, ms) { timers.set(fn, now + ms); return fn; },
+    clearTimer(fn) { timers.delete(fn); },
+    refresh: {
+      request({ mode }) { modes.push(mode); return { started: true }; },
+      whenSettled() { return new Promise(resolve => { finish = resolve; }); },
+    },
+  });
+  async function tick(at, duration) {
+    assert.equal(timers.size, 1);
+    const [[fn, due]] = timers;
+    assert.equal(due, at);
+    now = at; timers.delete(fn); fn(); await settle();
+    assert.equal(timers.size, 0);
+    now += duration; finish(); await settle();
+  }
+  scheduler.start();
+  await tick(60_000, 20_000);
+  await tick(120_000, 75_000);
+  await tick(240_000, 1_000);
+  await tick(300_000, 12_000);
+  assert.deepEqual(modes, ["quick", "quick", "quick", "overview"]);
+  assert.equal(Date.parse(scheduler.status().nextAt), 612_000);
+  now = 330_000;
+  scheduler.submit({ mode: "quick" }); finish(); await settle();
+  assert.equal(Date.parse(scheduler.status().nextAt), 612_000);
+  scheduler.setPaused(true); assert.equal(timers.size, 0);
+  scheduler.setIntervalSeconds(60); scheduler.setPaused(false);
+  await tick(390_000, 1_000); assert.equal(modes.at(-1), "overview");
+  scheduler.setIntervalSeconds(-1); assert.equal(timers.size, 0);
+  scheduler.close();
+});
+
 test("persistent pause blocks all modes, retains interval, cancels work and resumes only after settlement", async () => {
   const timers = new Map(); let id = 0, starts = 0, cancels = 0, finish;
   const scheduler = createOverviewRefreshScheduler({ paused: true, intervalSeconds: 420,
@@ -117,13 +154,13 @@ test("automatic cadence checks analysis permission and does not accumulate denie
 });
 
 test("all modes use the scheduler submission and completion deadline", async () => {
-  let finish; const options = [], timers = new Map(); let key = 0;
-  const scheduler = createOverviewRefreshScheduler({ refresh: {
+  let finish, now = 0; const options = [], timers = new Map(); let key = 0;
+  const scheduler = createOverviewRefreshScheduler({ clock: () => now, refresh: {
     request(value) { options.push(value); return { started: true, joined: false, pending: false, refresh: { mode: value.mode } }; },
     whenSettled: () => new Promise(resolve => { finish = resolve; }),
   }, setTimer(fn, ms) { timers.set(++key, { fn, ms }); return key; }, clearTimer: id => timers.delete(id) });
   scheduler.start(); const result = scheduler.submit({ mode: "quick", reason: "manual" });
   assert.equal(result.refresh.mode, "quick"); assert.deepEqual(options, [{ mode: "quick", reason: "manual" }]);
-  assert.equal(timers.size, 0); finish(); await settle();
-  assert.equal([...timers.values()][0].ms, 300_000); scheduler.close();
+  assert.equal(timers.size, 0); now = 1_000; finish(); await settle();
+  assert.equal(now + [...timers.values()][0].ms, 300_000); scheduler.close();
 });

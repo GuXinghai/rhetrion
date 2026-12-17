@@ -49,19 +49,21 @@ export type ReviewedCodexModelId =
   | "gpt-5.1-codex-max"
   | "gpt-6.1-terra"
   | "gpt-6.2-sol"
-  | "gpt-6.2-astra";
+  | "gpt-6.2-astra"
+  | "gpt-6.3-astra";
 
 export interface ReviewedModelIdentity {
   readonly id: ReviewedCodexModelId;
   readonly label: string;
   readonly provider: "openai_codex";
   readonly allowanceTrack: "primary" | "spark";
-  readonly pricingStatus: "published" | "assumed_alias" | "unpriced";
+  readonly pricingStatus: "published" | "assumed_alias" | "provisional" | "unpriced";
   readonly priceModelId: ReviewedCodexModelId | null;
 }
-export const REVIEWED_MODEL_CATALOG_VERSION: "reviewed-model-catalog-2026-11-19.1";
+export const REVIEWED_MODEL_CATALOG_VERSION: "reviewed-model-catalog-2026-12-14.1";
 export const REVIEWED_MODEL_CATALOG: readonly ReviewedModelIdentity[];
 export const REVIEWED_CODEX_MODEL_IDS: readonly ReviewedCodexModelId[];
+export const CODEX_PERFORMANCE_MODEL_IDS: readonly ReviewedCodexModelId[];
 export function reviewedModelIdentity(value: unknown): ReviewedModelIdentity | null;
 export type ReviewedModelVocabularyEntry =
   Omit<ReviewedModelIdentity, "label">;

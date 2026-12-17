@@ -240,10 +240,15 @@ The worker checkpoints each store independently, finishes an explicitly
 requested history pass, and then stops after the idle lease expires.
 The supplement observes only allowlisted activity kinds and scalar counters;
 unknown activity, tools, steering, ambiguous tokens, or incomplete evidence
-excludes a turn. Full-turn duration includes initial waiting; TTFT is never
-subtracted. Output speed uses response timing when available, otherwise an eligible
-supplemental full-turn estimate. Each turn is counted once; the display discloses
-the fallback count and its inclusion of initial waiting. It does not feed accounting.
+excludes a turn. Full-turn estimates include initial waiting and remain separate from generation
+speed. The parser keeps bounded numeric first-response evidence until the turn
+ends. It uses a qualified first-token time for an initial text response and
+includes earlier measured reasoning when counted. Later responses use their
+own intervals. Missing or contradictory timing excludes the corresponding
+tokens and duration together. The speed of a turn is its included output
+tokens divided by its included seconds. A daily mean weights turns equally.
+Historical source replay is staged. While a source uses an older parser,
+its prior generation speed is withheld. No timing change feeds accounting.
 The desktop app does not send its content-free daily histograms; performance sharing was removed on 2026-10-13.
 Failures preserve available saved evidence with its
 stale/unavailable state. Windows remains unavailable until its protected-state
@@ -268,7 +273,7 @@ companion entries are beneath `companion-state` unless a row states otherwise:
 | --- | --- | --- |
 | `local-index-store-v1.sqlite` (with its `-wal` and `-shm` sidecars) plus the device salt `local-unified-index-device-salt-v1` in the same directory | Canonical replay-safe Codex usage/quota/tool projection, source provenance, and the owner-only local rollout paths and working directories that the [v2 decision](../decisions/2026-10-12-local-index-v2-and-local-paths.md) allows. Paths never leave the machine. The salt anchors local join keys and retained historical export pseudonyms. | Accumulates locally; the 30-day UI horizon is not retention. Rollout sources are never modified. Facts of rollouts that have since left disk are kept, not deleted by absence. The salt is never regenerated. |
 | `local-unified-index-v1.sqlite` (retired previous index, if present) | Previous physical index. The app does not read it except for the one-time ordinal seed while the v2 store has no sources, and it is not a current contract. | Kept until its retirement is assessed and an owner-authorized, receipt-backed deletion removes it. It holds facts of any rollout that has left disk, and such a file is retained as an unread archive. |
-| `inference-timing-v2/model-performance-snapshot.json` | At most twelve rolling period/mode and twelve exact-window completed timing projections, fixed model IDs and numeric bins; 4 MiB owner-only, schema/digest-checked v5 envelope bound to the configured Codex source. | Uses the same atomic snapshot transport as Overview. Earlier mixed-mode receipts are preserved and refused until mode-separated reconstruction produces a v5 replacement. Unknown and mixed-mode turns are excluded from all selectable modes. Restored measurements keep their observation date while background scanning runs or fails; incomplete scans cannot replace them. First result saves immediately, then hourly, with latest completed results flushed on clean shutdown. |
+| `inference-timing-v2/model-performance-snapshot-v8-<source>.json` | At most twelve rolling period/mode and twelve exact-window completed timing projections, fixed model IDs and numeric bins; 4 MiB owner-only, schema/digest-checked v8 envelope bound to the configured Codex source. | Uses the same atomic snapshot transport as Overview. Earlier generations remain untouched. The app rebuilds the v8 cache from retained timing observations. Unknown and mixed-mode turns are excluded from all selectable modes. Restored measurements keep their observation date while background scanning runs or fails; incomplete scans cannot replace them. First result saves immediately, then hourly, with latest completed results flushed on clean shutdown. |
 | `inference-timing-v2/source-<Codex-home digest>/timing-experiment.sqlite` (development source) | Separate owner-only timing sidecar: per-source turn observations and staged replacements, counts/durations/coverage, local HMAC keys, source cursors and bounded pending state. No raw content or IDs. | Maximum 256 MiB per selected source; measurement method 2 and SQLite user version 14, with an exact `usage-monitor-timing-identity-v1` metadata marker. Predecessor version 12 needs the separately authorized protected-copy transition; foreign or incompatible stores are refused. Parser 26 replays available older-parser sources in bounded stages and retains prior published observations until replacement completes. Unavailable sources retain their actual old provenance. Display periods do not delete evidence or migrate the accounting index. |
 | `inference-timing-tool-free-v1/source-<Codex-home digest>/timing-experiment.sqlite` (Windows development source) | Independent supplement for reconciled single-response turns without tools, plus its own per-source observations, staged replacements, cursors and bounded scalar pending state. Shares the original private timing correlation key for local joins only. | Maximum 256 MiB; measurement method 3 and SQLite user version 15, bound to the same identity marker. Predecessor version 13 needs the separately authorized protected-copy transition; the original primary store remains separate. An incompatible or unavailable supplement does not hide original measurements. |
 | `local-collector-state-v1.sqlite` | App-server quota observations, checkpoints, dedupe, locks, and replay-safe collector state. | Accumulates until a separately authorized, receipt-backed cleanup or reviewed migration/retention workflow. |
@@ -547,11 +552,14 @@ message text, but are never exported, uploaded or persisted by this feature.
 No transcript or response bodies are read. The cache-drop tables and ancestry
 reader retain their title-free contract. Project ownership follows the
 [explicit Codex membership decision](../decisions/2026-10-27-codex-project-membership.md).
-A protected read of `.codex-global-state.json` projects only `local-projects`,
-`thread-project-assignments` and `projectless-thread-ids`, with an 8 MiB byte
-limit, bounded record counts and identity/size/timestamp revalidation. A direct
-assignment wins; a verified subworker inherits its nearest explicitly assigned
-ancestor. Explicit projectless markers alone supply Non-project tasks. Missing,
+A protected read of `.codex-global-state.sqlite` (version 1, global settings)
+selects only `local-projects`, `thread-project-assignments`,
+`projectless-thread-ids` and `thread-project-membership-host-ids` with an
+aggregate 8 MiB limit and bounded record counts. Only absence of both the
+database and its sidecars permits legacy `.codex-global-state.json` fallback.
+An unsafe, unreadable or incompatible database leaves metadata incomplete.
+Direct membership wins. Verified subworkers use the nearest explicit ancestor.
+Explicit projectless markers alone supply Non-project tasks. Missing,
 conflicting, unsupported or dangling membership stays Unassigned. Non-Git
 projects retain their Codex identity. Git may supply worktree labels and handles,
 but cannot override ownership. These are current assignments, not reconstructed
@@ -566,7 +574,15 @@ to group subworkers into primary-thread families. Cycles and unresolved ancestry
 remain separate; names and title policy are independent of this grouping.
 The indexed work view locates bounded session headers through retained local
 source paths and verifies collaboration parents there. This relation path never
-opens Codex's live SQLite database or WAL/SHM files. Other display/ancestry callers
+opens Codex's live SQLite database or WAL/SHM files.
+A separate guarded `state_5.sqlite` lookup checks only candidate user forks
+against `attached_thread_parent_id`, terminal user parent status and equality
+of nonempty creator account and user fields. No creator value is returned.
+Side chats keep independent thread rows and can inherit a parent classification
+within one unambiguous report scope. No account is inferred. Live display may
+include a boolean Sidechat marker. The public `ssh-remote` group survives
+anonymous snapshot restoration without exposing a host, path or remote ID.
+Other display/ancestry callers
 retain their separately protected thread-store reader. Both support current and
 legacy guardian classifications and compressed headers,
 without reading transcripts or titles. Missing, conflicting, inaccessible or

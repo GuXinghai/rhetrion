@@ -429,6 +429,27 @@ test("normal desktop never forwards retired upload environment variables", async
   await fixture.desktop.lifecycle.requestQuit();
 });
 
+test("companion starts with the saved billing policy, the v6 policy, or fresh defaults", async () => {
+  const legacy = { ...DESKTOP_DEFAULT_SETTINGS, schemaVersion: "usagemonitor-desktop-settings-v6" };
+  delete legacy.billingPolicy;
+  for (const [record, expected] of [
+    [null, { longContext: true, astraThird: false }],
+    [legacy, { longContext: true, astraThird: true }],
+    ...[true, false].map(astraThird => {
+      const billingPolicy = { longContext: false, astraThird };
+      return [{ ...DESKTOP_DEFAULT_SETTINGS, billingPolicy }, billingPolicy];
+    }),
+  ]) {
+    const { desktop, spawnCalls } = await launchFixture({ load: async () => record });
+    try {
+      assert.deepEqual(JSON.parse(spawnCalls[0].options.env.USAGE_MONITOR_BILLING_POLICY), expected);
+      assert.deepEqual((await desktop.settingsStore.getSettings()).billingPolicy, expected);
+    } finally {
+      await desktop.lifecycle.dispose();
+    }
+  }
+});
+
 test("runtime persists the fixed Electron appearance and updates live renderers", async () => {
   const nativeTheme = new EventEmitter();
   nativeTheme.themeSource = "system";

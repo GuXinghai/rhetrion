@@ -203,6 +203,71 @@ test('unknown model context preserves independent own completion and latency acr
   }
 });
 
+test('replay recovers explicit Astra evidence across interruption without guessing unknowns', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-astra-replay-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'source.jsonl'), missing = join(root, 'missing.jsonl');
+  const filler = lines(Array.from({ length: 64 }, () => rec(0, 'synthetic_ignored', { count: 1 })));
+  await writeFile(file, lines(namedFixture('astra', 'gpt-6.3-astra')) + filler);
+  await writeFile(missing, lines(namedFixture('missing', null)));
+  for (const [name, parser, method] of [['primary', createParser, METHOD], ['supplement', createToolFreeParser, TOOL_FREE_METHOD]]) {
+    const directory = join(root, name);
+    const current = { ...options, createParser: parser, METHOD: method, parserVersion: INFERENCE_TIMING_PARSER_VERSION };
+    // Simulate the null identity retained by v26 while preserving the actual input.
+    const previous = { ...current, parserVersion: 26, createParser: (key, saved, onTurn, settings) =>
+      parser(key, saved, row => onTurn({ ...row, model: null, effort: null }), settings) };
+    let store = await openTimingStore(directory, previous);
+    try {
+      await ingestTimingFile(store, file);
+      await ingestTimingFile(store, missing);
+      assert.deepEqual(readTimingRows(store).map(r => r.model), [null, null]);
+    } finally { store.close(); }
+    store = await openTimingStore(directory, current);
+    try {
+      await ingestTimingFile(store, file, { maxBytes: 2048 });
+      assert.deepEqual(readTimingRows(store).map(r => r.model), [null, null]);
+    } finally { store.close(); }
+    store = await openTimingStore(directory, current);
+    try {
+      await ingestTimingFile(store, file);
+      await ingestTimingFile(store, missing);
+      assert.equal((await ingestTimingFile(store, file)).unchanged, true);
+      const rows = readTimingRows(store);
+      assert.equal(rows.length, 2);
+      assert.equal(rows.filter(r => r.model === 'gpt-6.3-astra').length, 1);
+      assert.equal(rows.filter(r => r.model === null).length, 1);
+    } finally { store.close(); }
+    await assert.rejects(openTimingStore(directory, previous), /incompatible_parser_version/);
+  }
+});
+
+test('revision 28 withholds old generation speed until a complete replay and preserves TTFT', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-speed-replay-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'source.jsonl'), directory = join(root, 'timing');
+  const input = fixture();
+  Object.assign(input[3].payload, { item: { type: 'AgentMessage' },
+    started_at_ms: BASE + 990, completed_at_ms: BASE + 993 });
+  input[4].payload.usage.reasoning_output_tokens = 0;
+  input[4].payload.turn_token_usage.reasoning_output_tokens = 0;
+  await writeFile(file, lines(input));
+  const prior = { ...options, parserVersion: 27, createParser: (key, saved, emit, settings) =>
+    createParser(key, saved, row => emit({ ...row, duration: 10, sample_duration: 10 }), settings) };
+  const old = await openTimingStore(directory, prior);
+  try { await ingestTimingFile(old, file); } finally { old.close(); }
+  const current = await openTimingStore(directory, { ...options, parserVersion: INFERENCE_TIMING_PARSER_VERSION });
+  const read = () => readTimingRows(current, { currentSpeedOnly: true });
+  try {
+    assert.equal(readTimingRows(current)[0].sample_duration, 10);
+    assert.equal(read()[0].sample_duration, null);
+    assert.equal(read()[0].ttft, 200);
+    await ingestTimingFile(current, file);
+    assert.equal((await ingestTimingFile(current, file)).unchanged, true);
+    assert.deepEqual(read().map(r => [r.sample_duration, r.sample_tokens, r.ttft]), [[800, 100, 200]]);
+  } finally { current.close(); }
+  await assert.rejects(openTimingStore(directory, prior), /incompatible_parser_version/);
+});
+
 test('continued exact duplicate evidence survives replacement of either source and restart', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'timing-duplicate-replacement-')));
   t.after(() => rm(root, { recursive: true, force: true }));

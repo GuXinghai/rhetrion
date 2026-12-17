@@ -20,9 +20,10 @@ import {
 import { projectRecordedTokenComponents } from "./reporting/index.js";
 import {
   APP_OFFICIAL_PRICE_CARDS,
-  priceCodexUsageEvent,
   speedModeModelFamilyKey,
 } from "@app-usagemonitor/accounting";
+
+import { priceLocalUsageEvent } from "./local-api-billing.js";
 
 // Shared accounting pricing; exact scaled evidence has one private owner.
 
@@ -98,7 +99,7 @@ function createAccountingPricer({ apiServiceTier = "standard" } = {}) {
   const priceObservedComponents = (event, components) => {
     // Published Ultrafast pricing can change within a UTC day.
     if (apiServiceTier === "ultrafast") {
-      return priceCodexUsageEvent({ ...event, components }, {
+      return priceLocalUsageEvent({ ...event, components }, {
         apiServiceTier, priceEpochBasis: "event_time",
       });
     }
@@ -109,7 +110,7 @@ function createAccountingPricer({ apiServiceTier = "standard" } = {}) {
       || event.componentAvailability?.[name] === false
       || (name.startsWith("input_") && !Number.isSafeInteger(components[name]))
     ))) {
-      return priceCodexUsageEvent({ ...event, components }, {
+      return priceLocalUsageEvent({ ...event, components }, {
         apiServiceTier, priceEpochBasis: "event_time",
       });
     }
@@ -133,7 +134,7 @@ function createAccountingPricer({ apiServiceTier = "standard" } = {}) {
     }
     const contextFloor = contextFloors.get(event.model);
     if (contextFloor === null) {
-      return priceCodexUsageEvent({ ...event, components }, {
+      return priceLocalUsageEvent({ ...event, components }, {
         apiServiceTier, priceEpochBasis: "event_time",
       });
     }
@@ -143,7 +144,7 @@ function createAccountingPricer({ apiServiceTier = "standard" } = {}) {
     const reportedTotal = suppliedTotal === undefined || suppliedTotal === null
       ? null : Number(suppliedTotal);
     if (reportedTotal !== null && (!Number.isSafeInteger(reportedTotal) || reportedTotal < 0)) {
-      return priceCodexUsageEvent({ ...event, components }, {
+      return priceLocalUsageEvent({ ...event, components }, {
         apiServiceTier, priceEpochBasis: "event_time",
       });
     }
@@ -165,7 +166,7 @@ function createAccountingPricer({ apiServiceTier = "standard" } = {}) {
         COMPONENT_KEYS.filter(name => name !== "output_combined_tokens")
           .map((name) => [name, 1]),
       );
-      const template = priceCodexUsageEvent({
+      const template = priceLocalUsageEvent({
         ...event,
         totalInputContextTokens:
           contextBand === "long" ? contextFloor : 0,
@@ -205,7 +206,7 @@ function createAccountingPricer({ apiServiceTier = "standard" } = {}) {
       plans.set(key, plan);
     }
     if (plan === null) {
-      return priceCodexUsageEvent({
+      return priceLocalUsageEvent({
         ...event,
         components,
       }, {
@@ -222,7 +223,7 @@ function createAccountingPricer({ apiServiceTier = "standard" } = {}) {
       if (!Number.isSafeInteger(quantity) || quantity <= 0) continue;
       const template = plan.rows.get(name);
       if (!template || typeof template.unitPriceUsd !== "string") {
-        return priceCodexUsageEvent({
+        return priceLocalUsageEvent({
           ...event,
           components,
         }, {
@@ -238,7 +239,7 @@ function createAccountingPricer({ apiServiceTier = "standard" } = {}) {
           || !Number.isSafeInteger(
             totalUsdScaled + costUsdScaled,
           )) {
-        return priceCodexUsageEvent({
+        return priceLocalUsageEvent({
           ...event,
           components,
         }, {

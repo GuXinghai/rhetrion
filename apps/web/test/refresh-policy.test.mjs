@@ -143,9 +143,9 @@ function refreshHarness({
       return buttons.get(selector);
     },
     localClient: {
-      async refresh() {
-        calls.push("overview");
-        routes.push("/api/local/refresh/overview");
+      async refresh({ quotaOnly = false } = {}) {
+        calls.push(quotaOnly ? "quick" : "overview");
+        routes.push(quotaOnly ? "/api/local/refresh/quick" : "/api/local/refresh/overview");
         if (rejection) throw rejection;
       },
       async recalculateDetailedAccounting() {
@@ -660,6 +660,42 @@ test("refresh events preserve counted indexing and count-free accounting phases"
   assert.equal(accounting.description, `Preparing usage statistics · ${accounting.slots[2]}`);
   assert.deepEqual(harness.calls, ["detailed", "status", "status", "status", "reload"]);
   assert.deepEqual(harness.notices, []);
+});
+
+test("quota retry submits only a quick refresh", async () => {
+  const harness = refreshHarness();
+  await harness.context.requestRefresh({ quotaOnly: true });
+  assert.deepEqual(harness.routes, ["/api/local/refresh/quick"]);
+});
+
+test("quota retry appears on third failed read and clears on recovery", () => {
+  const harness = refreshHarness();
+  const fail = consecutiveFailures => ({
+    mode: "quick", refreshId: String(consecutiveFailures), status: "degraded",
+    failedStep: "collector", failureCode: "request_timeout", errors: ["request_timeout"],
+    quota: { consecutiveFailures, errorCode: "request_timeout" },
+    result: { quotaRefresh: { attempted: true, recordWritten: false, errorCode: "request_timeout" } },
+  });
+  for (const n of [1, 1, 2]) harness.context.publishRefreshResultNotice(fail(n));
+  assert.equal(harness.notices.length, 0);
+  harness.context.publishRefreshResultNotice(fail(3));
+  assert.equal(harness.notices.at(-1).retryQuota, true);
+  assert.equal(harness.notices.at(-1).titleKey, "refresh.quota.failureTitle");
+  assert.deepEqual([...harness.notices.at(-1).errors], ["request_timeout"]);
+  harness.context.publishRefreshResultNotice({ mode: "quick", refreshId: "ok", status: "succeeded",
+    result: { quotaRefresh: { attempted: true, recordWritten: true } } });
+  assert.equal(harness.context.refreshResultNotice, null);
+  const combined = n => ({ ...fail(n), mode: "overview", refreshId: "both-" + n,
+    failedStep: "unified_index", failureCode: "codex_rollout_source_changed",
+    errors: ["codex_rollout_source_changed", "request_timeout"] });
+  harness.context.publishRefreshResultNotice(combined(1));
+  assert.deepEqual([...harness.notices.at(-1).errors], ["codex_rollout_source_changed"]);
+  harness.context.publishRefreshResultNotice(combined(3));
+  assert.equal(harness.notices.at(-1).retryQuota, true);
+  harness.context.publishRefreshResultNotice({ mode: "quick", refreshId: "retry-ok", status: "succeeded",
+    result: { quotaRefresh: { attempted: true, recordWritten: true } } });
+  assert.equal(harness.notices.at(-1).titleKey, "refresh.usageFailureTitle");
+  assert.deepEqual([...harness.notices.at(-1).errors], ["codex_rollout_source_changed"]);
 });
 
 test("quota refresh failures and no-new observations remain explicit over stale observation ticks", () => {

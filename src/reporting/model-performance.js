@@ -1,19 +1,9 @@
+import { CODEX_PERFORMANCE_MODEL_IDS } from '@app-usagemonitor/codex-catalog';
 // Pure, bounded projections of diagnostic timing. No accounting totals.
 const DAY = 86_400_000;
 const MAX_MEASUREMENT = 1_000_000_000; // Upper bound of the timing snapshot in display units.
 const SPEED_MODES = ['standard', 'fast', 'ultrafast'];
-const LABELS = new Map([
-  ['gpt-6.2-astra', 'GPT-6.2 Astra'],
-  ['gpt-6.2-sol', 'GPT-6.2 Sol'],
-  ['gpt-6.1-sol', 'GPT-6.1 Sol'],
-  ['gpt-6.1-terra', 'GPT-6.1 Terra'],
-  ['gpt-6-luna', 'GPT-6 Luna'], ['gpt-6-sol', 'GPT-6 Sol'],
-  ['gpt-5.6-luna', 'Luna'], ['gpt-5.6-terra', 'Terra'],
-  ['gpt-6-astra', 'Astra'], ['gpt-5.6-sol', 'Sol'],
-  ['gpt-5.5', 'GPT-5.5'], ['gpt-5.4', 'GPT-5.4'],
-  ['gpt-5.4-mini', 'GPT-5.4 mini'], ['gpt-5.3-codex', 'GPT-5.3 Codex'],
-  ['gpt-5.3-codex-spark', 'Spark'], ['gpt-5.2-codex', 'GPT-5.2 Codex'], ['gpt-5.2', 'GPT-5.2'],
-]);
+
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const positive = n => count(n) && n > 0;
 function tokensPerSecond(tokens, milliseconds) {
@@ -56,7 +46,7 @@ export function modelPerformanceProjection(rows, { period = 'all', speedMode = '
   if (!['1', '7', '30', 'all'].includes(period) || !SPEED_MODES.includes(speedMode) || !count(now) || !Array.isArray(rows) || rows.length > 100000
       || !progress(historyProgress) || typeof rolling !== 'boolean')
     throw new Error('invalid_timing_projection');
-  const known = rows.filter(r => r && LABELS.has(r.model) && count(r.at) && r.at <= now);
+  const known = rows.filter(r => r && CODEX_PERFORMANCE_MODEL_IDS.includes(r.model) && count(r.at) && r.at <= now);
   const selected = known.filter(r => r.speed_mode === speedMode);
   const windowStart = modelPerformanceWindowStart(period, now, rolling);
   const excludedUnknownTurns = known.filter(r => !SPEED_MODES.includes(r.speed_mode)
@@ -71,31 +61,34 @@ export function modelPerformanceProjection(rows, { period = 'all', speedMode = '
   const groups = new Map();
   for (const r of selected) {
     if (r.at < start) continue;
-    if (!groups.has(r.model)) groups.set(r.model, { id: r.model, label: LABELS.get(r.model),
-      turns: 0, speedTurns: 0, ttftTurns: 0, timedResponses: 0, toolFreeTurns: 0,
+    if (!groups.has(r.model)) groups.set(r.model, { id: r.model,
+      turns: 0, speedTurns: 0, ttftTurns: 0, timedResponses: 0, observedResponses: 0, toolFreeTurns: 0,
       speed: new Map(), latency: new Map(), toolFree: new Map() });
     const m = groups.get(r.model), at = Math.floor((r.at - anchor) / size) * size + anchor;
     m.turns++;
+    const observed = count(r.sample_total_responses) && r.sample_total_responses <= 512
+      ? r.sample_total_responses : 0;
+    m.observedResponses += observed;
     const responseRate = ['receipt', 'legacy'].includes(r.sample_method) && positive(r.sample_responses)
-      && count(r.sample_total_responses) && r.sample_responses <= r.sample_total_responses
+      && r.sample_responses <= observed
       ? tokensPerSecond(r.sample_tokens, r.sample_duration) : null;
-    // Each turn contributes one qualified speed. Full-turn timing can cover
-    // a turn whose response timing cannot be published.
-    const speed = responseRate ?? tokensPerSecond(r.tool_free_tokens, r.tool_free_duration);
-    if (speed !== null) {
+    // A whole turn includes waiting. Keep that estimate in its own population.
+    if (responseRate !== null) {
       m.speedTurns++;
-      add(m.speed, at, speed);
-      if (responseRate !== null) m.timedResponses += r.sample_responses;
-      else { m.toolFreeTurns++; add(m.toolFree, at, speed); }
+      add(m.speed, at, responseRate);
+      m.timedResponses += r.sample_responses;
+    } else {
+      const estimate = tokensPerSecond(r.tool_free_tokens, r.tool_free_duration);
+      if (estimate !== null) { m.toolFreeTurns++; add(m.toolFree, at, estimate); }
     }
     if (count(r.ttft) && r.ttft <= MAX_MEASUREMENT * 1000) {
       m.ttftTurns++;
       add(m.latency, at, r.ttft / 1000);
     }
   }
-  return { schemaVersion: 6, method: 5, status: 'ready', collecting: false, stale: false,
+  return { schemaVersion: 8, method: 6, status: 'ready', collecting: false, stale: false,
     updatedAt: new Date(now).toISOString(), period, speedMode, excludedUnknownTurns, interval, start, end, historyProgress,
-    models: [...LABELS.keys()].filter(id => groups.has(id)).map(id => {
+    models: CODEX_PERFORMANCE_MODEL_IDS.filter(id => groups.has(id)).map(id => {
       const { speed, latency, toolFree, ...m } = groups.get(id);
       return { ...m, speed: [{ method: 'speed', points: points(speed) }],
         ttft: points(latency), toolFree: points(toolFree) };

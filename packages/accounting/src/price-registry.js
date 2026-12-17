@@ -1,5 +1,5 @@
 // Reviewed provider price evidence shared by local and edge accounting adapters.
-export const APP_PRICE_REGISTRY_OBSERVED_AT = "2026-11-19T12:53:04Z";
+export const APP_PRICE_REGISTRY_OBSERVED_AT = "2026-12-12T00:00:00Z";
 // First official-page review. This is the review boundary, not a lower bound
 // on the reviewed model rates: recognized OpenAI/Codex events before this date
 // remain priceable unless a card has an explicit vendor-effective boundary.
@@ -8,7 +8,7 @@ export const OPENAI_PRICE_EVIDENCE_START_DATE = OPENAI_FIRST_OBSERVED_DATE;
 const PER_MILLION = "1000000";
 const GPT62_ULTRAFAST_LIST_PRICE_START = Date.parse("2027-03-01T08:00:00Z");
 export const APP_INTRADAY_PRICE_CHANGE_TIMES_MS = Object.freeze([GPT62_ULTRAFAST_LIST_PRICE_START]);
-export const APP_PRICE_REGISTRY_VERSION = "app-official-api-prices-v0.13";
+export const APP_PRICE_REGISTRY_VERSION = "app-official-api-prices-v0.15";
 
 export const OFFICIAL_PRICE_SOURCE_URLS = Object.freeze({
   openai: "https://developers.openai.com/api/docs/pricing",
@@ -109,12 +109,23 @@ const SOURCE_DEFINITIONS = Object.freeze({
     provider: "openai",
     name: "openai-official-gpt62-api-pricing",
     url: OFFICIAL_PRICE_SOURCE_URLS.openai,
-    observedAt: APP_PRICE_REGISTRY_OBSERVED_AT,
+    observedAt: "2026-11-19T12:53:04Z",
     evidenceVersion: "openai-gpt62-api-pricing-reviewed-2026-11-19",
     evidenceUrls: Object.freeze([
       OFFICIAL_PRICE_SOURCE_URLS.openai,
       "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
       "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+    ]),
+  }),
+  openaiGpt63: Object.freeze({
+    provider: "openai",
+    name: "openai-official-gpt63-api-pricing",
+    url: "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+    observedAt: "2026-12-12T00:00:00Z",
+    evidenceVersion: "openai-gpt63-api-pricing-reviewed-2026-12-12",
+    evidenceUrls: Object.freeze([
+      OFFICIAL_PRICE_SOURCE_URLS.openai,
+      "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
     ]),
   }),
 });
@@ -405,6 +416,12 @@ const OPENAI_ROWS = Object.freeze([
   ["gpt-5-codex", "standard", "1.25", "0.125", null, "10"],
 ]);
 
+// Only the two Standard context bands were reviewed on 2026-12-12.
+const OPENAI_GPT63_ROWS = [
+  ["gpt-6.3-astra", "standard", "8", "0.4", "10", "40", "short"],
+  ["gpt-6.3-astra", "standard", "16", "0.8", "20", "60", "long"],
+];
+
 const OPENAI_TOOL_ROWS = Object.freeze([
   ["web_search_units", "10", "search", "1000"],
   ["file_search_units", "2.5", "call", "1000"],
@@ -418,6 +435,7 @@ export const NORMALIZED_PRICE_EVIDENCE_ROWS = deepFreeze({
   openaiCodexMax: [OPENAI_CODEX_MAX_ROWS],
   openaiTerra61: [OPENAI_TERRA61_ROWS],
   openaiGpt62: [OPENAI_GPT62_ROWS],
+  openaiGpt63: [OPENAI_GPT63_ROWS],
 });
 
 // These hashes are generated from the normalized reviewed rows during an
@@ -431,6 +449,7 @@ const EVIDENCE_HASHES = Object.freeze({
   openaiCodexMax: "10328a483af5fdbc38f39789a9126fc5308835dca6a1443f25d2c396143f9024",
   openaiTerra61: "678660ea125150541117ec83f93cbbb45671bec0c88a8976c7b5f28cebc815b5",
   openaiGpt62: "15da05fd4d82924a511e491c9464f1531899359dcbf368814dab4cfb8d2c91e4",
+  openaiGpt63: "b3c18335b9c3143df587d882d0f5ff81ad8ce3fcc585fd4f917021b505627b86",
 });
 
 function component(usageComponent, amount, conditions) {
@@ -565,7 +584,7 @@ export function gpt62UltrafastPriceDate(model, tier, instant, priceCards = null)
 }
 
 function hasStrictAbove272KBoundary(model) {
-  return model === "gpt-6-astra" || model === "gpt-6-sol" || model === "gpt-6-luna"
+  return model === "gpt-6.3-astra" || model === "gpt-6-astra" || model === "gpt-6-sol" || model === "gpt-6-luna"
     || model === "gpt-6.1-sol" || model === "gpt-6.1-terra" || isGpt62(model);
 }
 
@@ -575,8 +594,9 @@ function openAiCard([model, tier, input, cacheRead, cacheWrite, output, contextB
   const isSol61 = model === "gpt-6.1-sol";
   const isTerra61 = model === "gpt-6.1-terra";
   const is62 = isGpt62(model);
+  const is63 = model === "gpt-6.3-astra";
   const strictAbove272K = hasStrictAbove272KBoundary(model);
-  const sourceKey = is62 ? "openaiGpt62" : isTerra61 ? "openaiTerra61" : model === "gpt-5.1-codex-max" ? "openaiCodexMax"
+  const sourceKey = is63 ? "openaiGpt63" : is62 ? "openaiGpt62" : isTerra61 ? "openaiTerra61" : model === "gpt-5.1-codex-max" ? "openaiCodexMax"
     : isSol61 || (isAstra && tier === "ultrafast")
     ? "openaiSol61Ultrafast"
     : isAstra ? "openaiAstra" : isSolLuna ? "openaiSolLuna" : "openai";
@@ -620,7 +640,9 @@ function openAiCard([model, tier, input, cacheRead, cacheWrite, output, contextB
         ),
       } : {}),
       ...(contextBand ? {
-        coverage_note: is62
+        coverage_note: is63
+          ? "GPT-6.3 Astra Standard short-context prices apply through 272,000 total request input tokens. Above 272,000, long prices apply to the entire request."
+          : is62
           ? "GPT-6.2 short-context prices apply through 272,000 total request input tokens; above 272,000, long prices apply to the entire request."
           : isAstra
           ? "Astra short-context prices apply through 272,000 total request input tokens; above 272,000, long prices apply to the entire request."
@@ -670,6 +692,7 @@ export const OPENAI_OFFICIAL_PRICE_CARDS = deepFreeze([
   ...OPENAI_CODEX_MAX_ROWS,
   ...OPENAI_TERRA61_ROWS,
   ...OPENAI_GPT62_ROWS,
+  ...OPENAI_GPT63_ROWS,
 ].map(openAiCard));
 export const PROVIDER_TOOL_PRICE_CARDS = deepFreeze([
   providerToolCard("openai", "openai-provider-tools", OPENAI_TOOL_ROWS),
@@ -680,7 +703,7 @@ export const APP_OFFICIAL_PRICE_CARDS = deepFreeze([
 ]);
 
 export const APP_PRICE_REGISTRY_SHA256 =
-  "6169141f3235887bcbb406f49e545a6ec8394d2d17e6a21d6828a3ca5a659930";
+  "557d1de5a4c4fdf09d2655bbe48d367ade73ad514f85f1ad8f149f0b002f1f2a";
 
 export const APP_PRICE_REGISTRY_MANIFEST = deepFreeze({
   version: APP_PRICE_REGISTRY_VERSION,
@@ -688,6 +711,7 @@ export const APP_PRICE_REGISTRY_MANIFEST = deepFreeze({
   observedAt: APP_PRICE_REGISTRY_OBSERVED_AT,
   priceBasis: "official_api_price_not_subscription_allowance",
   historicalDefault: "event_time_when_official_effective_window_matches",
+  temporaryAdjustments: [],
   sources: Object.entries(SOURCE_DEFINITIONS).map(([sourceKey, definition]) => ({
     provider: definition.provider,
     url: definition.url,

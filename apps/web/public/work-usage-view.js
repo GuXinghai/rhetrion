@@ -169,6 +169,7 @@ export function validateWorkUsageResponse(value) {
       typeof decoration !== "object" ||
       Array.isArray(decoration) ||
       (decoration.name != null && !shortText(decoration.name, 1000)) ||
+      (decoration.sideChat !== undefined && typeof decoration.sideChat !== "boolean") ||
       (decoration.thread != null &&
         !validThreadDecoration(decoration.thread, decoration.codexUrl)) ||
       (decoration.shortId != null && !shortText(decoration.shortId)) ||
@@ -1235,16 +1236,19 @@ export function mountWorkUsageView(options = {}) {
   }
   function label(row, report = response) {
     const display = report?.display[row.id];
-    if (report?.namesAvailable === false && !["unassigned", "non-project"].includes(row.id))
+    if (report?.namesAvailable === false && !["unassigned", "non-project", "ssh-remote"].includes(row.id))
       return tr(row.kind === "project" ? "savedProject" : row.kind === "worktree" ? "savedWorktree" : "savedThread", {
         number: report.offset + report.rows.indexOf(row) + 1,
       });
     if (row.unlinkedAutoReview) return `${tr("unlinkedAutoReview")} · ${display?.shortId ?? row.id.slice(-10)}`;
-    return row.id === "unassigned"
+    const name = row.id === "unassigned"
       ? tr("unassigned")
       : row.id === "non-project" ? tr("nonProject")
+      : row.kind === "project" && row.id === "ssh-remote" ? tr("sshRemote")
       : (display?.name ??
           `${tr(row.kind === "project" ? "projects" : row.kind === "worktree" ? "worktrees" : "threads")} · ${display?.shortId ?? row.id.slice(-10)}`);
+    return (options.compact || options.detailTitle) && row.kind === "thread" && display?.sideChat
+      ? `${tr("sideChat")} · ${name}` : name;
   }
   const quantity = (n) => (n === null ? "—" : formatNumber(n));
   const resultCount = (count, grouping) => tr(
@@ -1674,6 +1678,8 @@ export function mountWorkUsageView(options = {}) {
         control.tabIndex = -1;
       } else control = button(name, () => descend(row), "work-usage-row-link");
       if (!identity.contains(control)) identity.append(control);
+      if (row.kind === "thread" && display?.sideChat)
+        identity.append(el("small", "muted work-usage-family-count", tr("sideChat")));
       const lastActive =
         row.lastAt === null
           ? "—"

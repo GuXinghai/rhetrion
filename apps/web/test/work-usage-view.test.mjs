@@ -1140,6 +1140,26 @@ test("available period reports warm from one live anchor and switch through cach
 });
 
 
+test("SSH stays localized on restore and Sidechat labels decorate only the attached thread", async () => {
+  const projects = structuredClone(PROJECT_ROWS_RESPONSE);
+  projects.rows[0].id = "ssh-remote";
+  Object.assign(projects, { namesAvailable: false, retained: true, refreshing: false, display: {}, scopes: [] });
+  const children = structuredClone(THREAD_A_RESPONSE);
+  children.display["thread-a"].sideChat = true;
+  const malformed = structuredClone(children);
+  malformed.display["thread-a"].sideChat = "yes";
+  assertInvalid(malformed, "invalid Sidechat marker");
+  for (const [response, expected] of [[projects, "SSH remote tasks"], [children, "Side chat"]]) {
+    assert.equal(validateWorkUsageResponse(response), response);
+    const { root, windowRef } = mountedRoot();
+    const view = mountWorkUsageView({ root, windowRef, t: mountedTranslator,
+      fetchRef: async () => httpResponse(response) });
+    await settleMountedView();
+    assert.equal(root.textContent.split(expected).length - 1, 1);
+    view.destroy();
+  }
+});
+
 test("assumptions stay distinct from missing data and the non-project bucket is localized", async () => {
   const response = structuredClone(PROJECT_ROWS_RESPONSE);
   response.rows[0].id = "non-project";
@@ -1186,6 +1206,20 @@ test("coverage notices only show below 95 percent without repeated partial label
         assert.doesNotMatch(root.textContent, /Partial data/u);
       } finally { view.destroy(); }
     });
+  }
+});
+
+test("compact usage and project details identify Sidechats without relabeling siblings", async t => {
+  const response = structuredClone(THREAD_A_RESPONSE);
+  response.display["thread-a"].sideChat = true;
+  for (const options of [{ compact: true }, { detailTitle: "Project A" }]) {
+    const mounted = mountedLeaseRoot();
+    const view = mountWorkUsageView({ ...mounted, ...options, initialQuery: { grouping: "thread" },
+      t: mountedTranslator, fetchRef: async () => httpResponse(response) });
+    t.after(() => view.destroy());
+    await settleMountedView();
+    assert.deepEqual([...mounted.root.querySelectorAll(".work-usage-rank-name")].map(n => n.textContent),
+      ["Side chat · Thread A", "Thread B"]);
   }
 });
 
@@ -1810,7 +1844,7 @@ test("single-page reports show a result count and keep the share explanation at 
   try {
     await settleMountedView();
     const pagination = findMounted(root, node => node.classList.contains("table-pagination"))[0];
-    assert.equal(pagination.textContent.includes("2 projects"), true);
+    assert.equal(pagination.textContent.includes("2 groups"), true);
     assert.ok(findMounted(pagination, node => node.tagName === "BUTTON").every(node => node.hidden));
     assert.deepEqual(labels.map(item => item.accessibleLabel), ["Token share", "Value share"]);
     assert.ok(labels.every(item => item.explanation === mountedTranslator("workUsage.shareNote")));

@@ -1,3 +1,4 @@
+import { CODEX_PERFORMANCE_MODEL_IDS } from '@app-usagemonitor/codex-catalog';
 import { createHash } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
 import { createValidatedSnapshotStore } from '../../src/platform/index.js';
@@ -38,17 +39,6 @@ export const MODEL_PERFORMANCE_SPEED_MODES = Object.freeze(['standard', 'fast', 
 export const MODEL_PERFORMANCE_MAX_WINDOWS = MODEL_PERFORMANCE_PERIODS.length * MODEL_PERFORMANCE_SPEED_MODES.length;
 export const modelPerformanceSnapshotKey = (period, speedMode) => `${period}:${speedMode}`;
 const DAY = 86_400_000;
-const MODEL_NAMES = Object.freeze({
-  'gpt-6.2-astra': 'GPT-6.2 Astra',
-  'gpt-6.2-sol': 'GPT-6.2 Sol',
-  'gpt-6.1-sol': 'GPT-6.1 Sol',
-  'gpt-6.1-terra': 'GPT-6.1 Terra',
-  'gpt-6-luna': 'GPT-6 Luna', 'gpt-6-sol': 'GPT-6 Sol',
-  'gpt-5.6-luna': 'Luna', 'gpt-5.6-terra': 'Terra', 'gpt-5.6-sol': 'Sol',
-  'gpt-6-astra': 'Astra', 'gpt-5.5': 'GPT-5.5', 'gpt-5.4': 'GPT-5.4',
-  'gpt-5.4-mini': 'GPT-5.4 mini', 'gpt-5.3-codex-spark': 'Spark',
-  'gpt-5.3-codex': 'GPT-5.3 Codex', 'gpt-5.2-codex': 'GPT-5.2 Codex', 'gpt-5.2': 'GPT-5.2',
-});
 const count = value => Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000_000;
 const timestamp = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 const exact = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -59,7 +49,7 @@ const exact = (value, keys) => value !== null && typeof value === 'object' && !A
 export function isModelPerformanceSnapshot(value) {
   if (!exact(value, ['schemaVersion', 'method', 'status', 'collecting', 'stale', 'updatedAt',
     'period', 'speedMode', 'excludedUnknownTurns', 'interval', 'start', 'end', 'historyProgress', 'models'])
-      || value.schemaVersion !== 6 || value.method !== 5 || value.status !== 'ready'
+      || value.schemaVersion !== 8 || value.method !== 6 || value.status !== 'ready'
       || typeof value.collecting !== 'boolean' || typeof value.stale !== 'boolean'
       || !MODEL_PERFORMANCE_SPEED_MODES.includes(value.speedMode) || !count(value.excludedUnknownTurns)
       || !MODEL_PERFORMANCE_PERIODS.includes(value.period) || !['day', 'week'].includes(value.interval)
@@ -70,7 +60,7 @@ export function isModelPerformanceSnapshot(value) {
       || !(value.historyProgress === null || exact(value.historyProgress, ['checked', 'total'])
         && count(value.historyProgress.checked) && count(value.historyProgress.total)
         && value.historyProgress.checked <= value.historyProgress.total)
-      || !Array.isArray(value.models) || value.models.length > Object.keys(MODEL_NAMES).length) return false;
+      || !Array.isArray(value.models) || value.models.length > CODEX_PERFORMANCE_MODEL_IDS.length) return false;
   const step = value.interval === 'week' ? 7 * DAY : DAY;
   const validPoints = (points, maximum) => {
     if (!Array.isArray(points) || points.length > 2048) return false;
@@ -91,13 +81,14 @@ export function isModelPerformanceSnapshot(value) {
   };
   const seen = new Set();
   for (const model of value.models) {
-    if (!exact(model, ['id', 'label', 'turns', 'speedTurns', 'ttftTurns', 'timedResponses', 'speed', 'ttft',
+    if (!exact(model, ['id', 'turns', 'speedTurns', 'ttftTurns', 'timedResponses', 'observedResponses', 'speed', 'ttft',
       'toolFreeTurns', 'toolFree'])
-        || !Object.hasOwn(MODEL_NAMES, model.id) || model.label !== MODEL_NAMES[model.id] || seen.has(model.id)
-        || ![model.turns, model.speedTurns, model.ttftTurns, model.timedResponses, model.toolFreeTurns].every(count)
-        || model.speedTurns > model.turns || model.ttftTurns > model.turns || model.toolFreeTurns > model.speedTurns
-        || model.timedResponses < model.speedTurns - model.toolFreeTurns
-        || model.speedTurns === model.toolFreeTurns && model.timedResponses !== 0
+        || !CODEX_PERFORMANCE_MODEL_IDS.includes(model.id) || seen.has(model.id)
+        || ![model.turns, model.speedTurns, model.ttftTurns, model.observedResponses, model.timedResponses, model.toolFreeTurns].every(count)
+        || model.speedTurns > model.turns || model.ttftTurns > model.turns
+        || model.speedTurns + model.toolFreeTurns > model.turns
+        || model.observedResponses > model.turns * 512 || model.timedResponses > model.observedResponses
+        || model.timedResponses < model.speedTurns || model.timedResponses > model.speedTurns * 512
         || !Array.isArray(model.speed) || model.speed.length > 1 || !validPoints(model.ttft, model.ttftTurns)
         || !validPoints(model.toolFree, model.toolFreeTurns)) return false;
     seen.add(model.id);
@@ -105,9 +96,7 @@ export function isModelPerformanceSnapshot(value) {
       if (!exact(series, ['method', 'points']) || series.method !== 'speed'
           || !validPoints(series.points, model.speedTurns)) return false;
     }
-    const speedBins = new Map(model.speed.flatMap(series => series.points).map(point => [point.at, point.n]));
-    if (model.speed.length === 0 && model.speedTurns !== 0
-        || model.toolFree.some(point => point.n > (speedBins.get(point.at) ?? 0))) return false;
+    if (model.speed.length === 0 && model.speedTurns !== 0) return false;
   }
   return true;
 }
@@ -147,16 +136,14 @@ export function createModelPerformanceSnapshotStore({ directory, codexHome, now 
   if (typeof directory !== 'string' || !isAbsolute(directory)
       || typeof codexHome !== 'string' || !isAbsolute(codexHome)) return null;
   const source = modelPerformanceSourceScope(codexHome);
-  let scopeMismatch = false, readDiagnosed = false;
-  const createStore = snapshotFile => createValidatedSnapshotStore({
-    snapshotFile,
-    // Earlier receipts lack arithmetic means (and may combine speed modes).
-    // Rebuild from retained turn evidence; never infer means from percentiles.
-    schemaVersion: 'local-model-performance-snapshot-v6',
+  let scopeMismatch = false;
+  // Rebuild from retained timing evidence. Older writers keep their own files.
+  const store = createValidatedSnapshotStore({
+    snapshotFile: join(directory, `model-performance-snapshot-v8-${source}.json`),
+    schemaVersion: 'local-model-performance-snapshot-v8',
     maximumBytes: 4 * 1024 * 1024,
     now,
     onReadDiagnostic: code => {
-      readDiagnosed = true;
       onDiagnostic(scopeMismatch && code === 'snapshot_invalid'
         ? 'timing_snapshot_scope_mismatch' : `timing_${code}`);
     },
@@ -171,17 +158,10 @@ export function createModelPerformanceSnapshotStore({ directory, codexHome, now 
         && entries.filter(entry => entry.key !== modelPerformanceSnapshotKey(entry.snapshot.period, entry.snapshot.speedMode)).length <= MODEL_PERFORMANCE_MAX_WINDOWS;
     },
   });
-  // Separate cache generations so an older running app cannot overwrite v6.
-  // Keep prior receipts and the underlying timing databases untouched.
-  const store = createStore(join(directory, `model-performance-snapshot-v6-${source}.json`));
-  const legacy = createStore(join(directory, 'model-performance-snapshot.json'));
   return {
     async read() {
-      scopeMismatch = false; readDiagnosed = false;
-      // Do not fall back around corruption or an unreadable current receipt.
-      // Only an absent source-specific file may consult the preserved legacy one.
-      let receipt = await store.read();
-      if (!receipt && !readDiagnosed) receipt = await legacy.read();
+      scopeMismatch = false;
+      const receipt = await store.read();
       return receipt ? { values: receipt.snapshot.values, savedAt: receipt.savedAt } : null;
     },
     write(values) { return store.write({ source, values }); },

@@ -549,6 +549,11 @@ export function priceUsageEvent(event, { priceCards = [], pricingContext = {} } 
   const unpricedPositiveCount = components.filter((component) => component.pricingStatus === "unpriced" && positive(component.quantity)).length;
   const unavailableCount = components.filter((component) => component.pricingStatus === "unavailable").length;
   const selectedPriceCardIds = [...new Set(ledger.components.map((component) => component.price_card_id).filter(Boolean))].sort();
+  if (priceCards.some(card => selectedPriceCardIds.includes(card.id)
+      && card.metadata?.temporary_price_adjustment)) {
+    informationalWarnings.push(warning("temporary_price_estimate",
+      "Temporary user-requested valuation: official Standard token prices divided by three; not an official billed rate."));
+  }
   const runcostCoverageWarnings = ledger.warnings.filter((item) => RUNCOST_COVERAGE_WARNING_CODES.has(item.code));
   const runcostInformationalWarnings = ledger.warnings.filter((item) => !RUNCOST_COVERAGE_WARNING_CODES.has(item.code));
   return {

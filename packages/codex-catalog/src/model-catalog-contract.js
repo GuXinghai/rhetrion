@@ -13,7 +13,7 @@ const REVIEWED_MODEL_ENTRY_KEYS = Object.freeze(
 );
 const REVIEWED_MODEL_PROVIDERS = Object.freeze(["openai_codex"]);
 const REVIEWED_ALLOWANCE_TRACKS = Object.freeze(["primary", "spark"]);
-const REVIEWED_PRICING_STATUSES = Object.freeze(["published", "assumed_alias", "unpriced"]);
+const REVIEWED_PRICING_STATUSES = Object.freeze(["published", "assumed_alias", "provisional", "unpriced"]);
 // `reviewedModelIdentity` refuses anything longer than 80 characters, so an
 // identity past that bound could never resolve through the reviewed lookup.
 const REVIEWED_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9.-]{0,79}$/u;

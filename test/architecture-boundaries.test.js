@@ -1306,7 +1306,7 @@ test("permits every reviewed source-owner dependency row through exact public fa
         exports: "./index.js",
       }),
       "packages/codex-catalog/index.js":
-        "export const telemetry = true;",
+        "export const catalog = true;",
       "packages/codex-catalog/package.json": JSON.stringify({
         name: "@fixture/codex-catalog",
         exports: "./index.js",
@@ -1319,16 +1319,16 @@ test("permits every reviewed source-owner dependency row through exact public fa
         'import { report } from "../reporting/index.js";',
         'import { accounting } from "@fixture/accounting";',
         'import { quota } from "@fixture/quota-analysis";',
-        'import { telemetry } from "@fixture/codex-catalog";',
+        'import { catalog } from "@fixture/codex-catalog";',
         "export const application = {",
-        "  account, accounting, exported, quota, report, telemetry,",
+        "  account, accounting, catalog, exported, quota, report,",
         "};",
         "",
       ].join("\n"),
       "src/export/index.js": [
         'import { account } from "../providers/codex/account.js";',
-        'import { telemetry } from "@fixture/codex-catalog";',
-        "export const exported = { account, telemetry };",
+        'import { catalog } from "@fixture/codex-catalog";',
+        "export const exported = { account, catalog };",
         "",
       ].join("\n"),
       "src/platform/index.js": [
@@ -1337,16 +1337,17 @@ test("permits every reviewed source-owner dependency row through exact public fa
         "",
       ].join("\n"),
       "src/providers/codex/account-scope.js": [
-        'import { telemetry } from "@fixture/codex-catalog";',
-        "export const account = telemetry;",
+        'import { catalog } from "@fixture/codex-catalog";',
+        "export const account = catalog;",
         "",
       ].join("\n"),
       "src/providers/codex/account.js":
         'export { account } from "./account-scope.js";',
       "src/reporting/index.js": [
         'import { accounting } from "@fixture/accounting";',
+        'import { catalog } from "@fixture/codex-catalog";',
         'import { quota } from "@fixture/quota-analysis";',
-        "export const report = { accounting, quota };",
+        "export const report = { accounting, catalog, quota };",
         "",
       ].join("\n"),
     },
@@ -1458,6 +1459,22 @@ for (const fixture of [
         "export const account = true;",
     },
   },
+  ...[
+    "@fixture/codex-catalog/src/model-catalog.js",
+    "../../packages/codex-catalog/index.js",
+  ].map((specifier) => ({
+    category: "workspace_package_public_api",
+    label: `reporting imports that bypass the bare catalog entrypoint via ${specifier}`,
+    files: {
+      "packages/codex-catalog/package.json": JSON.stringify({
+        name: "@fixture/codex-catalog",
+        exports: "./index.js",
+      }),
+      "packages/codex-catalog/index.js": 'export * from "./src/model-catalog.js";',
+      "packages/codex-catalog/src/model-catalog.js": "export const models = [];",
+      "src/reporting/index.js": `import "${specifier}";`,
+    },
+  })),
   {
     category: "source_owner_dependency_direction",
     label: "reporting dependencies on another source owner",
@@ -1526,8 +1543,8 @@ for (const fixture of [
   {
     importer: "src/reporting/index.js",
     owner: "reporting",
-    packageDirectory: "codex-catalog",
-    packageName: "@fixture/codex-catalog",
+    packageDirectory: "identity-core",
+    packageName: "@fixture/identity-core",
   },
 ]) {
   test(`rejects an unapproved package dependency from the ${fixture.owner} owner`, async () => {

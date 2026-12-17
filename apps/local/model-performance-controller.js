@@ -43,7 +43,7 @@ export function createModelPerformanceController({ directory, codexHome,
     settled.clear(); cache.clear(); limited.clear(); revision++; savedRevision = -1;
     return true;
   }
-  const empty = (period, speedMode, status) => ({ schemaVersion: 6, method: 5, status, collecting: false, stale: false,
+  const empty = (period, speedMode, status) => ({ schemaVersion: 8, method: 6, status, collecting: false, stale: false,
     updatedAt: null, period, speedMode, excludedUnknownTurns: 0, interval: 'day', start: null, end: Date.now(), historyProgress: null, models: [] });
   function restore() {
     restoration ??= (async () => {

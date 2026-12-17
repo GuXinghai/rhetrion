@@ -92,7 +92,12 @@ export function createRefreshCoordinator({
     }, REINDEX_AUTO_CONTINUE_DELAY_MS);
   }
 
-  async function requestRefresh({ autoContinue = false, detailed = false, observeOnly = false, initialRefresh = null } = {}) {
+  function quietQuotaFailure(refresh) {
+    return refresh?.failedStep === "collector" && [1, 2].includes(refresh.quota?.consecutiveFailures)
+      && refresh.quota.errorCode === refresh.failureCode;
+  }
+
+  async function requestRefresh({ autoContinue = false, detailed = false, observeOnly = false, initialRefresh = null, quotaOnly = false } = {}) {
     if (!observeOnly && !view.canSubmit()) return;
     if (view.isBusy() || localRefreshObserverActive || localRefreshSubmissionPending) return;
     const previousGlobalState = view.context().globalState;
@@ -141,7 +146,7 @@ export function createRefreshCoordinator({
     try {
       const accepted = observeOnly ? null : await (detailed
         ? client.recalculateDetailedAccounting()
-        : client.refresh());
+        : client.refresh({ quotaOnly }));
       initialRefresh = accepted?.refresh ?? initialRefresh;
       refreshAccepted = true;
       localRefreshSubmissionPending = false;
@@ -348,7 +353,7 @@ export function createRefreshCoordinator({
         return;
       }
       if (outcome === "degraded") {
-        sidebarResultKey = "refresh.sidebar.partial";
+        sidebarResultKey = quietQuotaFailure(finalRefreshState) ? null : "refresh.sidebar.partial";
         refreshProgressClock.stop();
         refreshProgressClock = null;
         view.progress(view.translate("refresh.degradedLoading"));
@@ -521,7 +526,9 @@ export function createRefreshCoordinator({
             view.summary(refresh.status === "cancelled" ? "refresh.sidebar.cancelled" : "refresh.sidebar.failed");
             if (refresh.status === "failed") view.publishResult(refresh);
           } else {
-            view.summary(refresh.status === "degraded" ? "refresh.sidebar.partial" : "refresh.stage.complete", { success: refresh.status === "succeeded" });
+            view.summary(refresh.status === "degraded"
+              ? quietQuotaFailure(refresh) ? null : "refresh.sidebar.partial"
+              : "refresh.stage.complete", { success: refresh.status === "succeeded" });
             view.publishResult(refresh);
           }
         }

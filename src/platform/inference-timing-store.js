@@ -555,7 +555,8 @@ function timingSupplementLookup(primary, supplement, samples) {
   };
 }
 
-export function readTimingRows(store, { supplement = null, withRevision = false, day, range = null } = {}) {
+export function readTimingRows(store, { supplement = null, withRevision = false, day, range = null,
+  currentSpeedOnly = false } = {}) {
   // Bound daily sharing reads before materializing rows. The all-history
   // dashboard/export limit must not make a small day unavailable merely
   // because retained history outside that day exceeds the export ceiling.
@@ -586,12 +587,22 @@ export function readTimingRows(store, { supplement = null, withRevision = false,
     const samples = new Map(candidates.map(row => [Buffer.from(row.key).toString('hex'), row]));
     byTimingKey = timingSupplementLookup(store, supplement, samples);
   }
-  const rows = store.db.prepare(`SELECT p.key,p.conflicting,${PRIMARY_TURN_COLUMNS.map(column => `t.${column}`).join(',')}
+  const rows = store.db.prepare(`SELECT p.key,p.conflicting,s.parser_version,${PRIMARY_TURN_COLUMNS.map(column => `t.${column}`).join(',')}
     FROM turn_projection p JOIN turn t ON t.source=p.source AND t.key=COALESCE(p.observation_key,p.key)
+    JOIN source s ON s.id=t.source
     ${window ? ' WHERE p.at BETWEEN ? AND ?' : ''} ORDER BY p.at,p.key LIMIT 100001`).all(...(window ?? []));
   safe(rows.length <= 100000, 'export_limit');
-  const result = rows.map(({ key, conflicting, turn_duration, speed_mode, speed_mode_source, api_service_tier, ...row }) => {
+  const result = rows.map(({ key, conflicting, parser_version, turn_duration, speed_mode, speed_mode_source, api_service_tier, ...row }) => {
     if (conflicting) return { ...row, ...INVALID_TIMING, quality: 'conflicting_duplicate' };
+    // A staged replay retains the previous generation until publication.
+    // Never present its old speed as a measurement by the new algorithm.
+    if (currentSpeedOnly && parser_version !== store.parserVersion) {
+      row.sample_method = null;
+      row.sample_duration = null;
+      row.sample_tokens = null;
+      row.sample_reasoning = null;
+      row.sample_responses = 0;
+    }
     // Legacy v1 rows predate the performance supplement. Keep their exact
     // reporting shape; newly parsed rows carry at least the explicit unknown
     // mode/service values and therefore expose the additive nullable fields.

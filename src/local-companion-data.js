@@ -1,10 +1,11 @@
+import { localPriceManifest as APP_PRICE_REGISTRY_MANIFEST } from "./local-api-billing.js";
+export const LOCAL_PRICING_VERSION = APP_PRICE_REGISTRY_MANIFEST.version;
 import { COMPANION_ARTIFACTS as ARTIFACTS } from "./local-companion-snapshot-contract.js";
 import { createHash } from "node:crypto";
 import { createLocalRefreshTimer } from "./local-refresh-timing.js";
 import { lstat, readFile } from "node:fs/promises";
 import { validWeeklyApiIntervals, unavailableWeeklyApiIntervals } from "./weekly-api-intervals.js";
 import {
-  APP_PRICE_REGISTRY_MANIFEST,
   CODEX_SPEED_MODE_DECLARATION,
   CODEX_SPEED_MODE_OBSERVABILITY,
   DEFAULT_UNRESOLVED_SPEED_SCENARIO,
@@ -2606,7 +2607,7 @@ export async function buildLocalCompanionSnapshot({
   // machine-readable status fields; no sentence returns here.
   if (replaySafeAccounting.errorCode === "cache_price_registry_outdated") {
     warnings.push(
-      "Official API prices changed. Cached price estimates are withheld until the next local replay rebuilds them with the current registry.",
+      "API pricing settings or rates changed. Cached price estimates are withheld until the next local replay rebuilds them with the current registry.",
     );
   }
   if (replaySafeAccounting.errorCode === "cache_accounting_semantics_outdated"
@@ -2940,12 +2941,13 @@ export async function buildLocalCompanionSnapshot({
           periodId: period.id,
           periodLabel: period.label,
           reportingWindow: (() => {
-            const endAt = period.id === "history"
-              ? historyAccounting.generatedAt
-              : unifiedAvailable
-                ? new Date(nowMs).toISOString()
-                : replaySafeCache?.coveredAt?.endAt
-                  ?? (unifiedAvailable ? unified.generatedAt : null);
+            // A turn can finish after its last token event. All live reports
+            // share the snapshot clock; cached evidence keeps its own bound.
+            const endAt = unifiedAvailable
+              ? new Date(nowMs).toISOString()
+              : period.id === "history"
+                ? historyAccounting.generatedAt
+                : replaySafeCache?.coveredAt?.endAt;
             const endMs = Date.parse(endAt ?? "");
             if (!Number.isFinite(endMs)) return null;
             const days = { "24h": 1, "7d": 7, "30d": 30 }[period.id];
@@ -3573,6 +3575,34 @@ function withoutForecastHours(forecast) {
     .map(([days, rows]) => [days, (rows ?? []).map(row => ({ ...row, hours: null }))])) };
 }
 
+// Keep the analyzed balance and hours together in the snapshot. Project only
+// the response copy so repeated quick reads (including zero) never compound.
+function projectForecastBalance(overview, nowMs) {
+  const workload = overview.workload;
+  const forecast = workload?.workHoursByWindow;
+  if (!forecast?.resetAt) return;
+  if (!(Date.parse(forecast.resetAt) > nowMs)) {
+    workload.workHoursByWindow = withoutForecastHours(forecast);
+    return;
+  }
+  const weekly = overview.quota?.windows?.find(q => q.limitId === "codex" && q.durationMinutes === 10080);
+  if (!weekly) return;
+  const base = workload.allowance?.remainingPercent;
+  const remaining = weekly.remainingPercent;
+  if (![base, remaining].every(n => Number.isFinite(n) && n >= 0 && n <= 100)
+      || (base === 0 && remaining !== 0)) {
+    workload.workHoursByWindow = withoutForecastHours(forecast);
+    return;
+  }
+  if (base === remaining) return;
+  for (const rows of Object.values(forecast.windows)) {
+    for (const row of rows) {
+      const hours = Number.isFinite(row.hours) && row.hours > 0 ? row.hours * (remaining / base) : null;
+      row.hours = Number.isFinite(hours) ? hours : null;
+    }
+  }
+}
+
 function quotaPublicationComponent(overview, paceForecast) {
   return {
     quota: overview.quota,
@@ -3811,17 +3841,16 @@ export class LocalCompanionDataStore {
     const { paceOutlook: _paceOutlook, ...retainedWeekly } = snapshot.weekly ?? {};
     let workload=snapshot.overview.workload;
     const weekly=component.quota.windows?.find(q=>q.limitId==='codex'&&q.durationMinutes===10080);
-    const balanceChanged=workload?.allowance&&(component.quota.observedAt!==workload.allowance.observedAt
-      ||weekly?.remainingPercent!==workload.allowance.remainingPercent);
-    if(balanceChanged){
+    const forecast=workload?.workHoursByWindow;
+    const incompatible=forecast?.resetAt&&(forecast.resetAt!==weekly?.resetAt
+      ||weekly?.planType!==workload.planAttribution?.estimationPlanType);
+    if(workload?.allowance&&(incompatible||weekly?.remainingPercent!==workload.allowance.remainingPercent)){
       // Historical rates remain evidence, but their remaining-hours outputs
       // were evaluated against another balance. Rebuild those with analysis.
       workload={...workload,workHours:workload.workHours?.map(row=>({...row,hours:null})),
         current:workload.current?{...workload.current,hours:null}:workload.current};
     }
-    const forecast=workload?.workHoursByWindow;
-    if(forecast?.resetAt&&(balanceChanged||forecast.resetAt!==weekly?.resetAt
-      ||weekly?.planType!==workload.planAttribution?.estimationPlanType)){
+    if(incompatible){
       workload={...workload,workHoursByWindow:withoutForecastHours(forecast)};
     }
     return {
@@ -3843,6 +3872,7 @@ export class LocalCompanionDataStore {
     }
     const persistedAt = Date.parse(retained?.savedAt ?? "");
     if (!retained || !Number.isFinite(persistedAt)
+        || retained.snapshot?.overview?.pricing?.registryVersion !== LOCAL_PRICING_VERSION
         || !isAuthoritativeDashboardSnapshot(retained.snapshot)) {
       return false;
     }
@@ -4087,10 +4117,7 @@ export class LocalCompanionDataStore {
   getOverview() {
     const snapshot = this.#required();
     const overview = structuredClone(snapshot.overview);
-    const forecast = overview.workload?.workHoursByWindow;
-    if (forecast?.resetAt && Date.parse(forecast.resetAt) <= this.#snapshotNow()) {
-      overview.workload.workHoursByWindow = withoutForecastHours(forecast);
-    }
+    projectForecastBalance(overview, this.#snapshotNow());
     return {
       schemaVersion: snapshot.schemaVersion,
       mode: snapshot.mode,

@@ -66,8 +66,12 @@ working directories. Those paths never enter exports, diagnostics, contributions
 or browser storage and never leave the machine. Source cutover does not prove an
 installed release has adopted v2. Project grouping follows explicit Codex
 assignments and verified collaboration parents, including non-Git projects.
-The bounded global-state reader projects only local-projects,
-thread-project-assignments and projectless-thread-ids. Missing or conflicting
+The bounded global-state reader uses local-projects, thread-project-assignments,
+projectless-thread-ids and thread-project-membership-host-ids from the global
+SQLite scope or a legacy JSON installation. Sidechat inheritance requires an
+explicit attachment matching a verified fork. Creator account and user values
+are compared inside the protected thread database and never returned.
+SSH remote tasks retain their separate source category. Missing or conflicting
 ownership stays Unassigned. Git may enrich worktree labels; it does not determine
 project ownership. These are current observed assignments, not verified
 historical ownership. See the

@@ -169,6 +169,7 @@ function sameSourceIdentity(stats, expected) {
   }
   if (Number.isFinite(expected.birthtimeMs)
       && Math.trunc(stats.birthtimeMs) !== Math.trunc(expected.birthtimeMs)) return false;
+  if (expected.nlink !== undefined && stats.nlink !== expected.nlink) return false;
   return true;
 }
 
@@ -186,7 +187,7 @@ export function createCodexLogSources({ filesystem, lineReader }) {
   const historyCutoffProofs = new Map();
 
   function exactCutoffState(stats) {
-    const fields = ["dev", "ino", "size", "birthtimeNs", "mtimeNs", "ctimeNs"];
+    const fields = ["dev", "ino", "size", "birthtimeNs", "mtimeNs", "ctimeNs", "nlink"];
     if (!fields.every(field => typeof stats?.[field] === "bigint")
         || typeof stats.nlink !== "bigint") return null;
     if (stats.dev < 0n || stats.dev > UINT64_MAX || stats.ino < 0n || stats.ino > UINT128_MAX
@@ -238,9 +239,10 @@ export function createCodexLogSources({ filesystem, lineReader }) {
   function assertRegularSource(stats, exact = false) {
     if (stats.isSymbolicLink()) sourceChanged("codex_rollout_source_symlink");
     if (!stats.isFile()) sourceChanged("codex_rollout_source_not_regular");
-    const oneLink = exact ? 1n : 1;
-    if (stats.nlink > oneLink) sourceChanged("codex_rollout_source_hardlinked");
-    if (stats.nlink !== oneLink) sourceChanged();
+    // Rollouts are external, read-only evidence. Aliases do not invalidate
+    // content; a changed link count during a held read still invalidates it.
+    if (exact ? typeof stats.nlink !== "bigint" || stats.nlink < 1n
+      : !Number.isSafeInteger(stats.nlink) || stats.nlink < 1) sourceChanged();
     const uid = filesystem.currentUid();
     if (uid !== null && stats.uid !== (exact ? BigInt(uid) : uid)) sourceChanged("codex_rollout_source_owner_mismatch");
   }
@@ -538,6 +540,7 @@ export function createCodexLogSources({ filesystem, lineReader }) {
             size: metadata.size,
             ino: metadata.ino,
             birthtimeMs: metadata.birthtimeMs,
+            nlink: metadata.nlink,
           });
         }
       }

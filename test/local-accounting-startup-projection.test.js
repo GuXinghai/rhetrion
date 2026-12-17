@@ -28,6 +28,14 @@ test("startup uses current index windows and retains the saved model-mix evaluat
   const sevenDay = startup.overview.accounting.periods.find(row => row.periodId === "7d");
   assert.equal(sevenDay.events, 0);
   assert.equal(sevenDay.reportingWindow.endAt, new Date(later).toISOString());
+  const history = startup.overview.accounting.periods.find(row => row.periodId === "history");
+  // A response can finish after the final token observation. The shared
+  // reporting cutoff must include the completion without extending coverage.
+  const coverageEnd = Date.parse(startup.overview.accounting.historyCoveredAt.endAt);
+  assert.ok(coverageEnd + 1000 < later);
+  assert.deepEqual(history.reportingWindow, { startAt: null, endAt: sevenDay.reportingWindow.endAt });
+  assert.equal(startup.overview.accounting.historyGeneratedAt, cache.history.coverage.generatedAt);
+  assert.deepEqual(startup.overview.accounting.historyCoveredAt, cache.history.coverage.coveredAt);
   assert.equal(startup.weekly.generatedAt, new Date(originalNow).toISOString());
   assert.equal(startup.overview.accounting.generatedAt, cache.generatedAt);
 

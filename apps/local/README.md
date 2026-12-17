@@ -40,9 +40,11 @@ the source databases. Missing metadata does not fail an accounting refresh. See 
 Windows display metadata uses held native source handles to validate current
 ownership, single links and reparse-point refusal. POSIX mode bits are not used
 as Windows ACL evidence. Projects & threads also permits its existing bounded
-title fallback and uses a saved, unambiguous repository origin when Git cannot
-be launched because it is absent. An actual Git rejection remains non-project.
-These names and repository hints remain transient and local-only.
+title fallback. Current Codex project assignments come from protected global
+SQLite settings or legacy JSON when the database is absent. Verified attached
+side chats keep separate rows and inherit project grouping within one scope.
+SSH remote tasks have their own source category. Repository hints can label
+worktrees but cannot assign projects. Names remain transient and local-only.
 Selected rollout-head reads use the same platform-aware metadata boundary, so
 valid paginated forks resolve through the shared native metadata contract. Closed
 databases are read without creating source sidecars. Packaged UI execution remains
@@ -62,16 +64,17 @@ readers with different report cutoffs cannot churn the shared bounded cache.
 Completed performance results follow the global five-minute/manual
 refresh; pending reads are bounded to 24 attempts. Runtime collection and snapshot
 failures are reported separately through an allowlisted diagnostics header,
-without changing or discarding validated v5 measurements. Projects & threads uses related
+without changing or discarding validated v8 measurements. Projects & threads uses related
 period queries anchored to the selected report, preserving generation checks
 and the two-report server capacity; cached display values do not authorize
 drill-down through an expired report. No additional log scan is required to
 change a warmed period.
 
-Performance snapshots use source-specific filenames. A matching legacy snapshot
-may restore a missing source-specific cache; mismatched or corrupt legacy files
-remain untouched. Unreadable or invalid current caches fail visibly and cannot
-fall back around validation. A finished scan may persist validated v5 results
+Performance snapshots use source-specific v8 filenames. The catalog defines
+which model IDs are eligible and their order. Labels come from the browser
+mirror. The companion rebuilds missing snapshots from retained observations,
+leaving older files untouched. Unreadable or invalid current caches fail
+visibly. A finished scan may persist validated v8 results
 with `stale: true` when its remaining gap consists of unavailable retained
 history. That flag survives restart; it is not complete coverage. In-progress
 repairs and scan/store failures cannot replace a settled saved result.
@@ -101,8 +104,14 @@ collection keeps its existing discovery and read budgets; recovery does not
 schedule an all-history replay.
 Timing uses physical schemas 14 and 15 with measurement methods 2 and 3. It
 retains separate source observations and publishes one result per logical turn.
-Parser version 24 uses verified local evidence to associate older turn keys.
+Parser revision 28 recomputes generation intervals on accessible sources.
+The worker withholds older response speeds until each source finishes its
+staged replay. Full-turn estimates stay separate from the speed distribution.
 Existing 12 and 13 stores require the explicit [protected copy transition](../../docs/decisions/2026-11-29-timing-source-observations.md).
+With a current unified index, all-history and rolling reports share the dashboard
+snapshot cutoff. This includes turns completed after the last token event while
+preserving the recorded accounting coverage and generation time. Cache-only
+reports retain their saved bounds.
 Each reporting window reads only its own time range before applying the sample
 limit. An over-limit window reports its own failure while shorter windows remain
 available. Cancelling a foreground wait keeps the dated charts and offers an
@@ -126,8 +135,15 @@ Startup defers the full-history projection so the first local dashboard does
 not wait for it. A validated last-authoritative snapshot may supply retained
 figures, labelled with their original provenance and the current projection's
 unavailable state. Without a valid saved snapshot, missing history remains
-unavailable. Automatic lightweight refresh publishes current quota/headline
-evidence without advancing retained history. Manual **Refresh** updates quota
+unavailable. When automatic refresh is enabled, a single scheduler uses minute
+slots between overview runs for quota-only reads. Within a continuous account,
+plan and reset window, the overview projects the latest weekly balance against
+the original analyzed hours and balance. Missing rates stay unavailable.
+Quota-only reads preserve the overview
+deadline and skip missed slots. A coincident overview handles both. The
+companion counts consecutive quota read errors up to three across modes per
+process. The dashboard offers quota-only retry at three. A written observation
+resets the count. Manual **Refresh** updates quota
 and detailed accounting together, replacing retained or unavailable details
 only after its generation-bound full projection completes.
 
@@ -323,7 +339,7 @@ only usage/comparison views; it cannot clear observations or historical fits,
 and another plan's usage cannot fill that gap.
 Observed and expected consumption share actual quota-observation endpoints.
 Missing endpoints remain unavailable, and cumulative expected cost does not run
-ahead of the latest observed endpoint. The existing five-minute refresh owner
+ahead of the latest observed endpoint. The companion refresh scheduler
 publishes updates to both the page and open details; failed rereads retain the
 last good result and expose a retryable error.
 

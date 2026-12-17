@@ -3368,6 +3368,7 @@ test("preload exposes only the exact frozen v1 desktop bridge allowlist", async 
     "useDefaultCodexHome",
     "setLanguage",
     "setAppearance",
+    "setBillingPolicy",
     "setUnknownSpeedPolicy",
     "setRefreshInterval",
     "setRefreshPaused",
@@ -3391,6 +3392,12 @@ test("preload exposes only the exact frozen v1 desktop bridge allowlist", async 
     "refreshSettled",
   ]);
   assert.equal(bridge.version, "v1");
+  const billing = { longContext: false, astraThird: true };
+  await bridge.setBillingPolicy(billing);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.pop())).request, { action: "setBillingPolicy", args: { value: billing } });
+  for (const invalid of [{}, { ...billing, extra: 1 }, { ...billing, longContext: "false" }]) {
+    await assert.rejects(bridge.setBillingPolicy(invalid));
+  }
   await bridge.setUnknownSpeedPolicy({ mode: "custom", customFastRatioBps: 303 });
   assert.deepEqual(JSON.parse(JSON.stringify(calls.pop())).request, { action: "setUnknownSpeedPolicy", args: { value: { mode: "custom", customFastRatioBps: 303 } } });
   for (const value of [{ mode: "custom", customFastRatioBps: null }, { mode: "custom", customFastRatioBps: 10001 }, { mode: "standard", customFastRatioBps: 300, extra: true }]) {

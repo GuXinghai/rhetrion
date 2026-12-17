@@ -6,7 +6,7 @@
     "transportReady": false
   },
   "fieldContract": {
-    "sha256": "067fd484a44952e7a788b0d0de111d35d8d2382e958446f7202c2a5f6c5676fd",
+    "sha256": "bf58230b2afc0daa0474c882fac1b7c02486537d23744f382665a9eb3d80f859",
     "version": "local-export-field-dictionary-v1"
   },
   "implementation": {
@@ -44,7 +44,7 @@
     }
   },
   "registry": {
-    "sha256": "403d43d29b0e20ec7710fc221300cdb41a0f99b3e00929a95641fb9a523449e0",
+    "sha256": "98572c7e3cfde6f5c845708767944cd306670b62c4d31e13da38f0421d6c16b0",
     "version": "local-export-registry-2026-11-19.1"
   },
   "schemas": {
@@ -77,10 +77,10 @@
       {
         "id": "https://app-usagemonitor.local/schemas/local-export-v1/usage-event.schema.json",
         "name": "usage-event.schema.json",
-        "sha256": "6ea7eb7563357d792328604c41697becfdfa0d658cda64ee8c4e8fbbc1fff272"
+        "sha256": "c2032d7ea5d15fe7fd955c53878a01a4cdabe3f17e5a5447360b242e1cef879a"
       }
     ],
-    "setSha256": "b3a1e607ee95d0955fc148493e764296d54ecf8e224eb7c60e09ff0025960574"
+    "setSha256": "f3aaaed943ae095d9cbce05720f854ccd97e02fe0f902462ff1c500a57329752"
   },
   "tupleVersion": "local-export-compatibility-v1"
 }

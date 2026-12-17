@@ -2216,7 +2216,7 @@ test("overview refresh is origin-guarded, joins work and publishes once before r
   }finally{release?.();await app.close();await rm(files.root,{recursive:true});}
 });
 
-test("loopback refresh publishes a rollout quarantine as degraded verified coverage", async () => {
+test("loopback refresh completes with explicit partial verified coverage for skipped rollouts", async () => {
   const files = await fixture();
   const generation = {
     id: 9,
@@ -2273,17 +2273,14 @@ test("loopback refresh publishes a rollout quarantine as degraded verified cover
     await waitFor(async () => {
       const payload = await fetch(`${base}/api/local/refresh`)
         .then((response) => response.json());
-      return payload.refresh.status === "degraded";
+      return payload.refresh.status === "succeeded";
     });
     const payload = await fetch(`${base}/api/local/refresh`)
       .then((response) => response.json());
-    assert.equal(payload.refresh.status, "degraded");
-    assert.equal(payload.refresh.errorCode, "refresh_degraded");
-    assert.equal(payload.refresh.failedStep, "unified_index");
-    assert.equal(
-      payload.refresh.failureCode,
-      "codex_rollout_generation_ambiguous",
-    );
+    assert.equal(payload.refresh.status, "succeeded");
+    assert.equal(payload.refresh.errorCode, null);
+    assert.equal(payload.refresh.failedStep, undefined);
+    assert.equal(payload.refresh.failureCode, undefined);
     assert.deepEqual(payload.refresh.result.unifiedIndex.generation, {
       id: 9,
       fingerprint: "d".repeat(64),

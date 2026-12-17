@@ -114,6 +114,7 @@ const SOURCE_OWNER_ALLOWED_PACKAGES = new Map([
   ["provider", new Set(["codex-catalog", "quota-analysis"])],
   ["reporting", new Set([
     "accounting",
+    "codex-catalog",
     "quota-analysis",
   ])],
 ]);

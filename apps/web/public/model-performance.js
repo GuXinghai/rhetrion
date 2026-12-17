@@ -1,4 +1,4 @@
-import { formatModelName } from "./ui-format.js";
+import { CODEX_PERFORMANCE_MODEL_IDS as MODEL_ORDER, reviewedModelIdentity } from "./codex-catalog.generated.js";
 import {
   normalizeReportingWindow,
   reportingRequestPeriod,
@@ -29,17 +29,7 @@ const SCOPE_FAILURES = new Set(['timing_worker_failed', 'timing_store_failed', '
 const isWindowLimit = codes => codes.includes('timing_window_limit') && !codes.some(code => SCOPE_FAILURES.has(code));
 const SPEED_METHOD = "speed";
 const SPEED_MODES = ["standard", "fast", "ultrafast"];
-const MODEL_NAMES = Object.freeze({
-  "gpt-6.2-astra": "GPT-6.2 Astra", "gpt-6.2-sol": "GPT-6.2 Sol",
-  "gpt-6-astra": "Astra", "gpt-6.1-sol": "GPT-6.1 Sol",
-  "gpt-6.1-terra": "GPT-6.1 Terra",
-  "gpt-6-sol": "GPT-6 Sol", "gpt-6-luna": "GPT-6 Luna",
-  "gpt-5.6-terra": "Terra", "gpt-5.6-sol": "Sol", "gpt-5.6-luna": "Luna",
-  "gpt-5.5": "GPT-5.5", "gpt-5.4": "GPT-5.4",
-  "gpt-5.4-mini": "GPT-5.4 mini", "gpt-5.3-codex-spark": "Spark",
-  "gpt-5.3-codex": "GPT-5.3 Codex", "gpt-5.2-codex": "GPT-5.2 Codex", "gpt-5.2": "GPT-5.2",
-});
-const MODEL_ORDER = Object.freeze(Object.keys(MODEL_NAMES));
+const formatModelName = id => reviewedModelIdentity(id).label;
 const count = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000_000;
 const timestamp = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 const exact = (value, keys) => value !== null && typeof value === "object" && !Array.isArray(value)
@@ -50,7 +40,7 @@ export { reportingRequestPeriod } from "./dashboard-ui.js";
 /** A closed, bounded display contract: never pass arbitrary source text to DOM. */
 export function normalizeModelPerformance(value) {
   if (!exact(value, ["schemaVersion", "method", "status", "collecting", "stale", "updatedAt", "period", "interval", "start", "end", "historyProgress", "speedMode", "excludedUnknownTurns", "models"])
-      || value.schemaVersion !== 6 || value.method !== 5
+      || value.schemaVersion !== 8 || value.method !== 6
       || !SPEED_MODES.includes(value.speedMode) || !count(value.excludedUnknownTurns)
       || !["ready", "loading", "unavailable"].includes(value.status)
       || typeof value.collecting !== "boolean" || typeof value.stale !== "boolean" || !PERIODS.includes(value.period)
@@ -81,10 +71,13 @@ export function normalizeModelPerformance(value) {
     return total <= maximum;
   };
   for (const model of value.models) {
-    if (!exact(model, ["id", "label", "turns", "speedTurns", "ttftTurns", "timedResponses", "speed", "ttft", "toolFreeTurns", "toolFree"])
-        || !Object.hasOwn(MODEL_NAMES, model.id) || model.label !== MODEL_NAMES[model.id] || seen.has(model.id)
-        || ![model.turns, model.speedTurns, model.ttftTurns, model.timedResponses].every(count)
+    if (!exact(model, ["id", "turns", "speedTurns", "ttftTurns", "timedResponses", "observedResponses", "speed", "ttft", "toolFreeTurns", "toolFree"])
+        || !MODEL_ORDER.includes(model.id) || seen.has(model.id)
+        || ![model.turns, model.speedTurns, model.ttftTurns, model.observedResponses, model.timedResponses].every(count)
         || model.speedTurns > model.turns || model.ttftTurns > model.turns
+        || model.speedTurns + model.toolFreeTurns > model.turns
+        || model.observedResponses > model.turns * 512 || model.timedResponses > model.observedResponses
+        || model.timedResponses < model.speedTurns || model.timedResponses > model.speedTurns * 512
         || !Array.isArray(model.speed) || model.speed.length > 1 || !validPoints(model.ttft, model.ttftTurns)) return null;
     if (!count(model.toolFreeTurns) || model.toolFreeTurns > model.turns
         || !validPoints(model.toolFree, model.toolFreeTurns)) return null;
@@ -95,10 +88,7 @@ export function normalizeModelPerformance(value) {
           || !validPoints(series.points, model.speedTurns)) return null;
       speedCount += series.points.reduce((sum, point) => sum + point.n, 0);
     }
-    if (speedCount > model.speedTurns) return null;
-    if (model.toolFreeTurns > model.speedTurns) return null;
-    const speedBins = new Map(model.speed.flatMap(series => series.points).map(point => [point.at, point.n]));
-    if (model.toolFree.some(point => point.n > (speedBins.get(point.at) ?? 0))) return null;
+    if (speedCount !== model.speedTurns) return null;
   }
   return value;
 }
@@ -188,7 +178,7 @@ export function mountModelPerformance(options = {}) {
   try { saved = JSON.parse(windowRef.localStorage.getItem(storageKey)) ?? {}; } catch { /* Storage can be disabled. */ }
   let period = STANDALONE_PERIODS.includes(saved.period) ? saved.period : "all";
   let reportingWindow = sharedReporting ? normalizeReportingWindow(options.reportingWindow) : null;
-  let modelId = Object.hasOwn(MODEL_NAMES, saved.model) ? saved.model : null;
+  let modelId = MODEL_ORDER.includes(saved.model) ? saved.model : null;
   let preferredModelId = modelId;
   let speedMode = SPEED_MODES.includes(saved.speedMode) ? saved.speedMode : "standard";
   let diagnostics = [], sourceDiagnostics = [], failureCode = null, pendingAttempts = 0;
@@ -523,8 +513,14 @@ export function mountModelPerformance(options = {}) {
       kv(translate('providerLabel'), 'Codex'); kv(translate('grain'), payload ? translate(payload.interval) : '—');
       kv(translate('updatedLabel'), instant(payload?.updatedAt));
       if (model) for (const [key, value] of [['totalTurns', model.turns], ['speedTurns', model.speedTurns],
-        ['responseTurns', model.speedTurns - model.toolFreeTurns], ['toolFreeTurns', model.toolFreeTurns],
+        ['toolFreeTurns', model.toolFreeTurns],
         ['ttftTurns', model.ttftTurns], ['timedResponses', model.timedResponses]]) kv(translate(key), number(value));
+      if (model) {
+        kv(translate('untimedResponses'), number(model.observedResponses - model.timedResponses));
+        kv(translate('responseCoverage'), model.observedResponses
+          ? new Intl.NumberFormat(locale(), { style: 'percent', maximumFractionDigits: 1 })
+            .format(model.timedResponses / model.observedResponses) : '—');
+      }
       kv(translate('unknownTurns'), payload?.status === 'ready' ? number(payload.excludedUnknownTurns) : '—');
       if (payload?.historyProgress) kv(translate('historyProgress'), `${number(payload.historyProgress.checked)} / ${number(payload.historyProgress.total)}`);
       for (const code of diagnostics) kv(translate(`error.${code}`), `${code} · ${runtimeStage(code)}`);

@@ -14,6 +14,23 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+test("v6 billing defaults migrate only on save and round trip without changing other choices", async () => {
+  let record = { ...clone(DESKTOP_DEFAULT_SETTINGS), schemaVersion: "usagemonitor-desktop-settings-v6", refreshPaused: true };
+  delete record.billingPolicy;
+  const backend = { load: async () => record, save: async value => { record = clone(value); } };
+  const store = createDesktopSettingsStore({ backend });
+  assert.deepEqual((await store.getSettings()).billingPolicy, { longContext: true, astraThird: true });
+  assert.equal(record.billingPolicy, undefined);
+  await assert.rejects(store.setBillingPolicy({ longContext: 0, astraThird: true }), TypeError);
+  await store.setAppearance("dark");
+  assert.equal(record.schemaVersion, "usagemonitor-desktop-settings-v7");
+  assert.deepEqual(record.billingPolicy, { longContext: true, astraThird: true });
+  await store.setBillingPolicy({ longContext: false, astraThird: true });
+  const next = await createDesktopSettingsStore({ backend }).getSettings();
+  assert.deepEqual(next.billingPolicy, { longContext: false, astraThird: true });
+  assert.equal(next.refreshPaused, true);
+});
+
 test("old settings are refused without writes or default publication", async () => {
   for (const schemaVersion of ["usagemonitor-desktop-settings-v1", "usagemonitor-desktop-settings-v4", "usagemonitor-desktop-settings-v5"]) {
     let writes = 0;
@@ -164,7 +181,7 @@ test("transient pre-write reads remain retriable while invalid newer records sta
   failRead = false;
   assert.equal((await store.setLanguage("es")).language, "es");
   assert.equal(writes, 1);
-  stored.schemaVersion = "usagemonitor-desktop-settings-v7";
+  stored.schemaVersion = "usagemonitor-desktop-settings-v8";
   await assert.rejects(store.setLanguage("en"), { code: "desktop_settings_persistence_failed" });
   stored = clone(DESKTOP_DEFAULT_SETTINGS);
   await assert.rejects(store.setLanguage("en"), { code: "desktop_settings_persistence_failed" });
@@ -238,7 +255,7 @@ test("custom refresh minutes and threshold-only preferences survive reload", asy
 test("a future settings schema cannot be overwritten by the current reader", async () => {
   let saves = 0;
   const store = createDesktopSettingsStore({ backend: {
-    async load() { return { ...DESKTOP_DEFAULT_SETTINGS, schemaVersion: "usagemonitor-desktop-settings-v7" }; },
+    async load() { return { ...DESKTOP_DEFAULT_SETTINGS, schemaVersion: "usagemonitor-desktop-settings-v8" }; },
     async save() { saves += 1; },
   } });
   await assert.rejects(store.getSettings(), { code: "desktop_settings_load_failed" });

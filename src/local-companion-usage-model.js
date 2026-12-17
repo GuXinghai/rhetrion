@@ -1,3 +1,4 @@
+import { priceLocalUsageEvent } from "./local-api-billing.js";
 import { speedApiPrice, addSpeedApiCost, speedApiCostSummary } from "./speed-api-cost.js";
 import { projectRecordedUsagePrice, recordedUsagePricingInputs } from "./accounting-pricing.js";
 import { ExactUsdSum, projectRecordedTokenComponents } from "./reporting/index.js";
@@ -6,7 +7,6 @@ import {
   SPEED_MODE_MODEL_FAMILY_KEYS,
   speedModeModelFamilyKey,
   OBSERVED_SPEED_MODE_KEYS,
-  priceCodexUsageEvent,
 } from "@app-usagemonitor/accounting";
 import {
   isValidQuotaWindowDuration,
@@ -265,7 +265,7 @@ export function usageProjection(record, declaredSpeed = "unknown", pricer = null
     // the figures are identical either way — only the wall time differs.
     priced = pricer !== null
       ? pricer(pricingEvent, pricingComponents)
-      : priceCodexUsageEvent({
+      : priceLocalUsageEvent({
         ...pricingEvent,
         components: pricingComponents,
       }, {

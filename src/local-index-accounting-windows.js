@@ -1,7 +1,7 @@
+import { localPriceManifest as APP_PRICE_REGISTRY_MANIFEST } from "./local-api-billing.js";
 import { createHash, createHmac } from "node:crypto";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import {
-  APP_PRICE_REGISTRY_MANIFEST,
   LOCAL_API_PRICING_METHOD_VERSION,
 } from "@app-usagemonitor/accounting";
 import {

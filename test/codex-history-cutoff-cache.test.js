@@ -220,8 +220,7 @@ test("unsafe or missing named files, failed closes and cancelled proof reads can
     if (kind === "cancel") f.state.onNamedStat = () => controller.abort();
     if (kind === "cancel") await assert.rejects(f.discover({ signal: controller.signal }), { name: "AbortError" });
     else await assert.rejects(f.discover(), { code: "codex_log_source_changed",
-      failureCode: kind === "unsafe_handle" ? "codex_rollout_source_hardlinked"
-        : kind === "unsafe_named" ? "codex_rollout_source_symlink"
+      failureCode: kind === "unsafe_named" ? "codex_rollout_source_symlink"
         : kind === "failed_close" ? "lineage_parent_close_failed" : null });
     assert.equal(f.counters.opens, f.counters.closes);
     f.state.unsafeNamed = false; f.state.unsafeHandle = false; f.state.failClose = false; f.state.onNamedStat = null;

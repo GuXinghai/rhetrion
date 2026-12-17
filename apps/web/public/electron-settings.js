@@ -50,6 +50,12 @@ export function parseSettingsFastPercent(value) {
   return Number.isSafeInteger(bps) && bps >= 0 && bps <= 10000 ? bps : null;
 }
 
+function validBillingPolicy(value) {
+  return value && typeof value === "object" && !Array.isArray(value)
+    && Reflect.ownKeys(value).length === 2
+    && ["longContext", "astraThird"].every(key => Object.hasOwn(value, key) && typeof value[key] === "boolean");
+}
+
 function validUnknownSpeedPolicy(value) {
   return value && typeof value === "object" && !Array.isArray(value)
     && Reflect.ownKeys(value).length === 2
@@ -82,6 +88,7 @@ export const SETTINGS_ACTION_NAMES = Object.freeze([
   "reorderCodexHomes",
   "useDefaultCodexHome",
   "setRefreshInterval",
+  "setBillingPolicy",
   "setUnknownSpeedPolicy",
   "setStartAtLogin",
   "setNotificationPreferences",
@@ -448,6 +455,7 @@ export function normalizeSettingsState(raw, settingsRoots = null) {
   return Object.freeze({
     language,
     appearance,
+    billingPolicy: validBillingPolicy(settings.billingPolicy) ? { ...settings.billingPolicy } : null,
     unknownSpeedPolicy: validUnknownSpeedPolicy(settings.unknownSpeedPolicy)
       ? { ...settings.unknownSpeedPolicy } : null,
     tray: settings.tray,
@@ -524,6 +532,8 @@ function fixedActionValue(actionName, value) {
       return valueIn(SETTINGS_LANGUAGE_VALUES, value);
     case "setAppearance":
       return valueIn(SETTINGS_APPEARANCE_VALUES, value);
+    case "setBillingPolicy":
+      return validBillingPolicy(value);
     case "setUnknownSpeedPolicy":
       return validUnknownSpeedPolicy(value);
     case "setRefreshInterval":
@@ -738,6 +748,16 @@ function renderSettingsState(
     unknownRatio.disabled = unknownMode.disabled || unknownMode.value !== "custom";
   }
   renderCodexRoots(documentRef, state, bridgeAvailable, localizer, onRootAction);
+  const billingApply = documentRef.querySelector("#settings-billing-apply");
+  if (billingApply) {
+    for (const key of ["longContext", "astraThird"]) {
+      const input = documentRef.querySelector("#settings-billing-" + key);
+      if (!input) continue;
+      input.checked = state.billingPolicy?.[key] === true;
+      input.disabled = !bridgeAvailable || !state.billingPolicy;
+    }
+    billingApply.disabled = true;
+  }
   refresh.value = String(state.refreshIntervalSeconds === -1 ? -1 : state.refreshIntervalSeconds / 60);
   refresh.disabled = !bridgeAvailable;
   loginSwitch.checked = state.startAtLogin.status === "enabled";
@@ -1241,6 +1261,23 @@ async function mountSettingsPageOnce({
   });
   const unknownMode = documentRef.querySelector("#settings-unknown-speed-mode");
   const unknownRatio = documentRef.querySelector("#settings-fast-ratio");
+  const longContext = documentRef.querySelector("#settings-billing-longContext");
+  const astraThird = documentRef.querySelector("#settings-billing-astraThird");
+  const applyBilling = documentRef.querySelector("#settings-billing-apply");
+  if (longContext && astraThird && applyBilling) {
+    const changed = () => {
+      const saved = currentState.billingPolicy;
+      applyBilling.disabled = !saved || (longContext.checked === saved.longContext && astraThird.checked === saved.astraThird);
+    };
+    listen(longContext, "change", changed);
+    listen(astraThird, "change", changed);
+    listen(applyBilling, "click", () => {
+      if (busy || applyBilling.disabled) return;
+      applyBilling.disabled = true;
+      longContext.disabled = astraThird.disabled = true;
+      void invoke("setBillingPolicy", { longContext: longContext.checked, astraThird: astraThird.checked });
+    });
+  }
   const saveUnknownSpeed = () => {
     if (!unknownMode || !unknownRatio) return;
     unknownRatio.disabled = unknownMode.value !== "custom";

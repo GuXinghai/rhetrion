@@ -279,7 +279,7 @@ export function queryWorkUsageSnapshot(snapshot, query) {
     if (cell.tokens > 0) {
       for (const t of cell.threads) activeThreads.add(familyOf(t));
       for (const p of cell.projects)
-        if (p !== "unassigned") activeProjects.add(p);
+        if (p !== "unassigned" && p !== "ssh-remote") activeProjects.add(p);
     }
     const id =
       query.grouping === "project"

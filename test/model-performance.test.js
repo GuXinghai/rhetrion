@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CODEX_PERFORMANCE_MODEL_IDS, REVIEWED_CODEX_MODEL_IDS } from '@app-usagemonitor/codex-catalog';
 import { modelPerformanceProjection } from '../src/reporting/index.js';
 import { createModelPerformanceController } from '../apps/local/model-performance-controller.js';
 import { createModelPerformanceSnapshotStore, isModelPerformanceSnapshot,
@@ -17,14 +18,23 @@ const NOW = Date.parse('2026-09-09T12:00:00Z'), DAY = 86400000;
 const row = (patch = {}) => ({ at: NOW, speed_mode: 'standard', model: 'gpt-5.6-sol', sample_method: 'receipt',
   sample_tokens: 100, sample_duration: 1000, sample_responses: 1, sample_total_responses: 2,
   ttft: 5000, ...patch });
+test('projection and snapshots admit only performance identities in catalog order', () => {
+  const inputs = [...REVIEWED_CODEX_MODEL_IDS].reverse().concat(['auto-review', 'GPT-6-ASTRA', ['gpt-6-astra']]);
+  const result = modelPerformanceProjection(inputs.map(model => row({ model })), { now: NOW });
+  assert.equal(isModelPerformanceSnapshot(result), true);
+  assert.deepEqual(result.models.map(model => model.id), CODEX_PERFORMANCE_MODEL_IDS);
+  assert.ok(result.models.every(model => model.turns === 1 && !Object.hasOwn(model, 'label')));
+  for (const id of inputs.filter(id => !CODEX_PERFORMANCE_MODEL_IDS.includes(id))) {
+    assert.equal(isModelPerformanceSnapshot({ ...result, models: [{ ...result.models[0], id }] }), false);
+  }
+});
 test('Terra 6.1 performance remains separate from the old Terra and unknown suffixes', () => {
   const result = modelPerformanceProjection([
     row({ model: 'gpt-6.1-terra' }), row({ model: 'gpt-5.6-terra' }),
     row({ model: 'gpt-6.1-terra-private' }),
   ], { now: NOW });
   assert.equal(isModelPerformanceSnapshot(result), true);
-  assert.deepEqual(result.models.map(model => [model.id, model.label]).sort(),
-    [['gpt-5.6-terra', 'Terra'], ['gpt-6.1-terra', 'GPT-6.1 Terra']]);
+  assert.deepEqual(result.models.map(model => model.id), ['gpt-6.1-terra', 'gpt-5.6-terra']);
 });
 
 test('GPT-6 Sol and Luna retain separate model generations and observed speed modes', () => {
@@ -46,8 +56,8 @@ test('GPT-6 Sol and Luna retain separate model generations and observed speed mo
   for (const [name, label] of [['sol', 'Sol'], ['luna', 'Luna']]) {
     const prior = standard.models.find(model => model.id === `gpt-5.6-${name}`);
     const current = standard.models.find(model => model.id === `gpt-6-${name}`);
-    assert.equal(prior.label, label);
-    assert.equal(current.label, `GPT-6 ${label}`);
+    assert.equal(Object.hasOwn(prior, 'label'), false);
+    assert.equal(Object.hasOwn(current, 'label'), false);
     assert.equal(prior.turns, 1);
     assert.equal(current.turns, 1);
     assert.equal(prior.speed[0].points[0].median, 100);
@@ -66,9 +76,9 @@ test('GPT-6.1 Sol keeps its own timing population and refuses unreviewed identit
   ], { now: NOW });
   assert.equal(isModelPerformanceSnapshot(result), true);
   assert.equal(result.models.length, 2);
-  assert.deepEqual(result.models.map(model => [model.id, model.label, model.turns,
+  assert.deepEqual(result.models.map(model => [model.id, model.turns,
     model.speed[0].points[0].median]), [
-    ['gpt-6.1-sol', 'GPT-6.1 Sol', 1, 400], ['gpt-6-sol', 'GPT-6 Sol', 1, 200],
+    ['gpt-6.1-sol', 1, 400], ['gpt-6-sol', 1, 200],
   ]);
 });
 test('Windows supplemental timing store avoids the primary guard ancestors', () => {
@@ -111,20 +121,21 @@ test('all compatible speed observations form one percentile distribution', () =>
     p90: 460,
   });
 });
-test('output speed adds tool-free fallback once per turn and computes percentiles from samples', () => {
+test('generation speed excludes full-turn estimates from all percentiles', () => {
   const rows = [10, 20, 30, 40, 50].map(tokens => row({
     tool_free_tokens: tokens, tool_free_duration: 2000,
   }));
   rows.push(row({ sample_duration: null, ttft: null, tool_free_tokens: 120, tool_free_duration: 4000 }));
   const model = modelPerformanceProjection(rows, { now: NOW }).models[0];
   assert.equal(model.turns, 6);
-  assert.equal(model.speedTurns, 6);
+  assert.equal(model.speedTurns, 5);
+  assert.equal(model.observedResponses, 12);
   assert.equal(model.ttftTurns, 5);
   assert.equal(model.toolFreeTurns, 1);
   assert.equal(model.timedResponses, 5);
   assert.deepEqual(model.speed[0].points[0], {
-    at: Math.floor(NOW / DAY) * DAY, n: 6, mean: 530 / 6,
-    p10: 65, p25: 100, median: 100, p75: 100, p90: 100,
+    at: Math.floor(NOW / DAY) * DAY, n: 5, mean: 100,
+    p10: 100, p25: 100, median: 100, p75: 100, p90: 100,
   });
   assert.equal(model.speed[0].points[0].median, 100);
   assert.equal(model.ttft[0].median, 5);
@@ -180,11 +191,11 @@ test('per-metric limits include the exact boundary and keep a qualified speed fa
   assert.ok(isModelPerformanceSnapshot(result));
   const model = result.models[0];
   assert.equal(model.turns, 3);
-  assert.equal(model.speedTurns, 2);
+  assert.equal(model.speedTurns, 1);
   assert.equal(model.timedResponses, 1);
   assert.equal(model.toolFreeTurns, 1);
   assert.equal(model.toolFree[0].median, 400);
-  assert.equal(model.speed[0].points[0].mean, (1_000_000_000 + 400) / 2);
+  assert.equal(model.speed[0].points[0].mean, 1_000_000_000);
   assert.equal(model.ttftTurns, 2);
   assert.equal(model.ttft[0].median, 500_000_000);
 });
@@ -208,8 +219,8 @@ test('means average turn samples equally within each bin and metric population',
     row({ speed_mode: 'fast', sample_tokens: 99999 }),
     row({ sample_tokens: null, ttft: 20000 })];
   const result = modelPerformanceProjection(rows, { now: NOW });
-  assert.equal(result.schemaVersion, 6);
-  assert.equal(result.method, 5, 'per-turn measurement method is unchanged');
+  assert.equal(result.schemaVersion, 8);
+  assert.equal(result.method, 6, 'generation timing excludes full-turn estimates');
   const model = result.models[0];
   assert.deepEqual(model.speed[0].points.map(p => [p.n, p.mean]), [[1, 50], [2, 55]]);
   assert.deepEqual(model.ttft.map(p => [p.n, p.mean]), [[3, 10]]);
@@ -220,16 +231,21 @@ test('means average turn samples equally within each bin and metric population',
   }
 });
 
-test('schema-5 caches without means remain untouched until actual samples rebuild them', async t => {
+for (const version of [5, 6, 7]) test(`schema-${version} caches remain untouched until actual samples rebuild them`, async t => {
   const fixture = await snapshotFixture(t);
   const envelope = JSON.parse(await readFile(fixture.file, 'utf8'));
-  envelope.schemaVersion = 'local-model-performance-snapshot-v5';
+  envelope.schemaVersion = `local-model-performance-snapshot-v${version}`;
   for (const value of envelope.snapshot.values) {
-    value.schemaVersion = 5;
-    for (const model of value.models) for (const p of [...model.speed.flatMap(s => s.points), ...model.ttft, ...model.toolFree]) delete p.mean;
+    value.schemaVersion = version; value.method = 5;
+    for (const model of value.models) {
+      if (version < 7) model.label = 'Sol';
+      delete model.observedResponses;
+      if (version === 5) for (const p of [...model.speed.flatMap(s => s.points), ...model.ttft, ...model.toolFree]) delete p.mean;
+    }
   }
   envelope.digest = createHash('sha256').update(JSON.stringify(envelope.snapshot)).digest('hex');
-  const oldFile = join(fixture.options.directory, `model-performance-snapshot-${modelPerformanceSourceScope(fixture.options.codexHome)}.json`);
+  const prefix = version === 5 ? 'model-performance-snapshot' : `model-performance-snapshot-v${version}`;
+  const oldFile = join(fixture.options.directory, `${prefix}-${modelPerformanceSourceScope(fixture.options.codexHome)}.json`);
   const old = JSON.stringify(envelope); await writeFile(oldFile, old);
   await rm(fixture.file);
   let controller = fixture.create();
@@ -244,7 +260,7 @@ test('schema-5 caches without means remain untouched until actual samples rebuil
     fixture.worker().emit('message', { type: 'snapshots', values: fixture.complete });
   } finally { await controller.close(); }
   const rebuilt = JSON.parse(await readFile(fixture.file, 'utf8'));
-  assert.equal(rebuilt.schemaVersion, 'local-model-performance-snapshot-v6');
+  assert.equal(rebuilt.schemaVersion, 'local-model-performance-snapshot-v8');
   assert.deepEqual(rebuilt.snapshot.values, fixture.complete);
   assert.equal(await readFile(oldFile, 'utf8'), old, 'older writers use a separate cache path');
 });
@@ -261,8 +277,8 @@ test('all history uses bounded weekly bins and excludes missing or invalid sampl
 test('history scan progress is explicit and fails closed', () => {
   const historyProgress = { checked: 629, total: 9026 };
   const result = modelPerformanceProjection([], { now: NOW, historyProgress });
-  assert.equal(result.schemaVersion, 6);
-  assert.equal(result.method, 5);
+  assert.equal(result.schemaVersion, 8);
+  assert.equal(result.method, 6);
   assert.equal(result.historyProgress, historyProgress);
   for (const invalid of [
     { checked: 2, total: 1 }, { checked: -1, total: 1 }, { checked: 0.5, total: 1 },
@@ -358,7 +374,7 @@ async function snapshotFixture(t) {
   worker.emit('message', { type: 'snapshots', values: complete });
   await initial.close();
   return { root, options, create, complete, worker: () => worker,
-    file: join(options.directory, `model-performance-snapshot-v6-${modelPerformanceSourceScope(options.codexHome)}.json`) };
+    file: join(options.directory, `model-performance-snapshot-v8-${modelPerformanceSourceScope(options.codexHome)}.json`) };
 }
 test('saved complete measurements are immediately available after restart with a blocked worker', async t => {
   const fixture = await snapshotFixture(t);
@@ -395,7 +411,7 @@ test('GPT-6.1 Sol and older Sol and Luna performance snapshots survive restart w
     assert.equal(restored.models.length, 5);
   } finally { await controller.close(); }
 });
-test('combined speed and its fallback subset persist when an additive refresh fails', async t => {
+test('generation speed and separate estimates persist when an additive refresh fails', async t => {
   const fixture = await snapshotFixture(t);
   let controller = fixture.create();
   const latest = modelPerformanceProjection([
@@ -410,11 +426,11 @@ test('combined speed and its fallback subset persist when an additive refresh fa
     await controller.close();
     controller = fixture.create();
     let result = await controller.read('all');
-    assert.equal(result.schemaVersion, 6);
-    assert.equal(result.method, 5);
-    assert.equal(result.models[0].speedTurns, 2);
-    assert.equal(result.models[0].speed[0].points[0].n, 2);
-    assert.equal(result.models[0].speed[0].points[0].median, 75);
+    assert.equal(result.schemaVersion, 8);
+    assert.equal(result.method, 6);
+    assert.equal(result.models[0].speedTurns, 1);
+    assert.equal(result.models[0].speed[0].points[0].n, 1);
+    assert.equal(result.models[0].speed[0].points[0].median, 100);
     assert.equal(result.models[0].toolFree[0].median, 50);
     assert.equal(result.models[0].toolFreeTurns, 1);
     fixture.worker().emit('message', { type: 'snapshots', values: [{
@@ -514,7 +530,7 @@ test('pinned retained cache is bounded to twelve exact windows plus twelve live 
     }
     await controller.close();
     const receipt = JSON.parse(await readFile(fixture.file, 'utf8'));
-    assert.equal(receipt.schemaVersion, 'local-model-performance-snapshot-v6');
+    assert.equal(receipt.schemaVersion, 'local-model-performance-snapshot-v8');
     assert.equal(receipt.snapshot.values.length, 24);
     assert.equal(receipt.snapshot.values.filter(value => Object.hasOwn(value, 'requestKey')).length, 12);
     assert.equal(receipt.snapshot.values.some(value => value.requestKey === `1:standard:${NOW}`), false);
@@ -546,7 +562,7 @@ test('prior eight-window receipts restore unchanged and expand to the complete r
     fixture.worker().emit('message', { type: 'snapshots', values: [...fixture.complete, ...pinned] });
     await controller.close();
     const expanded = JSON.parse(await readFile(fixture.file, 'utf8'));
-    assert.equal(expanded.schemaVersion, 'local-model-performance-snapshot-v6');
+    assert.equal(expanded.schemaVersion, 'local-model-performance-snapshot-v8');
     assert.equal(expanded.snapshot.values.length, 24);
     controller = fixture.create();
     for (const value of pinned) {
@@ -605,7 +621,7 @@ test('pinned cache receipts reject mismatched keys and rolling bounds even with 
 test('complete measurements persist immediately, then hourly, and flush the latest value on close', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'model-speed-cadence-')));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const directory = join(root, 'timing'), file = join(directory, `model-performance-snapshot-v6-${modelPerformanceSourceScope(join(root, 'codex'))}.json`);
+  const directory = join(root, 'timing'), file = join(directory, `model-performance-snapshot-v8-${modelPerformanceSourceScope(join(root, 'codex'))}.json`);
   let now = NOW, worker;
   const writeCompletions = [];
   const options = { directory, codexHome: join(root, 'codex'), platform: 'darwin', snapshotNow: () => now,
@@ -726,7 +742,7 @@ test('old independent-distribution receipts are preserved until combined samples
     fixture.worker().emit('message', { type: 'snapshots', values: fixture.complete });
   } finally { await controller.close(); }
   const rebuilt = JSON.parse(await readFile(fixture.file, 'utf8'));
-  assert.equal(rebuilt.schemaVersion, 'local-model-performance-snapshot-v6');
+  assert.equal(rebuilt.schemaVersion, 'local-model-performance-snapshot-v8');
   assert.deepEqual(rebuilt.snapshot.values, fixture.complete);
 });
 test('source changes, corrupted receipts and incompatible schemas fail closed without waiting for the worker', async t => {
@@ -739,6 +755,7 @@ test('source changes, corrupted receipts and incompatible schemas fail closed wi
     value => JSON.stringify({ ...JSON.parse(value), schemaVersion: 'local-model-performance-snapshot-v2' }),
     value => JSON.stringify({ ...JSON.parse(value), schemaVersion: 'local-model-performance-snapshot-v3' }),
     value => JSON.stringify({ ...JSON.parse(value), schemaVersion: 'local-model-performance-snapshot-v4' }),
+    value => JSON.stringify({ ...JSON.parse(value), schemaVersion: 'local-model-performance-snapshot-v6' }),
     value => JSON.stringify({ ...JSON.parse(value), digest: '0'.repeat(64) }),
     value => {
       const envelope = JSON.parse(value);
@@ -753,12 +770,19 @@ test('source changes, corrupted receipts and incompatible schemas fail closed wi
       },
       value => { value.schemaVersion = 3; value.method = 4; },
       value => { value.schemaVersion = 4; delete value.speedMode; delete value.excludedUnknownTurns; },
+      value => { value.schemaVersion = 6; },
+      value => { value.models[0].label = 'Sol'; },
+      value => { value.models[0].id = [value.models[0].id]; },
+      value => { value.models[0].id = 'GPT-5.6-SOL'; },
       value => { value.speedMode = 'mixed'; },
       value => { value.excludedUnknownTurns = -1; },
       value => { value.models[0].toolFreeTurns = value.models[0].turns + 1; },
       value => { value.models[0].speedTurns = 0; },
       value => { value.models[0].ttftTurns = 0; },
       value => { value.models[0].timedResponses = 0; },
+      value => { delete value.models[0].observedResponses; },
+      value => { value.models[0].observedResponses = 0; },
+      value => { value.models[0].observedResponses = value.models[0].turns * 512 + 1; },
       value => { value.models[0].speed = []; },
       value => { value.models[0].toolFreeTurns = 1; },
       value => {
@@ -931,7 +955,7 @@ test('actual worker persists separate Codex sources and preserves the unscoped l
       }
     }
     let result = await readReady(controller);
-    assert.equal(result.schemaVersion, 6);
+    assert.equal(result.schemaVersion, 8);
     assert.deepEqual(result.historyProgress, { checked: 4, total: 4 });
     assert.equal(result.excludedUnknownTurns, 1);
     for (const period of ['1', '7', '30', 'all']) for (const speedMode of ['standard', 'fast', 'ultrafast']) {
@@ -1118,7 +1142,8 @@ test('tool-free fallback and unknown coverage respect mode and exact rolling bou
   const fast = modelPerformanceProjection(rows, { now: NOW, period: '1', rolling: true, speedMode: 'fast' });
   const standard = modelPerformanceProjection(rows, { now: NOW, period: '1', rolling: true });
   assert.equal(fast.excludedUnknownTurns, 2); assert.equal(standard.excludedUnknownTurns, 2);
-  assert.equal(fast.models[0].toolFreeTurns, 1); assert.equal(fast.models[0].speed[0].points[0].median, 1000);
+  assert.equal(fast.models[0].toolFreeTurns, 1); assert.deepEqual(fast.models[0].speed[0].points, []);
+  assert.equal(fast.models[0].toolFree[0].median, 1000);
   assert.equal(standard.models[0].toolFreeTurns, 0); assert.equal(standard.models[0].speed[0].points[0].median, 100);
 });
 
@@ -1148,6 +1173,6 @@ test('unseparated prior snapshots remain untouched until mode-qualified measurem
     fixture.worker().emit('message', { type: 'snapshots', values: fixture.complete });
   } finally { await controller.close(); }
   const rebuilt = JSON.parse(await readFile(fixture.file, 'utf8'));
-  assert.equal(rebuilt.schemaVersion, 'local-model-performance-snapshot-v6');
+  assert.equal(rebuilt.schemaVersion, 'local-model-performance-snapshot-v8');
   assert.deepEqual(rebuilt.snapshot.values, fixture.complete);
 });

@@ -4,10 +4,8 @@ Prefer principles, constraints and verifiable outcomes over canned examples.
 
 ## Use progressive disclosure
 
-- Apply this file to every task. Before changing a scoped area, read its nearest
-  scoped `AGENTS.md`, even when the client did not load descendant instructions.
-- Read only the references relevant to the task. Do not preload the documentation
-  tree, large runbooks, or generated artifacts.
+- Always apply this file and read the nearest scoped `AGENTS.md` before editing, even if omitted by the client.
+- Read only relevant references. Avoid preloading docs, large runbooks, or generated artifacts.
 - For unlisted paths, use this root file plus nearby code, manifests, tests, and READMEs.
 - If instructions conflict, follow the narrower scope and surface the conflict.
 
@@ -85,10 +83,12 @@ and updated authoritative documentation.
 
 ## Working contract
 
-- Start by inspecting `git status`, applicable instructions, relevant entrypoints,
-  and nearby tests. Preserve all unrelated and user-owned changes.
-- Define the acceptance boundary and risks before broad work. Keep simple tasks
-  direct; keep non-trivial work on a concise, durable plan.
+- Inspect `git status`, instructions, entrypoints and nearby tests first. Preserve unrelated and user-owned changes.
+- Define acceptance and risks before broad work. Keep a concise, durable plan for non-trivial tasks.
+- **Keep the latest verified Rhetrion desktop build running** unless the user requests otherwise.
+  After each local desktop rebuild, run automated checks in isolation, then launch the verified
+  executable with the user's normal `stable` profile. Confirm its running path and a responsive
+  window or tray, and leave that instance running without waiting for another request.
 - Reuse reviewed abstractions and public entrypoints. Add a dependency or new
   root-level concept only when existing boundaries cannot express the need.
 - Prefer the smallest coherent change. Avoid opportunistic rewrites, speculative

@@ -364,7 +364,7 @@ credential, or file has been inspected, moved, or cleaned up for this decision.
 
 The desktop calculation and unknown-speed policy are committed in `36755be1`;
 `c15bf496` adds exact v0.24 historical preservation. The ordinary path does not
-execute complete research analysis. Settings v6 and cache v0.26 are current-only,
+execute complete research analysis. Settings v7 accepts exact v6 preferences with both pricing switches enabled. Cache v0.26 remains current-only,
 with Standard as the default unresolved-speed assumption.
 
 On 2026-10-28, the owner-authorized one-time conversion of the active stable

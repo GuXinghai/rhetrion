@@ -349,6 +349,7 @@ export function createDesktopController({
   automaticRefreshCadence,
   overviewRefreshOwnedByCompanion = false,
   onRefreshIntervalChanged = async () => {},
+  onBillingPolicyChanged = async () => {},
   onUnknownSpeedPolicyChanged = async () => {},
   clock = () => Date.now(),
   setRecurringTimer = setTimeout,
@@ -418,6 +419,7 @@ export function createDesktopController({
     showDiagnosticsAction,
     revealLocalDataAction,
     onRefreshIntervalChanged,
+    onBillingPolicyChanged,
     onUnknownSpeedPolicyChanged,
   })) {
     if (typeof value !== "function") throw new TypeError(`${name} is required`);
@@ -883,6 +885,7 @@ export function createDesktopController({
           : { codexHomes: codexHomesSummary(codexHomes) }),
         refreshIntervalSeconds: settings.refreshIntervalSeconds,
         refreshPaused: settings.refreshPaused === true,
+        billingPolicy: settings.billingPolicy ? Object.freeze({ ...settings.billingPolicy }) : null,
         unknownSpeedPolicy: settings.unknownSpeedPolicy ? Object.freeze({ ...settings.unknownSpeedPolicy }) : null,
         startAtLogin: Object.freeze({
           ...login,
@@ -906,6 +909,7 @@ export function createDesktopController({
       const settings = await store.getSettings();
       notifyLanguageChanged(settings.language);
       notifyAppearanceChanged(settings.appearance);
+      if (settings.billingPolicy) await onBillingPolicyChanged(settings.billingPolicy, false);
       if (settings.unknownSpeedPolicy) await onUnknownSpeedPolicyChanged(settings.unknownSpeedPolicy);
       await initializeNotificationCoordinator(settings.notifications);
       const persistedCodexHomes = hasCodexHomesStore
@@ -1350,6 +1354,13 @@ export function createDesktopController({
             resolvedTheme,
           }));
         }
+        return snapshot();
+      });
+    },
+    async setBillingPolicy({ value }) {
+      return enqueue(async () => {
+        const settings = await store.setBillingPolicy(value);
+        await onBillingPolicyChanged(settings.billingPolicy, true);
         return snapshot();
       });
     },

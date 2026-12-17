@@ -2256,7 +2256,8 @@ function unifiedIndexDegradation(result) {
   }
   const generation = unified?.generationDescriptor ?? unified?.generation;
   if (generation?.status === "partial"
-      && generation?.blockReason === "codex_rollout_sources_quarantined") {
+      && generation?.blockReason === "codex_rollout_sources_quarantined"
+      && !unifiedGenerationAuthoritative(unified)) {
     const reason = ROLLOUT_QUARANTINE_CODES.find((code) => (
       safeCount(generation?.issueCounts?.[code]?.threadCount
         ?? generation?.reasonCounts?.[code]) > 0
@@ -2316,6 +2317,13 @@ export class LocalCompanionRefreshController {
   #reason = null;
   #repair = null;
   #quota = { status: "skipped", errorCode: null, publishedAt: null };
+  #quotaFailures = 0;
+
+  #recordQuotaRead(read) {
+    if (read?.attempted !== true) return;
+    if (read.errorCode) this.#quotaFailures = Math.min(3, this.#quotaFailures + 1);
+    else if (read.recordWritten === true) this.#quotaFailures = 0;
+  }
   #usage = { status: "skipped" };
   #timing = null;
   #listeners = new Set();
@@ -2484,7 +2492,8 @@ export class LocalCompanionRefreshController {
     ].map(normalizeLocalRefreshDiagnosticCode).filter(Boolean))] : [];
     return structuredClone({ ...this.#state, timing: this.#timing?.snapshot() ?? null, running: this.#inFlight !== null,
       ...(errors.length > 0 ? { errors } : {}),
-      capabilities, reason: this.#reason, repair: this.#repair, quota, usage,
+      capabilities, reason: this.#reason, repair: this.#repair,
+      quota: { ...quota, consecutiveFailures: this.#quotaFailures }, usage,
       pending: this.#pendingRequest === null ? null : { mode: this.#pendingRequest.mode,
         repair: this.#pendingRequest.repair,
         capabilities: refreshCapabilities(this.#pendingRequest.mode) } });
@@ -2732,8 +2741,9 @@ export class LocalCompanionRefreshController {
         onReuseDiagnostic: runTiming.recordReuse,
         onOriginDiagnostic: runTiming.recordOrigin,
         onQuotaReady: async (quota) => {
-          if (!isCurrent()) return;
+          if (!isCurrent() || quotaReadyReceived) return;
           quotaReadyReceived = true;
+          this.#recordQuotaRead(quota);
           if (quota?.recordWritten === true && !quota.errorCode) await publishQuota();
           else this.#quota = { status: quota?.attempted === true ? "failed" : "skipped",
             errorCode: quota?.errorCode ? safeCollectorErrorCode(quota.errorCode) : null, publishedAt: null };
@@ -2816,7 +2826,10 @@ export class LocalCompanionRefreshController {
           this.#notifyTerminalFailure();
           return;
         }
-        if (!(mode === "quick" && quickResultReloadPublished)) {
+        // A failed read has no new evidence. Keep the last-good snapshot intact.
+        const quotaReadFailed = quotaReadyReceived && this.#quota.status === "failed"
+          && this.#quota.errorCode !== "quota_publication_failed";
+        if (!(mode === "quick" && (quickResultReloadPublished || quotaReadFailed))) {
           this.#publication = "running";
           this.#notify();
           await timer.measure("snapshot_reload", () => this.#dataStore.reload({
@@ -2848,6 +2861,7 @@ export class LocalCompanionRefreshController {
             ? { failedStep: "collector", failureCode: safeCollectorErrorCode(
               result?.quotaRefresh?.errorCode ?? this.#quota.errorCode,
             ) } : null);
+        if (!quotaReadyReceived) this.#recordQuotaRead(result?.quotaRefresh);
         if (!quotaReadyReceived && result?.quotaRefresh?.errorCode) {
           this.#quota = { status: "failed", errorCode: safeCollectorErrorCode(result.quotaRefresh.errorCode), publishedAt: null };
         }

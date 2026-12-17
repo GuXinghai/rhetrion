@@ -20,7 +20,7 @@ test("Codex plan identities retain separate research plans and unknown sentinel"
 test("local browser catalog has exactly the reviewed vocabulary and no upload contract", async () => {
   await checkCodexBrowserMirror();
   const { assertReviewedModelCatalogCompleteness, ...vocabulary } = catalog;
-  assert.equal(assertReviewedModelCatalogCompleteness().identityCount, 47);
+  assert.equal(assertReviewedModelCatalogCompleteness().identityCount, 48);
   assert.deepEqual(Object.keys(browser), Object.keys(vocabulary).sort());
   for (const [key, value] of Object.entries(vocabulary)) {
     if (typeof value !== "function") assert.deepEqual(browser[key], value, key);
@@ -38,5 +38,26 @@ test("research plans survive browser quota normalization with observed percentag
     }] } });
     assert.equal(payload.timeline.quota[0].planType, planType);
     assert.equal(payload.timeline.quota[0].usedPercent, 17);
+  }
+});
+
+test("performance order is a frozen, exact subset independent of pricing and enum order", () => {
+  const ids = catalog.CODEX_PERFORMANCE_MODEL_IDS;
+  assert.ok(Object.isFrozen(ids));
+  assert.equal(ids.length, 46);
+  assert.equal(ids[0], "gpt-6.3-astra");
+  assert.equal(catalog.reviewedModelIdentity(ids[0]).label, "GPT-6.3 Astra");
+  assert.deepEqual(catalog.REVIEWED_CODEX_MODEL_IDS.filter(id => !ids.includes(id)),
+    ["codex-auto-review", "gpt-6.1-astra"]);
+  const priorOrder = [
+    "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra",
+    "gpt-6-sol", "gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.6-luna",
+    "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark", "gpt-5.3-codex",
+    "gpt-5.2-codex", "gpt-5.2",
+  ];
+  assert.deepEqual(ids.filter(id => priorOrder.includes(id)), priorOrder);
+  for (const id of ids) {
+    assert.equal(catalog.reviewedModelIdentity(id)?.id, id);
+    assert.ok(browser.reviewedModelIdentity(id)?.label);
   }
 });

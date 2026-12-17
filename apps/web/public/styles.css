@@ -2649,6 +2649,7 @@ body .allowance-model-spark { --allowance-color: color-mix(in srgb, var(--ink) 6
 .work-usage-children .cache-drop-thread-cell { padding-inline-start: calc(var(--pad-tile) + var(--space-5) + var(--space-3)); }
 
 .work-usage-model-toggle { display: inline-flex; margin-inline-end: 6px; }
+.work-usage-table .cache-drop-thread-cell { min-width: 12rem; }
 .work-usage-table .cache-drop-thread-content { display: inline-block; width: calc(100% - 32px); vertical-align: top; }
 .work-usage-table .cache-drop-thread-link { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .work-usage-primary-model { padding-inline-start: 22px; }
@@ -2793,6 +2794,8 @@ body > .topbar {
   gap: 14px;
   padding-inline: 24px;
 }
+/* Status stays at the right edge when a page hides its period controls. */
+body > .topbar .top-actions { grid-column: -2 / -1; }
 .reporting-period-toolbar { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .reporting-period-toolbar[hidden] { display: none; }
 .reporting-period-toolbar .segmented-control { display: inline-flex; flex-wrap: nowrap; }
@@ -3800,6 +3803,13 @@ body[data-dashboard-page] #overview-screen { display: block; }
   max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .refresh-notice > summary span { flex: none; text-decoration: underline; }
+#quota-retry {
+  flex: none; border: 0; background: transparent; color: inherit; padding: 4px 0;
+  font: inherit; font-size: 13px; text-decoration: underline; cursor: pointer;
+}
+#quota-retry:hover { text-decoration-thickness: 2px; }
+#quota-retry:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+#quota-retry:disabled { opacity: .55; cursor: default; }
 .refresh-notice-content {
   position: absolute; z-index: 100; top: calc(100% + 12px); right: auto; left: 0;
   width: min(420px, calc(100vw - 32px)); max-height: 60vh; overflow: auto;

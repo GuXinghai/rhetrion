@@ -14,7 +14,8 @@ const timestamp = value => count(value) && value <= 8_640_000_000_000_000;
 const nullable = value => value === null || count(value);
 const model = value => typeof value === "string" && /^[a-zA-Z0-9._:/-]{1,200}$/u.test(value);
 const alias = (value, prefix) => typeof value === "string" && new RegExp(`^${prefix}-[1-9][0-9]{0,5}$`, "u").test(value);
-const group = (value, prefix) => value === "unassigned" || prefix === "p" && value === "non-project" || alias(value, prefix);
+const publicProject = value => value === "non-project" || value === "ssh-remote";
+const group = (value, prefix) => value === "unassigned" || prefix === "p" && publicProject(value) || alias(value, prefix);
 // Keep the latest report per period/scope, but require its covered instant to
 // match whenever the caller requests an exact shared reporting window.
 const keyFor = query => hash([query.period, query.scope ?? null]);
@@ -58,7 +59,7 @@ function project(query, result) {
       || result.cells.length > 50_000 || !matchesEnd(query, result.toMs)) return null;
   const aliases = { threads: new Map(), projects: new Map(), worktrees: new Map() };
   const rename = (kind, value) => {
-    if (kind !== "threads" && value === "unassigned" || kind === "projects" && value === "non-project") return value;
+    if (kind !== "threads" && value === "unassigned" || kind === "projects" && publicProject(value)) return value;
     const map = aliases[kind];
     if (!map.has(value)) map.set(value, `${kind[0]}-${map.size + 1}`);
     return map.get(value);
@@ -93,8 +94,8 @@ function restore(record) {
   };
 }
 
-export function createWorkUsageSnapshotStore({ createStore, snapshotFile, codexHome, indexFile }) {
-  const source = hash([codexHome, indexFile]);
+export function createWorkUsageSnapshotStore({ createStore, snapshotFile, codexHome, indexFile, pricingVersion = null }) {
+  const source = hash([codexHome, indexFile, pricingVersion]);
   const store = createStore({ snapshotFile, schemaVersion: SCHEMA,
     validate: value => exact(value, ["source", "entries"]) && value.source === source
       && Array.isArray(value.entries) && value.entries.length <= 4

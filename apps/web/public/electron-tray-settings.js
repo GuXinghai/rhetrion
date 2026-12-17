@@ -87,11 +87,11 @@ export function createTraySettingsController({ documentRef, bridge, localizer } 
   const undo = node("button", t("undo"), "button");
   const restore = node("button", t("restore"), "button");
   undo.type = restore.type = "button";
-  actions.append(undo, restore);
   listen(undo, "click", () => { if (previous) void save(previous, { undoing: true }); });
   listen(restore, "click", () => void save(null, { restoring: true }));
   const previewButton = node("button", t("openPreview"), "button button-quiet");
   previewButton.type = "button";
+  actions.append(undo, restore, previewButton);
   const dialog = node("dialog", undefined, "settings-tray-dialog");
   dialog.setAttribute("aria-label", t("preview"));
   const closePreview = node("button", t("closePreview"), "button button-quiet settings-preview-close");
@@ -99,7 +99,7 @@ export function createTraySettingsController({ documentRef, bridge, localizer } 
   dialog.append(closePreview, preview);
   listen(previewButton, "click", () => dialog.showModal?.());
   listen(closePreview, "click", () => dialog.close?.());
-  root.replaceChildren(previewButton, controls, dialog, actions, notice);
+  root.replaceChildren(controls, actions, dialog, notice);
 
   function renderPreview() {
     const missing = exampleState === "offline";

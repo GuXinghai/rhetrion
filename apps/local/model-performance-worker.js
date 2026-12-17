@@ -177,12 +177,12 @@ async function run() {
     for (const { range, requests } of groups.values()) {
       let rows;
       try {
-        rows = readTimingRows(store, { range, supplement });
+        rows = readTimingRows(store, { range, supplement, currentSpeedOnly: true });
       } catch (error) {
         if (error.message !== 'export_limit' && !supplement) throw error;
         try {
           if (!supplement) throw error;
-          rows = readTimingRows(store, { range });
+          rows = readTimingRows(store, { range, currentSpeedOnly: true });
           degraded = true; passFailed = true;
           diagnostics.add('timing_store_failed');
         } catch (fallbackError) {

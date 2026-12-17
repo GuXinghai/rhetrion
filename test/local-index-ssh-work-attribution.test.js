@@ -66,6 +66,7 @@ test("an exact late local copy attributes one retained SSH response to the same 
   const remote = await inspect(late);
   assert.equal(remote.usage.length, 1);
   assert.deepEqual(remote.cells[0].worktrees, ["unassigned"]);
+  assert.deepEqual(remote.cells[0].projects, ["ssh-remote"]);
 
   await writeFile(localFile, entries.join(""));
   await refresh(late);
@@ -77,6 +78,12 @@ test("an exact late local copy attributes one retained SSH response to the same 
   assert.deepEqual(local.cells.flatMap(cell => cell.worktrees), ["synthetic-tree"]);
   assert.deepEqual(repaired.cells.flatMap(cell => cell.worktrees), ["synthetic-tree"]);
   assert.equal(repaired.cells[0].events, 1);
+  assert.deepEqual(repaired.cells.flatMap(cell => cell.projects), ["unassigned"]);
+  assert.equal(repaired.cells[0].tokens, remote.cells[0].tokens);
+  // The local copy also supplies model evidence missing in the remote fact.
+  assert.equal(remote.cells[0].costUsdExact, null);
+  assert.equal(repaired.cells[0].costUsdExact, local.cells[0].costUsdExact);
+  assert.equal(repaired.cells[0].costUsdExact, "0.00648");
   assert.deepEqual(repaired.cells[0].threads, local.cells[0].threads);
   assert.equal((await refresh(late)).unchanged, true);
 
@@ -94,6 +101,7 @@ test("an exact late local copy attributes one retained SSH response to the same 
   const retreated = await inspect(late);
   assert.deepEqual(retreated.usage, remote.usage);
   assert.deepEqual(retreated.cells[0].worktrees, ["unassigned"]);
+  assert.deepEqual(retreated.cells[0].projects, ["ssh-remote"]);
   const cleaned = openLocalIndexStore(late);
   try {
     repairProvisional(cleaned);

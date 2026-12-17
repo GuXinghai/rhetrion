@@ -1,8 +1,13 @@
 import { win32, isAbsolute, join } from "node:path";
+import { lstat } from "node:fs/promises";
 import { TextDecoder } from "node:util";
 import { createLocalCodexMetadataFilesystem } from "./local-codex-metadata-filesystem.js";
+import { withCodexMetadataDatabase } from "./local-codex-thread-store.js";
 
 const GLOBAL_STATE_FILE = ".codex-global-state.json";
+const GLOBAL_DATABASE = ".codex-global-state.sqlite";
+const HOSTS = "thread-project-membership-host-ids";
+const SETTINGS = ["local-projects", "thread-project-assignments", "projectless-thread-ids", HOSTS];
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 const MAX_JSON_DEPTH = 64;
@@ -148,7 +153,14 @@ function parseMemberships(document, platform) {
     ? document["thread-project-assignments"] : {};
   const rawProjectless = Object.hasOwn(document, "projectless-thread-ids")
     ? document["projectless-thread-ids"] : [];
-  if (!isRecord(rawProjects) || !isRecord(rawAssignments) || !Array.isArray(rawProjectless)) return null;
+  const hosts = Object.hasOwn(document, HOSTS) ? document[HOSTS] : {};
+  if (!isRecord(rawProjects) || !isRecord(rawAssignments) || !Array.isArray(rawProjectless)
+      || !isRecord(hosts) || Object.keys(hosts).length > MAX_THREADS) return null;
+  const blocked = new Set();
+  for (const [rawId, host] of Object.entries(hosts)) {
+    const id = safeThreadId(rawId);
+    if (id && host !== "local") blocked.add(id);
+  }
 
   const projectEntries = Object.entries(rawProjects);
   const assignmentEntries = Object.entries(rawAssignments);
@@ -208,7 +220,7 @@ function parseMemberships(document, platform) {
   const threads = new Map();
   for (const threadId of threadIds) {
     const assignment = assignments.get(threadId);
-    if (conflicting.has(threadId) || assignment && projectless.has(threadId)) {
+    if (blocked.has(threadId) || conflicting.has(threadId) || assignment && projectless.has(threadId)) {
       threads.set(threadId, Object.freeze({ kind: "unknown" }));
     } else if (assignment) {
       threads.set(threadId, assignment);
@@ -216,7 +228,79 @@ function parseMemberships(document, platform) {
       threads.set(threadId, Object.freeze({ kind: "non_project" }));
     }
   }
-  return { status: "available", projects, threads };
+  return { status: "available", projects, threads, blocked };
+}
+
+async function hasDatabase(path) {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    try { await lstat(path + suffix); return true; }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
+  return false;
+}
+
+function readSettings(db, platform, signal) {
+  if (db.prepare("PRAGMA user_version").get().user_version !== 1
+      || db.prepare("PRAGMA main.table_list('settings')").get()?.type !== "table") return unavailable();
+  const columns = db.prepare("PRAGMA main.table_info(settings)").all();
+  if (columns.length !== 3 || columns.some((c, i) =>
+    c.name !== ["scope", "key", "value"][i] || c.pk !== [1, 2, 0][i])) return unavailable();
+  const document = Object.create(null);
+  let remaining = MAX_FILE_BYTES;
+  const get = db.prepare(`SELECT CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB)) BETWEEN 1 AND ?
+    THEN CAST(value AS BLOB) END AS bytes FROM main.settings WHERE scope='global' AND key=?`);
+  for (const key of SETTINGS) {
+    signal?.throwIfAborted();
+    const row = get.get(remaining, key);
+    if (!row) continue;
+    if (!row.bytes) return unavailable();
+    remaining -= row.bytes.byteLength;
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(row.bytes);
+    if (hasDuplicateJsonKeys(text)) return unavailable();
+    document[key] = JSON.parse(text);
+  }
+  if (!Object.hasOwn(document, "local-projects") && !Object.hasOwn(document, "projectless-thread-ids"))
+    return unavailable();
+  return parseMemberships(document, platform) ?? unavailable();
+}
+
+// A fork is only a candidate. Require the explicit attachment edge and a
+// terminal user parent. Never project thread content or join across hosts.
+export async function readCodexSideChatParents(codexHome, candidates, { signal } = {}) {
+  signal?.throwIfAborted();
+  if (!candidates.size) return new Map();
+  if (candidates.size > MAX_ASSIGNMENTS) return null;
+  const filesystem = createLocalCodexMetadataFilesystem();
+  try {
+    if (!await filesystem.validHome(codexHome)) return null;
+    return await withCodexMetadataDatabase(filesystem, join(codexHome, "state_5.sqlite"), db => {
+      if (db.prepare("PRAGMA main.table_list('threads')").get()?.type !== "table") return null;
+      const columns = db.prepare("PRAGMA main.table_info(threads)").all();
+      if (!columns.some(c => c.name === "id" && c.pk === 1)) return null;
+      if (!columns.some(c => c.name === "attached_thread_parent_id")) return new Map();
+      // Compare both creator fields in SQLite. Neither value is projected,
+      // and this evidence must never be used to attribute usage to an account.
+      const attached = db.prepare(`SELECT 1 FROM threads child JOIN threads parent
+        ON parent.id=child.attached_thread_parent_id
+        WHERE child.id=? AND parent.id=? AND child.thread_source='user'
+          AND parent.thread_source='user' AND parent.attached_thread_parent_id IS NULL
+          AND typeof(child.creator_account_id)='text' AND typeof(child.creator_user_id)='text'
+          AND length(trim(child.creator_account_id)) BETWEEN 1 AND 256
+          AND length(trim(child.creator_user_id)) BETWEEN 1 AND 256
+          AND child.creator_account_id=parent.creator_account_id COLLATE BINARY
+          AND child.creator_user_id=parent.creator_user_id COLLATE BINARY`);
+      const parents = new Map();
+      for (const [id, parent] of candidates) {
+        signal?.throwIfAborted();
+        if (safeThreadId(id) && safeThreadId(parent) && id !== parent && attached.get(id, parent))
+          parents.set(id, parent);
+      }
+      return parents;
+    });
+  } catch {
+    signal?.throwIfAborted();
+    return null;
+  }
 }
 
 /**
@@ -236,6 +320,12 @@ export async function readCodexLocalProjectMemberships(codexHome, {
     signal?.throwIfAborted();
     if (!await filesystem.validHome(codexHome)) return unavailable();
     signal?.throwIfAborted();
+    const database = join(codexHome, GLOBAL_DATABASE);
+    if (await hasDatabase(database)) {
+      const current = await withCodexMetadataDatabase(filesystem, database, db => readSettings(db, platform, signal));
+      signal?.throwIfAborted();
+      return current;
+    }
     const path = join(codexHome, GLOBAL_STATE_FILE);
     const opened = await filesystem.openFile(path);
     handle = opened.handle;
@@ -266,7 +356,7 @@ export async function readCodexLocalProjectMemberships(codexHome, {
     const after = await handle.stat();
     const named = await filesystem.namedStat(path, handle);
     if (!sameStat(filesystem, before, after) || !sameStat(filesystem, before, named)
-        || after.size !== offset) return unavailable();
+        || after.size !== offset || await hasDatabase(database)) return unavailable();
   } catch (error) {
     if (signal?.aborted) signal.throwIfAborted();
     failed = true;

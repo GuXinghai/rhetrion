@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, writeFile } from "./helpers/windows-source-fixture.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { open, readFile, rename, rm, stat, symlink } from "node:fs/promises";
+import { link, open, readFile, rename, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as zlib from "node:zlib";
@@ -69,6 +69,28 @@ function safeCode(code) {
     return true;
   };
 }
+
+nativeTest("compressed rollout aliases are readable but a changing link count invalidates decoding", async t => {
+  const value = await fixture(t);
+  const text = jsonl([meta(A), context(), tokens(100)]);
+  await compressed(value.path(A), text);
+  await link(value.path(A), join(value.root, "synthetic-compressed-peer"));
+  assert.equal((await consume(value.path(A))).toString(), text);
+  const discovered = await discover(value.root);
+  assert.equal(discovered.length, 1);
+  assert.equal(scanner.codexRolloutDiscoveryReceipt(discovered).skippedSourceCount, 0);
+  const first = await refreshCodexHome(value.root);
+  assert.equal(first.sourcesQuarantined, 0);
+  await assert.rejects((async () => {
+    let changed = false;
+    for await (const _chunk of readCompressedRolloutBytes(value.path(A))) {
+      if (!changed) {
+        changed = true;
+        await link(value.path(A), join(value.root, "synthetic-new-compressed-peer"));
+      }
+    }
+  })(), { code: "codex_rollout_source_changed" });
+});
 
 test("a runtime without native Zstd keeps explicit unsupported discovery coverage", async (t) => {
   const value = await fixture(t);

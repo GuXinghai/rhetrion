@@ -731,6 +731,8 @@ function updateLocalActionButtons() {
   if (companionCheck) companionCheck.disabled = localActionBusy;
   const connectionCheck = $("#connection-check");
   if (connectionCheck) connectionCheck.disabled = localActionBusy;
+  const quotaRetry = $("#quota-retry");
+  if (quotaRetry) quotaRetry.disabled = localActionBusy || refreshActive || !allowed || localRefreshPaused || !localRefreshPauseReady;
   const cancel = $("#cancel-refresh");
   cancel.hidden = $("#refresh-button").getAttribute("data-sidebar-refresh") === "true" || !refreshCoordinator.state().running;
   cancel.disabled = refreshCoordinator.state().cancelling;
@@ -948,6 +950,7 @@ function renderGlobalState() {
 // messages. They run again on every render, so a language change re-composes
 // the sentence instead of leaving the old language's words in place.
 function showConnectionNotice({
+  retryQuota = false,
   title,
   titleKey = null,
   titleFn = null,
@@ -961,6 +964,7 @@ function showConnectionNotice({
   showCheck = false,
 }) {
   visibleConnectionNotice = {
+    retryQuota,
     copy,
     copyKey,
     copyFn,
@@ -993,6 +997,7 @@ function renderConnectionNotice() {
   } = visibleConnectionNotice;
   const notice = $("#connection-notice");
   notice.className = `refresh-notice notice-${kind}`;
+  $("#quota-retry").hidden = !visibleConnectionNotice.retryQuota;
   if (titleFn) {
     setRawText($("#connection-title"), titleFn());
   } else if (titleKey) {
@@ -1058,6 +1063,7 @@ async function copyConnectionErrors() {
 
 function hideConnectionNotice() {
   visibleConnectionNotice = null;
+  $("#quota-retry").hidden = true;
   $("#connection-notice").open = false;
   $("#connection-notice").hidden = true;
 }
@@ -1395,8 +1401,12 @@ function renderCurrentObservationConnectionState() {
 
 function publishRefreshResultNotice(refresh) {
   if (!refresh || !["succeeded", "degraded", "failed"].includes(refresh.status)) return;
-  const disposition = quotaRefreshDisposition(refresh);
-  const errors = Array.isArray(refresh.errors) && refresh.errors.length > 0 ? refresh.errors : undefined;
+  const quiet = [1, 2].includes(refresh.quota?.consecutiveFailures)
+    && refresh.quota.errorCode && refresh.quota.errorCode !== "quota_publication_failed";
+  const disposition = quiet ? null : quotaRefreshDisposition(refresh);
+  const codes = Array.isArray(refresh.errors) ? refresh.errors.filter(code =>
+    !quiet || code !== refresh.quota.errorCode || (refresh.failedStep !== "collector" && code === refresh.failureCode)) : [];
+  const errors = codes.length ? codes : undefined;
   const receipt = refreshResultReceipt(refresh);
   if (receipt !== null && receipt === lastRefreshResultReceipt) return;
   if (receipt !== null) lastRefreshResultReceipt = receipt;
@@ -1413,6 +1423,17 @@ function publishRefreshResultNotice(refresh) {
   const sshStatus = refresh.result?.unifiedIndex?.sshCoverage?.status;
   const sshCopyKey = sshStatus === "partial" ? "refresh.ssh.partialCopy"
     : sshStatus === "configuration_invalid" ? "refresh.ssh.invalidCopy" : null;
+
+  // Quota polls cannot confirm that an earlier usage failure has recovered.
+  const retained = refresh.mode !== "quick" ? null
+    : refreshResultNotice?.retryQuota ? refreshResultNotice.retained
+    : refreshResultNotice?.titleKey === "refresh.quota.checkedTitle" ? null : refreshResultNotice;
+  if (retained && disposition !== "failed") {
+    refreshResultNotice = retained;
+    showConnectionNotice(retained);
+    return;
+  }
+  if (quiet && refresh.failedStep === "collector" && !errors && !sshCopyKey) return;
 
   if (refresh.status === "degraded") {
     const unifiedIndex = refresh.result?.unifiedIndex ?? null;
@@ -1454,6 +1475,12 @@ function publishRefreshResultNotice(refresh) {
       return [degradedCopy, quotaCopy, sshCopyKey ? t(sshCopyKey) : ""].filter(Boolean).join(" ");
     };
     refreshResultNotice = {
+      retryQuota: disposition === "failed",
+      retained: usageFailed && disposition === "failed" ? {
+        titleKey: "refresh.usageFailureTitle", kind: "error",
+        errors: codes.filter(code => code !== refresh.quota?.errorCode || code === refresh.failureCode),
+        copyKey: "refresh.degradedGenericCopy", copyValues: { code: refresh.failureCode ?? "unified_index" },
+      } : retained,
       titleKey: usageFailed
         ? disposition === "failed" ? "refresh.usageQuotaFailureTitle" : "refresh.usageFailureTitle"
         : disposition === "failed"
@@ -1475,6 +1502,7 @@ function publishRefreshResultNotice(refresh) {
   if (disposition === "failed" || disposition === "no-new") {
     refreshResultNotice = disposition === "failed"
       ? {
+        retryQuota: true,
         titleKey: "refresh.quota.failureTitle",
         ...(errors ? { errors } : quotaRefreshFailureMessage(refresh)),
         kind: "warning",
@@ -9890,6 +9918,10 @@ $("#setup-refresh").addEventListener("click", () => {
 $("#cancel-refresh").addEventListener("click", cancelLocalAnalysis);
 $("#open-installed-app").addEventListener("click", openInstalledApp);
 $("#connection-check").addEventListener("click", checkLocalSetup);
+$("#quota-retry").addEventListener("click", () => {
+  $("#connection-notice").open = false;
+  void requestRefresh({ quotaOnly: true });
+});
 $("#connection-copy-errors").addEventListener("click", copyConnectionErrors);
 $("#companion-check").addEventListener("click", checkLocalSetup);
 $("#setup-check-again").addEventListener("click", checkLocalSetup);

@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { createLocalRefreshTimer } from "./local-refresh-timing.js";
-import { APP_INTRADAY_PRICE_CHANGE_TIMES_MS, APP_PRICE_REGISTRY_MANIFEST } from "@app-usagemonitor/accounting";
+import { localPriceManifest as APP_PRICE_REGISTRY_MANIFEST } from "./local-api-billing.js";
+import { APP_INTRADAY_PRICE_CHANGE_TIMES_MS } from "@app-usagemonitor/accounting";
 import {
   createWorkUsageProjectResolver,
   createCodexWorkUsageProjectResolver,
   readCodexLocalProjectMemberships,
+  readCodexSideChatParents,
   readCodexLocalThreadUsageRelations,
 } from "./platform/index.js";
 import { createWorkUsageAccumulator, workUsageError } from "./reporting/index.js";
@@ -116,13 +118,24 @@ export async function readLocalIndexWorkUsage({
   const directoryId = hasResponseWork
     ? "CASE WHEN w.session_id IS NULL THEN u.work_directory_id ELSE w.directory_id END"
     : "u.work_directory_id";
-  const sessionRows = database.prepare(`${context} SELECT id, session_local, session_uuid FROM session WHERE id IN
-    (SELECT DISTINCT ${sessionId} FROM usage_event u ${contextJoin} WHERE u.observed_at_ms>=?1 AND u.observed_at_ms<?2
-      AND ${committedPredicate("u")}) LIMIT 25001`).all(windowFrom, windowTo);
+  const sessionRows = database.prepare(`${context} SELECT s.id, s.session_local, s.session_uuid,
+    CASE WHEN MIN(u.account_scope_id)=MAX(u.account_scope_id) THEN MIN(u.account_scope_id) END AS scope_id
+    FROM usage_event u ${contextJoin} JOIN session s ON s.id=${sessionId}
+    WHERE u.observed_at_ms>=?1 AND u.observed_at_ms<?2 AND ${committedPredicate("u")}
+    GROUP BY s.id LIMIT 25001`).all(windowFrom, windowTo);
   if (sessionRows.length > 25_000) throw workUsageError("work_usage_capacity_exceeded");
   const sessions = new Map(sessionRows.map(row => [Number(row.id), { local: row.session_local,
     uuid: UUID.test(row.session_uuid ?? "") ? row.session_uuid.toLowerCase() : null }]));
   const threadIds = [...new Set([...sessions.values()].map(session => session.uuid).filter(Boolean))];
+  // An index scope is a partition boundary only. Sidechat owner equality
+  // is separately required in Codex, even in the unattributed partition.
+  const scopeByThread = new Map();
+  for (const row of sessionRows) {
+    const uuid = sessions.get(Number(row.id)).uuid;
+    if (!uuid) continue;
+    const scope = row.scope_id;
+    scopeByThread.set(uuid, scopeByThread.has(uuid) && scopeByThread.get(uuid) !== scope ? null : scope);
+  }
   const threadPositions = new Map(threadIds.map((id, index) => [id, index]));
   // Batch only the requested sessions, retaining at most 33 distinct paths
   // per session (the ancestry reader refuses more than 32). Verified parents
@@ -162,8 +175,14 @@ export async function readLocalIndexWorkUsage({
       signal, sourcePaths, knownThreadIds: new Set(memberships.threads.keys()), includeProjectAncestry: true,
       diagnosticTimer: timing,
     }));
+  const forks = new Map();
+  for (const [uuid, relation] of threadRelations) {
+    if (relation.root === uuid && relation.rootFork && !memberships.blocked?.has(uuid)
+        && !memberships.blocked?.has(relation.rootFork)) forks.set(uuid, relation.rootFork);
+  }
+  const sideChats = await readCodexSideChatParents(codexHome, forks, { signal });
   timing.flush();
-  metadataAvailable = memberships.status === "available";
+  metadataAvailable = memberships.status === "available" && sideChats !== null;
   try {
     deviceSalt = await readExistingDeviceSalt(
       secretFile ?? defaultLocalUnifiedIndexSecretPath(indexFile),
@@ -234,6 +253,7 @@ export async function readLocalIndexWorkUsage({
   });
 
   const resolveOwnership = createCodexWorkUsageProjectResolver({ memberships, relations: threadRelations,
+    sideChats, scopeByThread,
     digest: (kind, value) => localDigest(deviceSalt, `work-usage-${kind}`, value).toString("hex"),
   });
   const ownership = new Map();
@@ -274,6 +294,7 @@ export async function readLocalIndexWorkUsage({
     codexHome,
     deviceSalt,
     threadRelations,
+    sideChats,
     projects,
     worktrees,
     metadata: () => ({
@@ -365,7 +386,10 @@ export async function readLocalIndexWorkUsage({
       observedAtMs: firstAt, lastAtMs: lastAt,
       accountScopeId: Number(row.account_scope_id), sessionLocal: session.local, sessionUuid: session.uuid,
       modelId, components, statusOnly,
-      project: projectFor(session.uuid, directoryId),
+      // Use the effective work session after exact local-copy reconciliation.
+      // The pricing session remains independent of display attribution.
+      project: sshSessions.has(Number(row.session_id))
+        ? { project: "ssh-remote" } : projectFor(session.uuid, directoryId),
       cacheWriteAssumedZero: (prov & 2) !== 0, partial: (prov & 1) !== 0,
       price: statusOnly ? { amount: null, status: "unpriced" } : priceOf({
         observedAt: new Date(firstAt).toISOString(), model: modelId,
@@ -445,6 +469,7 @@ export function createWorkUsageCollectorCore({
   codexHome,
   deviceSalt = null,
   threadRelations = null,
+  sideChats = null,
   projects = {},
   worktrees = {},
   metadata = () => ({
@@ -486,7 +511,7 @@ export function createWorkUsageCollectorCore({
         ? fact.sessionUuid.toLowerCase()
         : null;
       if (uuid) state.threadLookup[uuid] = thread;
-      state.threads[thread] = { uuid };
+      state.threads[thread] = { uuid, ...(sideChats?.has(uuid) ? { sideChat: true } : {}) };
     }
     for (const period of active) {
       let bucket = state.periods.get(period.id);
@@ -612,7 +637,7 @@ export function createWorkUsageCollectorCore({
       metadata: {
         method: "codex_explicit_project_membership",
         usageClassification: "verified-quota-status-v2",
-        resolverVersion: "work-location-v5-codex-project-membership",
+        resolverVersion: "work-location-v6-codex-attachments",
         discoveryFingerprint: described.discoveryFingerprint,
         observationDigest: described.observationDigest,
         observedAt: Date.now(),

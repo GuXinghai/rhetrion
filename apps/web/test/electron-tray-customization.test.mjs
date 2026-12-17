@@ -124,7 +124,16 @@ test("tray preview opens only in a modal and closes without changing saved prefe
   const controller = createTraySettingsController({documentRef:doc,bridge:{async setTrayPreferences(){writes++;},async restoreTrayDefaults(){writes++;}}});
   const dialog=doc.root.all().find((node)=>node.tagName==="dialog");
   let open=false; dialog.showModal=()=>{open=true;}; dialog.close=()=>{open=false;};
-  const button=doc.root.children[0]; assert.equal(button.tagName,"button");
+  const [controls, actions] = doc.root.children;
+  assert.equal(controls.className, "settings-tray-grid");
+  assert.equal(actions.className, "settings-tray-actions");
+  assert.deepEqual(actions.children.map(child => child.attributes["data-i18n"]), [
+    "electron.trayCustomization.undo",
+    "electron.trayCustomization.restore",
+    "electron.settings.trayCustomization.openPreview",
+  ]);
+  const button = actions.children.at(-1);
+  assert.equal(button.tagName, "button");
   await button.dispatch("click"); assert.equal(open,true);
   await dialog.children[0].dispatch("click"); assert.equal(open,false);
   assert.equal(writes,0);

@@ -286,7 +286,8 @@ async function readAutoReviewParent(codexHome, rolloutPath, id, filesystem, usag
     const relation = filesystem.same(before, after)
         && before.size === after.size && before.mtimeMs === after.mtimeMs
         && filesystem.same(before, await filesystem.namedStat(path, handle))
-      ? includeWorker ? { parentId: root ? null : parentId, origin: verified ? "auto_review" : null } : parentId
+      ? includeWorker ? { parentId: root ? null : parentId, origin: verified ? "auto_review" : null,
+        fork: root ? threadId(record.payload.forked_from_id) : null } : parentId
       : null;
     finishValidate?.();
     signal?.throwIfAborted();
@@ -327,17 +328,18 @@ async function readSourceUsageRelations(codexHome, ids, sourcePaths, knownThread
       if (knownThreadIds.has(id)) selected.set(id, { parentId: null, origin: null });
       continue;
     }
-    let accepted = null, invalid = false;
+    let accepted = null, invalid = false, conflictingFork = false;
     for (const path of paths) {
       if (++reads > 50_000) return new Map();
       const record = await readAutoReviewParent(codexHome, path, id, filesystem, true, true, diagnosticTimer, signal);
       if (!record || accepted && (accepted.parentId !== record.parentId || accepted.origin !== record.origin)) {
         invalid = true; break;
       }
+      if (accepted && accepted.fork !== record.fork) conflictingFork = true;
       accepted = record;
     }
     if (invalid || !accepted) continue;
-    selected.set(id, accepted);
+    selected.set(id, conflictingFork ? { ...accepted, fork: null } : accepted);
     if (accepted.parentId) pending.add(accepted.parentId);
   }
   return selected;
@@ -397,6 +399,24 @@ async function retryMetadataDatabaseCloses() {
     pendingMetadataDatabaseCloses.delete(pending);
     await closeMetadataDatabase(pending.database, pending.guard, pending.slot);
   }
+}
+
+// Project metadata uses the same bounded lease lifetime as the thread readers.
+// Only publish a result after a complete read transaction and guard recheck.
+export async function withCodexMetadataDatabase(filesystem, file, read) {
+  await retryMetadataDatabaseCloses();
+  const slot = reserveMetadataDatabaseSlot();
+  let guard, db;
+  try {
+    guard = await filesystem.guardDatabase(file);
+    if (!await guard.validate()) throw new Error("local_metadata_unavailable");
+    db = openMetadataDatabase(guard.databasePath, { readOnly: true, timeout: 500 });
+    db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN");
+    const result = read(db);
+    db.exec("COMMIT");
+    if (!await guard.validate()) throw new Error("local_metadata_unavailable");
+    return result;
+  } finally { await closeMetadataDatabase(db, guard, slot); }
 }
 
 function reportOriginDiagnostic(observer, code, count = 1) {
@@ -697,6 +717,8 @@ export async function readCodexLocalThreadUsageRelations(codexHome, threadIds, {
     // Never attach to a missing, cyclic, or internal-review terminal parent.
     if (!valid || blockedReviewTerminal) current = id;
     return [id, { root: current, autoReview,
+      ...(includeProjectAncestry && valid && !blockedReviewTerminal && selected.get(current)?.fork
+        ? { rootFork: selected.get(current).fork } : {}),
       ...(includeProjectAncestry ? { ancestors: valid && !blockedReviewTerminal ? ancestors : [],
         ancestryKnown: valid && !blockedReviewTerminal } : {}),
       ...(includeOriginEvidence ? {originKnown:selected.has(id)} : {}) }];

@@ -17,9 +17,97 @@ import {
   validateOfficialPriceRegistry,
 } from "../packages/accounting/src/price-registry.js";
 import { sha256Json } from "./helpers/pricing-hash.js";
+import { localBillingRegistry, localPriceManifest } from "../src/local-api-billing.js";
+
+test("desktop prices separate bands and exact Astra thirds without modifying the source registry", () => {
+  const versions = new Set();
+  const hashes = new Set();
+  for (const [longContext, astraThird, short, long] of [
+    [true, true, "48.4", "76.8"], [true, false, "145.2", "230.4"],
+    [false, true, "48.4", "48.4"], [false, false, "145.2", "145.2"],
+  ]) {
+    const { cards, manifest } = localBillingRegistry({ longContext, astraThird });
+    versions.add(manifest.version);
+    hashes.add(manifest.sha256);
+    assert.equal(manifest.sha256, sha256Json(cards));
+    assert.equal(manifest.temporaryAdjustments.length, astraThird ? 2 : 0);
+    if (longContext && !astraThird) {
+      assert.equal(cards, APP_OFFICIAL_PRICE_CARDS);
+      assert.equal(manifest, APP_PRICE_REGISTRY_MANIFEST);
+    } else {
+      assert.equal(manifest.priceBasis, "local_api_price_estimate");
+    }
+    for (const card of cards.filter(card => card.model === "gpt-6.3-astra")) {
+      const base = APP_OFFICIAL_PRICE_CARDS.find(item => item.id === card.id);
+      assert.equal(card.source, base.source);
+      assert.equal(card.metadata.provenance, base.metadata.provenance);
+      assert.equal(card.metadata.temporary_price_adjustment?.denominator, astraThird ? "3" : undefined);
+      for (const item of card.components) {
+        if (item.unit === "token") assert.equal(item.price.per, astraThird ? "3000000" : "1000000");
+        else assert.ok(base.components.includes(item), "tool prices remain unchanged");
+      }
+    }
+    const price = (model, totalInputContextTokens) => priceCodexUsageEvent({
+      model, timestamp: "2026-12-12T00:00:00.000Z", totalInputContextTokens,
+      components: { input_uncached_tokens: 3000000, input_cache_read_tokens: 3000000,
+        input_cache_write_tokens: 0, output_text_tokens: 3000000, output_reasoning_tokens: 0 },
+    }, { priceCards: cards });
+    assert.equal(price("gpt-6.3-astra", 272000).totalUsd, short);
+    const result = price("gpt-6.3-astra", 272001);
+    assert.equal(result.totalUsd, long);
+    assert.equal(result.warnings.informational.some(w => w.code === "temporary_price_estimate"), astraThird);
+    assert.equal(price("gpt-6.2-astra", 272001).totalUsd, longContext ? "230.4" : "145.2");
+    assert.equal(price("unknown", 300000).coverageStatus, "unpriced");
+  }
+  assert.equal(versions.size, 4);
+  assert.equal(hashes.size, 4);
+  assert.equal(sha256Json(APP_OFFICIAL_PRICE_CARDS), APP_PRICE_REGISTRY_SHA256);
+  assert.throws(() => localBillingRegistry({ longContext: true, astraThird: "false" }), TypeError);
+});
 
 const GPT62_MODELS = ["gpt-6.2-astra", "gpt-6.2-sol"];
-const historicalCards = APP_OFFICIAL_PRICE_CARDS.filter((card) => !GPT62_MODELS.includes(card.model));
+const historicalCards = APP_OFFICIAL_PRICE_CARDS.filter((card) => !GPT62_MODELS.includes(card.model) && card.model !== "gpt-6.3-astra");
+
+test("GPT-6.3 Standard defaults to the reviewed rates and keeps unsupported tiers unpriced", () => {
+  const cards = OPENAI_OFFICIAL_PRICE_CARDS.filter(card => card.model === "gpt-6.3-astra");
+  assert.equal(cards.length, 2);
+  assert.equal(localPriceManifest, APP_PRICE_REGISTRY_MANIFEST);
+  assert.deepEqual(APP_PRICE_REGISTRY_MANIFEST.temporaryAdjustments, []);
+  const source = APP_PRICE_REGISTRY_MANIFEST.sources.find(entry =>
+    entry.evidenceVersion === "openai-gpt63-api-pricing-reviewed-2026-12-12");
+  assert.equal(sha256Json(NORMALIZED_PRICE_EVIDENCE_ROWS.openaiGpt63), source.evidenceSha256);
+  assert.ok(cards.every(card => card.metadata.provenance.evidence_sha256 === source.evidenceSha256
+    && card.source.version === source.evidenceVersion && card.service_tier === "standard"
+    && card.metadata.provenance.vendor_effective_from === null && !card.metadata.temporary_price_adjustment));
+  assert.equal(sha256Json(APP_OFFICIAL_PRICE_CARDS.filter(card => card.model !== "gpt-6.3-astra")),
+    "6169141f3235887bcbb406f49e545a6ec8394d2d17e6a21d6828a3ca5a659930");
+  const third = localBillingRegistry({ longContext: true, astraThird: true });
+  for (const [context, expected, estimate] of [[272000, "175.2", "58.4"], [272001, "290.4", "96.8"]]) {
+    const event = { model: "gpt-6.3-astra", timestamp: "2026-12-12T00:00:00.000Z",
+      totalInputContextTokens: context,
+      components: { input_uncached_tokens: 3000000, input_cache_read_tokens: 3000000,
+        input_cache_write_tokens: 3000000, output_text_tokens: 3000000, output_reasoning_tokens: 0 },
+      componentAvailability: { input_uncached_tokens: true, input_cache_read_tokens: true,
+        input_cache_write_tokens: true, output_text_tokens: true, output_reasoning_tokens: true },
+    };
+    const result = priceCodexUsageEvent(event);
+    assert.equal(result.totalUsd, expected);
+    assert.equal(result.coverageStatus, "fully_priced");
+    assert.ok(!result.warnings.informational.some(w => w.code === "temporary_price_estimate"));
+    const adjusted = priceCodexUsageEvent(event, { priceCards: third.cards });
+    assert.equal(adjusted.totalUsd, estimate);
+    assert.equal(adjusted.coverageStatus, result.coverageStatus);
+    assert.deepEqual(adjusted.selectedPriceCardIds, result.selectedPriceCardIds);
+    assert.ok(adjusted.warnings.informational.some(w => w.code === "temporary_price_estimate"));
+  }
+  for (const tier of ["batch", "priority", "ultrafast", "flex"]) {
+    const result = priceCodexUsageEvent({ model: "gpt-6.3-astra", timestamp: "2026-12-12T00:00:00.000Z",
+      totalInputContextTokens: 100, components: { input_uncached_tokens: 100 }, componentAvailability: { input_uncached_tokens: true },
+    }, { apiServiceTier: tier });
+    assert.equal(result.coverageStatus, "unpriced");
+    assert.ok(result.warnings.coverage.some(w => w.code === "service_tier_exact_card_missing"));
+  }
+});
 
 // Registry-content tests use RunCost directly. Public timestamp and exact-tier
 // policy is asserted separately through the accounting package below.
@@ -63,14 +151,14 @@ test("Terra 6.1 appends independent cards without changing existing price eviden
 test("registry validates and preserves exact decimal strings and provenance", () => {
   assert.equal(validateOfficialPriceRegistry(), APP_OFFICIAL_PRICE_CARDS);
   assert.equal(APP_OFFICIAL_PRICE_CARDS.every((card) => card.provider === "openai"), true);
-  assert.equal(OPENAI_OFFICIAL_PRICE_CARDS.length, 198);
+  assert.equal(OPENAI_OFFICIAL_PRICE_CARDS.length, 200);
   assert.equal(PROVIDER_TOOL_PRICE_CARDS.length, 1);
   const batch54 = OPENAI_OFFICIAL_PRICE_CARDS.find((card) => card.model === "gpt-5.4" && card.service_tier === "batch");
   assert.equal(batch54.components.find((item) => item.usage_component === "input_cache_read_tokens").price.amount, "0.13");
   assert.match(batch54.metadata.provenance.evidence_sha256, /^[a-f0-9]{64}$/);
   assert.match(APP_PRICE_REGISTRY_SHA256, /^[a-f0-9]{64}$/);
   assert.equal(APP_PRICE_REGISTRY_MANIFEST.sha256, APP_PRICE_REGISTRY_SHA256);
-  assert.equal(APP_PRICE_REGISTRY_MANIFEST.sources.length, 7);
+  assert.equal(APP_PRICE_REGISTRY_MANIFEST.sources.length, 8);
   assert.equal(batch54.metadata.provenance.vendor_effective_from, null);
   assert.equal(OPENAI_PRICE_EVIDENCE_START_DATE, "2026-07-26");
   assert.equal(batch54.effective.from, undefined);

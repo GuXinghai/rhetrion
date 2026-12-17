@@ -15,9 +15,12 @@ const REPOSITORY_ROOT = resolve(
 // specifiers it is reviewed to carry. An empty list means the module is a
 // pure leaf. A non-empty list may only name a workspace package the
 // architecture checker already grants the reporting owner
-// (OWNER_ALLOWED_PACKAGES in scripts/check-architecture-boundaries.mjs);
+// (SOURCE_OWNER_ALLOWED_PACKAGES in scripts/check-architecture-boundaries.mjs);
 // runtime builtins and relative reaches into another owner stay forbidden.
 const REPORTING_IMPLEMENTATIONS = Object.freeze({
+  "src/reporting/model-performance.js": Object.freeze([
+    "@app-usagemonitor/codex-catalog",
+  ]),
   "src/reporting/monitoring-quality.js": Object.freeze([]),
   // The seven-day window length is the quota owner's constant. Reporting
   // reads it from that package's public entrypoint instead of restating
@@ -32,6 +35,7 @@ const REPORTING_IMPLEMENTATIONS = Object.freeze({
 });
 const REPORTING_ALLOWED_PACKAGES = Object.freeze([
   "@app-usagemonitor/accounting",
+  "@app-usagemonitor/codex-catalog",
   "@app-usagemonitor/quota-analysis",
 ]);
 const REPORTING_PUBLIC_EXPORTS = Object.freeze([
@@ -70,13 +74,17 @@ const REPORTING_PUBLIC_EXPORTS = Object.freeze([
   "workUsageError",
 ]);
 const REPORTING_CALLERS = Object.freeze([
+  "apps/local/report-progress.test.mjs",
   "apps/local/work-usage.test.mjs",
   "apps/web/test/work-usage-view.test.mjs",
+  "src/application/model-performance.js",
   "src/application/work-usage.js",
   "src/cli.js",
   "src/local-companion-data.js",
   "src/minimization-ablation.js",
   "src/replay-safe-accounting-cache.js",
+  "test/model-performance-diagnostics.test.js",
+  "test/model-performance.test.js",
   "test/monitoring-quality.test.js",
   "test/weekly-calibration.test.js",
   "test/work-usage-source.test.js",
@@ -128,7 +136,7 @@ test("all reporting callers enter through the public index", async () => {
     assert.match(callerSource, /reporting\/index\.js/u, caller);
     assert.doesNotMatch(
       (await extractEsmImports(callerSource, { sourceName: caller })).map(({ specifier }) => specifier).join("\n"),
-      /(?:\.\/|\.\.\/src\/|reporting\/)(?:monitoring-quality|weekly-calibration|work-usage)\.js/u,
+      /(?:\.\/|\.\.\/src\/|reporting\/)(?:model-performance|monitoring-quality|weekly-calibration|work-usage)\.js/u,
       caller,
     );
   }

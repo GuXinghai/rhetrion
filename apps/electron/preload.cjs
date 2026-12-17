@@ -314,6 +314,11 @@ function installDesktopBridge() {
       values,
       (value) => enumMethod("setAppearance", value, APPEARANCES),
     ),
+    setBillingPolicy: (...values) => oneArgument(
+      "setBillingPolicy", values, value => exactObject(value, ["longContext", "astraThird"], "billingPolicy")
+        && typeof value.longContext === "boolean" && typeof value.astraThird === "boolean"
+        ? invoke("setBillingPolicy", { value: { ...value } }) : rejected("billingPolicy is invalid"),
+    ),
     setUnknownSpeedPolicy: (...values) => oneArgument(
       "setUnknownSpeedPolicy", values, value => {
         if (!exactObject(value, ["mode", "customFastRatioBps"], "unknownSpeedPolicy")

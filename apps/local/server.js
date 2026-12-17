@@ -24,6 +24,7 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   LOCAL_COMPANION_REPORT_FILES,
+  LOCAL_PRICING_VERSION,
   LOCAL_COMPANION_SCHEMA_VERSION,
   LocalCompanionDataStore,
   buildLocalCompanionSnapshot,
@@ -1412,11 +1413,12 @@ function createPreparedLocalCompanionServer({
     } catch { onError("overview_refresh_startup_check_failed"); }
   };
   const overviewScheduler = createOverviewRefreshScheduler({ refresh, onError, clock, intervalSeconds, paused: refreshPaused,
-    canAutomaticallyRefresh });
+    canAutomaticallyRefresh, pollQuota: true });
   const workUsage = createWorkUsageService({ build: workUsageBuild, enrich: workUsageEnrich,
     onSettled: status => progressEvents.publish({ kind: "work_usage", status }),
     snapshotStore: createWorkUsageSnapshotStore({
       snapshotFile: join(stateRoot, "work-usage-snapshot.json"),
+      pricingVersion: LOCAL_PRICING_VERSION,
       codexHome, indexFile: unifiedStoreFile,
     }),
   });

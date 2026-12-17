@@ -20,6 +20,7 @@ export async function enrichWorkUsageRows({ result, rows, codexHome, purpose }) 
     if (row.kind === "thread") {
       const uuid = result.display.threads[row.id]?.uuid;
       display[row.id] = {
+        ...(result.display.threads[row.id]?.sideChat ? { sideChat: true } : {}),
         name: names.get(uuid)?.name ?? names.get(uuid)?.nickname ?? null,
         thread: uuid
           ? (names.get(uuid) ?? {

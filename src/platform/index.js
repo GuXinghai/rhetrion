@@ -188,7 +188,7 @@ export {
   withParticipantSecretLease,
 } from "./participant-identity.js";
 export { createWorkUsageProjectResolver, createCodexWorkUsageProjectResolver, normalizeWorkUsageRepositoryOrigin } from "./work-usage-projects.js";
-export { readCodexLocalProjectMemberships } from "./local-codex-projects.js";
+export { readCodexLocalProjectMemberships, readCodexSideChatParents } from "./local-codex-projects.js";
 
 export { openTimingStore, ingestTimingFile, ingestSshTimingSource, timingReport, readTimingRows,
   readTimingProjectionState } from './inference-timing-store.js';

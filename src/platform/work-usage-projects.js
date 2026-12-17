@@ -5,20 +5,35 @@ import { realpath, stat } from "node:fs/promises";
 const run = promisify(execFile);
 
 /** Project ownership is explicit Codex metadata; locations only decorate it. */
-export function createCodexWorkUsageProjectResolver({ memberships, relations, digest } = {}) {
+export function createCodexWorkUsageProjectResolver({
+  memberships, relations, digest, sideChats, scopeByThread,
+} = {}) {
   return function resolveCodexProject(uuid, location) {
     const workspace = location ? {
       worktree: location.worktree, worktreeName: location.worktreeName,
     } : {};
     const unknown = () => location ? { ...workspace, method: "codex_project_unknown" } : null;
+    if (memberships?.blocked?.has(uuid)) return unknown();
     let membership = memberships?.threads.get(uuid);
     let inherited = false;
     if (!membership) {
       const relation = relations?.get(uuid);
       if (relation?.ancestryKnown) {
         for (const parent of relation.ancestors) {
+          if (memberships?.blocked?.has(parent)) return unknown();
           membership = memberships?.threads.get(parent);
           if (membership) { inherited = true; break; }
+        }
+        // Attachment changes ownership only. The collaboration root is still
+        // the Sidechat, including when accounting for its own subworkers.
+        const parent = sideChats?.get(relation.root);
+        if (!membership && parent && !memberships.blocked?.has(parent)) {
+          const scope = scopeByThread.get(uuid);
+          if (scope != null && scopeByThread.get(relation.root) === scope
+              && scopeByThread.get(parent) === scope) {
+            membership = memberships.threads.get(parent);
+            inherited = true;
+          }
         }
       }
     }

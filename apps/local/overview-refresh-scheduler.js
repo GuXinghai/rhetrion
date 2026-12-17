@@ -7,15 +7,21 @@ export function validOverviewRefreshIntervalSeconds(seconds) {
   return seconds === -1 || (Number.isSafeInteger(seconds) && seconds > 0
     && seconds % 60 === 0 && Number.isSafeInteger(seconds * 1_000));
 }
-// One-shot, completion-based cadence. Joining or manual work invalidates the
-// old deadline. This scheduler never runs a second ledger/index writer.
+// One timer, one writer. Quota-only work preserves the overview deadline.
 export function createOverviewRefreshScheduler({ refresh, setTimer = setTimeout, clearTimer = clearTimeout,
   intervalSeconds = OVERVIEW_REFRESH_INTERVAL_MS / 1_000,
+  pollQuota = false,
   paused = false,
   onError = () => {}, clock = () => Date.now(), canAutomaticallyRefresh = async () => true } = {}) {
   if (!validOverviewRefreshIntervalSeconds(intervalSeconds)) throw new TypeError("refresh interval is invalid");
   if (typeof paused !== "boolean") throw new TypeError("refresh pause is invalid");
   let timer = null, pending = null, closed = false, started = false, errorCode = null, nextAt = null, generation=0;
+  let overviewDue = null, quotaDue = null;
+  const minute = 60_000;
+  function resetSchedule() {
+    overviewDue = null;
+    quotaDue = null;
+  }
   const report = (code) => { errorCode=code; onError(code); };
   function disarm() {
     if (timer !== null) clearTimer(timer);
@@ -26,8 +32,14 @@ export function createOverviewRefreshScheduler({ refresh, setTimer = setTimeout,
     disarm();
     if (closed || paused || !started || pending !== null || intervalSeconds === -1) return;
     const revision = ++generation;
-    const duration = intervalSeconds * 1_000;
-    const deadline = clock() + duration;
+    const now = clock();
+    const deadline = overviewDue ??= now + intervalSeconds * 1_000;
+    if (pollQuota) {
+      quotaDue ??= now + minute;
+      // Skip missed slots after slow reads or sleep. Never replay a backlog.
+      if (quotaDue <= now) quotaDue += (Math.floor((now - quotaDue) / minute) + 1) * minute;
+    }
+    const duration = Math.max(0, Math.min(deadline, quotaDue ?? deadline) - now);
     nextAt = Number.isFinite(deadline) && deadline <= 8_640_000_000_000_000
       ? new Date(deadline).toISOString() : null;
     function chunk(remaining) {
@@ -58,6 +70,8 @@ export function createOverviewRefreshScheduler({ refresh, setTimer = setTimeout,
     started = true;
     errorCode = null; disarm();
     try {
+      if (mode !== "quick") resetSchedule();
+      else if (pollQuota && reason !== "automatic") quotaDue = clock() + minute;
       const receipt = typeof refresh.request === "function"
         ? refresh.request({
           mode,
@@ -68,7 +82,7 @@ export function createOverviewRefreshScheduler({ refresh, setTimer = setTimeout,
       observe();
       return receipt;
     } catch {
-      report("overview_refresh_schedule_failed"); arm();
+      resetSchedule(); report("overview_refresh_schedule_failed"); arm();
       return { started: false, joined: false, pending: false, refresh: refresh.getStatus?.() };
     }
   }
@@ -78,15 +92,20 @@ export function createOverviewRefreshScheduler({ refresh, setTimer = setTimeout,
     try {
       const allowed = await canAutomaticallyRefresh();
       if (closed || paused || current !== generation) return false;
-      if (!allowed) { arm(); return false; }
-      return request({ reason: "automatic" });
-    } catch { report("overview_refresh_schedule_failed"); arm(); return false; }
+      if (!allowed) { resetSchedule(); arm(); return false; }
+      const quick = pollQuota && quotaDue < overviewDue && clock() < overviewDue;
+      return request({ mode: quick ? "quick" : "overview", reason: "automatic" });
+    } catch {
+      if (current === generation) { resetSchedule(); report("overview_refresh_schedule_failed"); arm(); }
+      return false;
+    }
   }
   return {
     start() { started = true; arm(); }, request, submit, observe,
     setPaused(value) {
       if (typeof value !== "boolean") throw new TypeError("refresh pause is invalid");
       paused = value;
+      resetSchedule();
       // Invalidate permission checks already awaiting I/O. Keep the pending
       // run's settlement observer so resume cannot start a second writer.
       // cancel() also clears any queued detailed pass.
@@ -98,6 +117,7 @@ export function createOverviewRefreshScheduler({ refresh, setTimer = setTimeout,
     setIntervalSeconds(seconds) {
       if (!validOverviewRefreshIntervalSeconds(seconds)) throw new TypeError("refresh interval is invalid");
       intervalSeconds = seconds;
+      resetSchedule();
       if (pending === null) { ++generation; arm(); }
       else disarm();
     },

@@ -1014,7 +1014,7 @@ test("tool-only partial coverage and an inherited legacy indexing status do not 
   assert.equal(result.unifiedIndex.generation.toolProvenanceComplete, false);
 });
 
-test("rollout quarantine remains accounting-authoritative but terminates the controller as degraded", async () => {
+test("a published partial history completes refresh while preserving skipped-source coverage", async () => {
   let accountingCalls = 0;
   const generation = {
     id: 9,
@@ -1089,20 +1089,23 @@ test("rollout quarantine remains accounting-authoritative but terminates the con
     codex_rollout_generation_ambiguous: 1,
   });
 
+  const failures = [];
   const controller = new LocalCompanionRefreshController({
     runner: async () => result,
     dataStore: { reload: async () => {} },
+    onTerminalFailure: failure => failures.push(failure),
   });
   assert.equal(controller.start(), true);
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (controller.getStatus().status === "degraded") break;
+    if (controller.getStatus().status === "succeeded") break;
     await new Promise((resolve) => setImmediate(resolve));
   }
   const status = controller.getStatus();
-  assert.equal(status.status, "degraded");
-  assert.equal(status.errorCode, "refresh_degraded");
-  assert.equal(status.failedStep, "unified_index");
-  assert.equal(status.failureCode, "codex_rollout_generation_ambiguous");
+  assert.equal(status.status, "succeeded");
+  assert.equal(status.errorCode, null);
+  assert.equal(status.failedStep, undefined);
+  assert.equal(status.failureCode, undefined);
+  assert.deepEqual(failures, []);
   assert.equal(status.result.accounting.status, "replay_safe");
   assert.equal(status.result.unifiedIndex.generation.skippedSourceCount, 2);
 });
@@ -4752,6 +4755,30 @@ test("overview publishes durable quota before usage and preserves it when usage 
   assert.equal(controller.getStatus().quota.publishedAt, partial.quickResultAt);
   assert.equal(controller.getStatus().usage.status, "failed");
   assert.equal(publishes, 1); assert.equal(reloads, 0);
+});
+
+test("quota streak counts reads once across modes, skips idle reads and resets on recovery", async () => {
+  const failed = { attempted: true, recordWritten: false, errorCode: "request_timeout" };
+  let read = failed;
+  const controller = new LocalCompanionRefreshController({
+    runner: async ({ onQuotaReady }) => {
+      await onQuotaReady(read);
+      return { quotaRefresh: read };
+    },
+    dataStore: { async reload() {} },
+  });
+  for (const [mode, result, count] of [
+    ["quick", failed, 1], ["overview", failed, 2],
+    ["quick", { attempted: false }, 2], ["quick", failed, 3],
+    ["quick", failed, 3], ["quick", { attempted: true, recordWritten: true }, 0],
+    ["overview", failed, 1],
+  ]) {
+    read = result;
+    controller.start({ mode }); await controller.whenSettled();
+    assert.equal(controller.getStatus().quota.consecutiveFailures, count);
+    assert.equal(controller.getStatus().quota.consecutiveFailures, count);
+    if (read === failed) assert.deepEqual(controller.getStatus().errors, ["request_timeout"]);
+  }
 });
 
 test("quota failure cannot publish a headline or reset quota age while usage succeeds", async () => {

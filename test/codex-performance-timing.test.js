@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { CODEX_PERFORMANCE_MODEL_IDS, REVIEWED_CODEX_MODEL_IDS } from '@app-usagemonitor/codex-catalog';
 import assert from 'node:assert/strict';
 import { createCodexPerformanceTimingParser, createToolFreeParser } from '../src/providers/codex/logs.js';
 
@@ -160,6 +161,64 @@ function rowFor(rows, saved = null) {
   assert.equal(result.length, 1);
   return result[0];
 }
+
+function delayedMessage() {
+  const receipt = baselineUsage(4500, 'synthetic-first', 180, 180);
+  receipt.payload.usage.reasoning_output_tokens = 0;
+  receipt.payload.turn_token_usage.reasoning_output_tokens = 0;
+  return [...baselineFixture().slice(0, 3),
+    item(4484, 'synthetic-turn', 4480, 4484, 'AgentMessage'), receipt,
+    event(4600, 'task_complete', { duration_ms: 4600, time_to_first_token_ms: 500 })];
+}
+
+test('receipt timing uses first token for delayed text, including across a saved checkpoint', () => {
+  const rows = delayedMessage();
+  const result = rowFor(rows);
+  assert.equal(result.sample_duration, 4000);
+  assert.equal(result.sample_tokens, 180);
+  assert.equal(result.ttft, 500);
+  assert.equal(result.turn_duration, 4600);
+  for (let i = 1; i < rows.length; i++) {
+    const state = JSON.parse(JSON.stringify(parse(rows.slice(0, i)).parser.state()));
+    assert.deepEqual(rowFor(rows.slice(i), state), { ...result, offset: rows.length - i });
+  }
+});
+
+test('earlier measured reasoning stays in the interval, a late collapsed marker cannot hide it', () => {
+  const rows = delayedMessage();
+  rows[4].payload.usage.reasoning_output_tokens = 20;
+  rows[4].payload.turn_token_usage.reasoning_output_tokens = 20;
+  rows.splice(3, 0, item(480, 'synthetic-turn', 200, 480, 'Reasoning'));
+  assert.equal(rowFor(rows).sample_duration, 4300);
+  rows[3] = item(4400, 'synthetic-turn', 4400, 4400, 'Reasoning');
+  assert.equal(rowFor(rows).sample_duration, 4000);
+});
+
+test('a conflicting first-token time or missing corroboration removes only that speed sample', () => {
+  for (const ttft of [4500, 4510, undefined]) {
+    const rows = delayedMessage();
+    rows.at(-1).payload.time_to_first_token_ms = ttft;
+    const r = rowFor(rows);
+    assert.equal(r.sample_duration, null);
+    assert.equal(r.ttft, ttft ?? null);
+    assert.equal(r.tokens, 180);
+    assert.equal(r.turn_duration, 4600);
+  }
+  const rows = baselineFixture();
+  rows.at(-1).payload.time_to_first_token_ms = 1001;
+  const partial = rowFor(rows);
+  assert.deepEqual([partial.sample_tokens, partial.sample_duration, partial.sample_responses], [100, 1000, 1]);
+});
+
+test('later response cannot reuse TTFT or count tokens from a collapsed text interval', () => {
+  const rows = baselineFixture();
+  rows[6] = item(201984, 'synthetic-turn', 201980, 201984, 'AgentMessage');
+  rows[7].payload.usage.reasoning_output_tokens = 0;
+  rows[7].payload.turn_token_usage.reasoning_output_tokens = 50;
+  const r = rowFor(rows);
+  assert.deepEqual([r.sample_tokens, r.sample_reasoning, r.sample_duration, r.sample_responses], [100, 50, 1000, 1]);
+  assert.deepEqual([r.tokens, r.responses, r.ttft, r.turn_duration], [200, 2, 100, 202000]);
+});
 
 test('reviewed GPT-6 models preserve observed timing and model identity across parser restart', () => {
   for (const model of ['gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna']) {
@@ -895,4 +954,11 @@ test('baseline regression: active-turn state remains bounded', () => {
   assert.ok(Object.keys(parser.state().turns).length <= 8);
   assert.ok(Buffer.byteLength(JSON.stringify(parser.state())) <= 128 * 1024);
   assert.ok(parser.state().diagnostics.capacity > 0);
+});
+
+test('timing accepts exact performance identities plus the parser-only auto-review identity', () => {
+  for (const model of [...REVIEWED_CODEX_MODEL_IDS, 'auto-review', 'GPT-6-ASTRA', 'gpt-6-astra-private']) {
+    const expected = CODEX_PERFORMANCE_MODEL_IDS.includes(model) || model === 'auto-review' ? model : null;
+    assert.equal(rowFor(performanceFixture({ model })).model, expected, model);
+  }
 });

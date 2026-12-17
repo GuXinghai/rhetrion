@@ -28,7 +28,8 @@ function sameTimestamp(left, right) {
 }
 
 function assertRegularOwnedFile(stats) {
-  if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) {
+  if (!stats.isFile() || stats.isSymbolicLink()
+      || !Number.isSafeInteger(stats.nlink) || stats.nlink < 1) {
     sourceChanged();
   }
   if (typeof process.getuid === "function" && stats.uid !== process.getuid()) {
@@ -38,6 +39,7 @@ function assertRegularOwnedFile(stats) {
 
 function assertIdentity(stats, expected) {
   assertRegularOwnedFile(stats);
+  if (expected?.nlink !== undefined && stats.nlink !== expected.nlink) sourceChanged();
   if (Number.isSafeInteger(Number(expected?.dev))
       && !sameInteger(stats.dev, expected.dev)) sourceChanged();
   if (Number.isSafeInteger(Number(expected?.ino))

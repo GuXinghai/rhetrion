@@ -49,7 +49,7 @@ subscription source remains in the guarded discovery dependency closure; its
 bounded state and replay keys are read transiently only when that component
 does work, without registering the API source. Subscription descendants retain
 normal replay, history-cutoff, quarantine and cancellation checks. The
-model-performance parser uses the same metadata rule at revision 26, with
+model-performance parser uses the same metadata rule at revision 27, with
 source-bound forks admitted through the common fact owner.
 
 Present older-parser subscription sources receive the ordinary atomic full
@@ -1001,7 +1001,8 @@ fixed code; observer failures cannot change proof, retry or quarantine.
 | `lineage_dependency_invalid` | A required present ancestor is already quarantined |
 | `lineage_parent_changed`, `lineage_parent_short_read` | Guarded parent state changed, or a positional read returned fewer bytes than requested |
 | `lineage_parent_open_failed`, `lineage_parent_read_failed`, `lineage_parent_close_failed` | The corresponding I/O operation failed; no OS error text or path is projected |
-| `codex_rollout_source_hardlinked`, `codex_rollout_source_symlink`, `codex_rollout_source_not_regular`, `codex_rollout_source_owner_mismatch` | The source failed the corresponding file admission check |
+| `codex_rollout_source_symlink`, `codex_rollout_source_not_regular`, `codex_rollout_source_owner_mismatch` | The source failed the corresponding file admission check |
+| `codex_rollout_source_hardlinked` | Historical rejection code retained for diagnostic compatibility; stable hardlink aliases now permit checked read-only rollout ingestion |
 | `codex_rollout_source_access_denied`, `codex_rollout_source_stat_failed` | The file operation was denied or named file metadata could not be read |
 
 Stable subcodes count selected quarantined logical groups; shared rejected
@@ -1025,7 +1026,9 @@ refreshes, API-only appends and process restarts do not republish settled gaps.
 A complete authenticated replay can close an open/queued whole-source gap in
 the same transaction as its facts, cursor and coverage impact. The original
 quarantine change must bind the gap's reason, creation time, byte extent and
-unchanged physical identity; missing provenance, partial reads and subsequent
+unchanged physical identity. The byte extent must match a size recorded by that
+change, including its newly discovered size when the source grew past the prior
+checkpoint before quarantine. Missing provenance, partial reads and subsequent
 identity replacements cannot close it. Already admitted sources with eligible
 old gaps are scheduled for full replay too. There is no schema migration or
 direct gap-flag recovery workflow.

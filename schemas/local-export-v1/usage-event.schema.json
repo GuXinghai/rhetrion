@@ -85,9 +85,10 @@
         "gpt-6.1-astra",
         "gpt-6.1-sol",
         "gpt-5.1-codex-max",
-          "gpt-6.1-terra",
-          "gpt-6.2-sol",
-          "gpt-6.2-astra"
+        "gpt-6.1-terra",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.3-astra"
       ]
     },
     "modelRecognition": {
@@ -417,9 +418,10 @@
               "gpt-6.1-astra",
               "gpt-6.1-sol",
               "gpt-5.1-codex-max",
-                "gpt-6.1-terra",
-                "gpt-6.2-sol",
-                "gpt-6.2-astra"
+              "gpt-6.1-terra",
+              "gpt-6.2-sol",
+              "gpt-6.2-astra",
+              "gpt-6.3-astra"
             ]
           },
           "modelFingerprint": {
@@ -524,9 +526,10 @@
               "gpt-6.1-astra",
               "gpt-6.1-sol",
               "gpt-5.1-codex-max",
-                "gpt-6.1-terra",
-                "gpt-6.2-sol",
-                "gpt-6.2-astra"
+              "gpt-6.1-terra",
+              "gpt-6.2-sol",
+              "gpt-6.2-astra",
+              "gpt-6.3-astra"
             ]
           },
           "components": {

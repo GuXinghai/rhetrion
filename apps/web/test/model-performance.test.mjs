@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { CODEX_PERFORMANCE_MODEL_IDS, reviewedModelIdentity } from '../public/codex-catalog.generated.js';
 import { normalizeModelPerformance, performanceSegments, performanceDomain, performanceYScale, performanceDateTicks, performanceHoverBin, mountModelPerformance as mountModelPerformanceImpl } from '../public/model-performance.js';
 import { LocalCompanionClient } from '../public/data-client.js';
 import { translate, SUPPORTED_LOCALES } from '../public/localization.js';
@@ -17,14 +18,14 @@ const point = (at = 2 * DAY, n = 5) => ({ at, n, mean: n < 3 ? 50 : 55,
   p10: n < 5 ? null : 30, p25: n < 5 ? null : 40, median: 50,
   p75: n < 5 ? null : 60, p90: n < 5 ? null : 70 });
 function payload() {
-  return { schemaVersion: 6, method: 5, speedMode: 'standard', excludedUnknownTurns: 0, status: 'ready', collecting: false, stale: false, updatedAt: '2026-09-09T12:00:00.000Z', period: 'all', interval: 'day', start: DAY, end: 9 * DAY, historyProgress: null,
-    models: [{ id: 'gpt-5.6-sol', label: 'Sol', turns: 20, speedTurns: 10, ttftTurns: 15, timedResponses: 45, toolFreeTurns: 0, toolFree: [],
+  return { schemaVersion: 8, method: 6, speedMode: 'standard', excludedUnknownTurns: 0, status: 'ready', collecting: false, stale: false, updatedAt: '2026-09-09T12:00:00.000Z', period: 'all', interval: 'day', start: DAY, end: 9 * DAY, historyProgress: null,
+    models: [{ id: 'gpt-5.6-sol', turns: 20, speedTurns: 10, ttftTurns: 15, timedResponses: 45, observedResponses: 60, toolFreeTurns: 0, toolFree: [],
       speed: [{ method: 'speed', points: [point(), point(3 * DAY)] }], ttft: [point(), point(3 * DAY), point(4 * DAY)] }] };
 }
-test('GPT-6.1 Sol and older Sol and Luna DTOs retain generation labels and refuse unreviewed suffixes', () => {
+test('GPT-6.1 Sol and older Sol and Luna DTOs retain generation identities and refuse unreviewed suffixes', () => {
   const data = payload();
-  data.models.push(...[['gpt-6.1-sol', 'GPT-6.1 Sol'], ['gpt-6.1-terra', 'GPT-6.1 Terra'], ['gpt-6-sol', 'GPT-6 Sol'], ['gpt-6-luna', 'GPT-6 Luna'], ['gpt-5.6-luna', 'Luna']]
-    .map(([id, label]) => ({ ...structuredClone(data.models[0]), id, label })));
+  data.models.push(...['gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-luna']
+    .map(id => ({ ...structuredClone(data.models[0]), id })));
   assert.equal(normalizeModelPerformance(data), data);
   for (const model of ['gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna']) {
     const suffix = structuredClone(data);
@@ -47,13 +48,13 @@ function combinedPayload() {
   data.models[0].speed[0].points.unshift(point(DAY, 2));
   return data;
 }
-test('combined DTO accepts fallback subsets and refuses impossible or cross-version populations', () => {
+test('generation DTO accepts separate full-turn estimates and refuses impossible or cross-version populations', () => {
   const data = combinedPayload();
   assert.equal(normalizeModelPerformance(data), data);
   for (const mutate of [
     x => { x.method = 4; }, x => { x.schemaVersion = 3; }, x => { x.schemaVersion = 4; }, x => { x.schemaVersion = 5; },
     x => { x.models[0].toolFreeTurns = 13; },
-    x => { x.models[0].toolFree[0].at = 5 * DAY; },
+    x => { x.models[0].toolFree[0].at = 12 * DAY; },
     x => { x.models[0].toolFree[0].n = 3; },
   ]) { const invalid = combinedPayload(); mutate(invalid); assert.equal(normalizeModelPerformance(invalid), null); }
   for (const period of ['1', '7', '30']) {
@@ -61,7 +62,7 @@ test('combined DTO accepts fallback subsets and refuses impossible or cross-vers
     assert.equal(normalizeModelPerformance(pinned), pinned);
   }
 });
-test('mode-scoped tool-free DTO uses a closed contract and a subset of combined speed evidence', () => {
+test('mode-scoped full-turn estimates use a closed contract and separate turns', () => {
   const data = combinedPayload();
   assert.equal(normalizeModelPerformance(data), data);
   for (const mutate of [
@@ -89,13 +90,14 @@ test('bounded contract preserves independent populations and one combined speed 
   assert.equal(data.models[0].speedTurns, 10);
   assert.equal(data.models[0].ttftTurns, 15);
   data.models[0].speed = [];
-  data.models[0].speedTurns = 0;
+  data.models[0].speedTurns = 0; data.models[0].timedResponses = 0;
   assert.equal(normalizeModelPerformance(data), data, 'TTFT-only models remain usable');
 });
 test('malformed, private, unknown, duplicate and excessive evidence fails closed', () => {
   for (const mutate of [
     x => { x.privatePath = '/synthetic/private'; },
-    x => { x.schemaVersion = 7; }, x => { x.method = 1; },
+    x => { x.schemaVersion = 6; }, x => { x.schemaVersion = 7; }, x => { x.schemaVersion = 9; }, x => { x.method = 5; },
+    x => { x.models[0].observedResponses = 44; }, x => { delete x.models[0].observedResponses; }, x => { x.method = 1; },
     x => { x.speedMode = 'unknown'; }, x => { x.speedMode = 'mixed'; },
     x => { delete x.speedMode; }, x => { x.excludedUnknownTurns = -1; },
     x => { x.excludedUnknownTurns = 1.5; }, x => { delete x.excludedUnknownTurns; },
@@ -104,6 +106,9 @@ test('malformed, private, unknown, duplicate and excessive evidence fails closed
     x => { x.historyProgress = { checked: 0, total: 1, privatePath: '/synthetic/private' }; },
     x => { x.period = '365'; }, x => { x.models[0].label = '<img>'; },
     x => { x.models[0].id = 'private-thread'; },
+    x => { x.models[0].id = [x.models[0].id]; },
+    x => { x.models[0].id = 'GPT-5.6-SOL'; },
+    x => { x.models[0].label = 'Sol'; },
     x => { x.models.push(x.models[0]); },
     x => { x.models[0].speed.push(x.models[0].speed[0]); },
     x => { x.models[0].speedTurns = 2; },
@@ -240,7 +245,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 test('the selected model survives page navigation and remount without storing measurement data', async () => {
   const saved = new Map();
   const storage = { getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value) };
-  const models = ['gpt-6-sol', 'gpt-6-luna'].map(id => ({ ...structuredClone(payload().models[0]), id, label: id === 'gpt-6-sol' ? 'GPT-6 Sol' : 'GPT-6 Luna' }));
+  const models = ['gpt-6-sol', 'gpt-6-luna'].map(id => ({ ...structuredClone(payload().models[0]), id }));
   const client = { modelPerformance: async (period, { speedMode }) => ({ ...payload(), period, speedMode, models }) };
   const mount = dom => { dom.windowRef.localStorage = storage; return mountModelPerformance({ ...dom, client, t: (key, values) => translate(key, values, 'en-US') }); };
   const dom = focusHarness(), view = mount(dom);dom.show();await view.refresh();
@@ -258,7 +263,7 @@ test('a temporary model fallback cannot replace the user preference on another s
   const saved = new Map([['usagemonitor.performance.v1', JSON.stringify({model:'gpt-6-luna',speedMode:'standard'})]]);
   const dom = focusHarness();dom.windowRef.localStorage = {getItem:key=>saved.get(key)??null,setItem:(key,value)=>saved.set(key,value)};
   let includePreferred = false;
-  const models = ['gpt-6-sol', 'gpt-6-luna'].map(id=>({...structuredClone(payload().models[0]),id,label:id==='gpt-6-sol'?'GPT-6 Sol':'GPT-6 Luna'}));
+  const models = ['gpt-6-sol', 'gpt-6-luna'].map(id=>({...structuredClone(payload().models[0]),id}));
   const view = mountModelPerformance({...dom,t:(key,values)=>translate(key,values,'en-US'),client:{modelPerformance:async(period,{speedMode})=>({...payload(),period,speedMode,models:includePreferred?models:models.slice(0,1)})}});
   dom.show();await view.refresh();assert.equal(dom.find('model-select').value,'gpt-6-sol');
   dom.find('mode-fast').listeners.click();await settle();
@@ -271,7 +276,7 @@ test('a temporary model fallback cannot replace the user preference on another s
 
 test('a blocked preference store still retains the chosen model within the open view', async () => {
   const dom=focusHarness();dom.windowRef.localStorage={getItem(){throw new Error('blocked');},setItem(){throw new Error('blocked');}};
-  const models=['gpt-6-sol','gpt-6-luna'].map(id=>({...structuredClone(payload().models[0]),id,label:id==='gpt-6-sol'?'GPT-6 Sol':'GPT-6 Luna'}));
+  const models=['gpt-6-sol','gpt-6-luna'].map(id=>({...structuredClone(payload().models[0]),id}));
   const view=mountModelPerformance({...dom,t:(key,values)=>translate(key,values,'en-US'),client:{modelPerformance:async(period,{speedMode})=>({...payload(),period,speedMode,models})}});
   dom.show();await view.refresh();dom.find('model-select').value='gpt-6-luna';assert.doesNotThrow(()=>dom.find('model-select').listeners.change());
   dom.navigate(false);dom.navigate(true);await settle();assert.equal(dom.find('model-select').value,'gpt-6-luna');view.destroy();
@@ -287,9 +292,30 @@ const performanceClient = handler => {
 
 
 
+test('performance options use only catalog names and order, independent of incoming row order', async () => {
+  const dom = focusHarness(), data = payload();
+  data.models = [...CODEX_PERFORMANCE_MODEL_IDS].reverse().map(id => ({ ...structuredClone(data.models[0]), id }));
+  const controller = mountModelPerformance({ ...dom, client: { modelPerformance: async () => data },
+    t: (key, values) => translate(key, values, 'en-US') });
+  try {
+    dom.show(); await controller.refresh();
+    const select = dom.find('model-select');
+    assert.equal(select.value, 'gpt-6.3-astra');
+    assert.equal(select.children[0].textContent, 'GPT-6.3 Astra');
+    assert.deepEqual(select.children.map(option => [option.value, option.textContent]),
+      CODEX_PERFORMANCE_MODEL_IDS.map(id => [id, reviewedModelIdentity(id).label]));
+  } finally { controller.destroy(); }
+});
+test('performance rejects forecast and review identities, even with measured models present', () => {
+  for (const id of ['gpt-6.1-astra', 'codex-auto-review', 'auto-review', 'gpt-6.3-astra-private']) {
+    const data = payload();
+    data.models.push({ ...structuredClone(data.models[0]), id });
+    assert.equal(normalizeModelPerformance(data), null);
+  }
+});
 test('Terra 6.1 renders its reviewed name and measured chart from synthetic evidence', async () => {
   const dom = focusHarness(), data = payload();
-  Object.assign(data.models[0], { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' });
+  data.models[0].id = 'gpt-6.1-terra';
   const controller = mountModelPerformance({ ...dom, client: { modelPerformance: async () => data },
     t: (key, values) => translate(key, values, 'en-US') });
   try {
@@ -1117,7 +1143,10 @@ test('compact controls preserve complete statistics in one dialog including fall
   assert.equal(dom.root.all().some(n=>['performance-provider','performance-mode-note','performance-method-note'].includes(n.className)),false);
   dom.find('measurements').focus(); dom.find('measurements').listeners.click();
   const rows = () => Object.fromEntries(dom.root.all().filter(n=>n.className==='performance-detail-row').map(n=>[n.children[0].textContent,n.children[1].textContent]));
-  assert.equal(rows()['Speed measurements'],'12'); assert.equal(rows()['Response-timed turns'],'10');
+  assert.equal(rows()['Speed measurements'],'12');
+  assert.equal(rows()['Timed responses'],'45');
+  assert.equal(rows()['Untimed responses'],'15');
+  assert.equal(rows()['Response timing coverage'],'75%');
   assert.equal(rows()['Full-turn estimates'],'2'); assert.equal(rows()['Unknown speed mode'],'17');
   dom.find('detail-tab-toolFree').listeners.click();
   const cells = dom.root.all().filter(n=>n.tagName==='td').map(n=>n.textContent);
@@ -1129,7 +1158,7 @@ test('compact controls preserve complete statistics in one dialog including fall
 test('all measurement rows paginate without changing values and a refresh preserves dialog state', async () => {
   const dom=focusHarness(), data=payload(); data.end=60*DAY;
   const rows=Array.from({length:35},(_,i)=>point((i+1)*DAY));
-  Object.assign(data.models[0],{turns:175,speedTurns:175,ttftTurns:175,speed:[{method:'speed',points:rows}],ttft:rows});
+  Object.assign(data.models[0],{turns:175,speedTurns:175,timedResponses:175,observedResponses:175,ttftTurns:175,speed:[{method:'speed',points:rows}],ttft:rows});
   const c=mountModelPerformance({...dom,client:{modelPerformance:async()=>data},t:(k,v)=>translate(k,v,'en-US')});
   dom.show();await c.refresh();dom.find('details-speed').listeners.click();
   let count=0;
@@ -1190,7 +1219,7 @@ test('ready reports have no recurring timer and loading waits for an event',asyn
   c.cancel(); c.destroy(); assert.equal(dom.localProgressEvents.listenerCount(),0);
 });
 
-test('request diagnostics are closed and separate from the v6 DTO',async()=>{
+test('request diagnostics are closed and separate from the v7 DTO',async()=>{
   const run=async raw=>{const seen=[];const client=new LocalCompanionClient({fetchImpl:async()=>({ok:true,status:200,headers:{get:name=>name==='X-Usage-Monitor-Performance-Diagnostics'?raw:null},json:async()=>payload()})});const value=await client.modelPerformance('all',{onDiagnostics:codes=>seen.push(codes)});assert.deepEqual(Object.keys(value),Object.keys(payload()));return seen;};
   assert.deepEqual(await run('timing_scan_failed,timing_snapshot_write_failed'),[['timing_scan_failed','timing_snapshot_write_failed']]);
   assert.deepEqual(await run('timing_history_unavailable'),[['timing_history_unavailable']]);

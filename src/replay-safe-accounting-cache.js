@@ -89,8 +89,8 @@ import {
   emptySpeedWeightingCrossing,
   speedModeModelFamilyKey,
   LOCAL_API_PRICING_METHOD_VERSION,
-  APP_PRICE_REGISTRY_MANIFEST,
 } from "@app-usagemonitor/accounting";
+import { localPriceManifest as APP_PRICE_REGISTRY_MANIFEST } from "./local-api-billing.js";
 import { codexPrimaryAllowanceBasis } from "./codex-primary-allowance-basis.js";
 import {
   analyzeQuotaPace,
@@ -4654,7 +4654,7 @@ export async function readReplaySafeAccountingCache({
       status: "unavailable",
       errorCode: unavailableErrorCode ?? "cache_unavailable",
       cache: null,
-      ...(preservedHistory === null ? {} : { preservedHistory }),
+      ...(preservedHistory === null || unavailableErrorCode === "cache_price_registry_outdated" ? {} : { preservedHistory }),
       ...(staleCache === null ? {} : { staleCache }),
     };
   }

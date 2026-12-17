@@ -30,6 +30,7 @@ import {
   DESKTOP_FIRST_RUN_RECEIPT_SCHEMA_VERSION,
   validateDesktopFirstRunReceipt,
 } from "../apps/electron/desktop-first-run.js";
+import { applicationProfilePaths } from "../apps/electron/application-profile.js";
 import { ELECTRON_ENTRY_FAILURE_DIAGNOSTIC } from "../apps/electron/errors.js";
 import { isDesktopSettingsBackendError } from "../apps/electron/desktop-settings-backends.js";
 import { validateProductionDistributionMetadata } from "../apps/electron/desktop-updater.js";
@@ -1043,11 +1044,13 @@ export async function prepareWindowsNormalCandidateProfile({
   createStore = createWindowsProtectedStateStore,
   createReceiptBackend = createDesktopFirstRunReceiptBackend,
 } = {}) {
-  if (!profile || typeof profile !== "object" || !exactWindowsPath(profile.userData)
+  if (!profile || typeof profile !== "object" || !exactWindowsPath(profile.appdata)
       || !exactWindowsPath(stagedAppPath)) {
     fail("PROFILE_INVALID");
   }
-  const settingsRoot = win32.join(profile.userData, "desktop-settings");
+  // The stable shell pins userData under the isolated APPDATA on startup.
+  const { userData } = applicationProfilePaths({ appData: profile.appdata, profile: "stable", platform: "win32" });
+  const settingsRoot = win32.join(userData, "desktop-settings");
   if (!await pathAbsent(settingsRoot)) fail("PROFILE_NOT_ABSENT");
   let adapter;
   let store;
@@ -2840,7 +2843,7 @@ export function verifyWindowsNormalCandidateSyntheticIngestion({
 export function verifyWindowsNormalCandidateModelPerformance(value) {
   const progress = value?.historyProgress;
   const measured = value?.models?.some((model) => model?.id === 'gpt-5.6-sol'
-    && model.turns === 1
+    && !Object.hasOwn(model, 'label') && model.turns === 1
     && Array.isArray(model.speed)
     && model.speed.some((series) => Array.isArray(series?.points)
       && series.points.some((point) => Number.isFinite(point?.median) && point.median > 0
@@ -2848,7 +2851,7 @@ export function verifyWindowsNormalCandidateModelPerformance(value) {
     && Array.isArray(model.ttft)
     && model.ttft.some((point) => Number.isFinite(point?.median) && point.median > 0
       && Number.isFinite(point.mean) && point.mean > 0));
-  return value?.schemaVersion === 6 && value.method === 5
+  return value?.schemaVersion === 8 && value.method === 6
     && value.speedMode === 'standard' && value.excludedUnknownTurns === 0
     && value.status === 'ready' && value.collecting === false && value.stale === false
     && value.period === 'all' && measured === true
@@ -2872,16 +2875,16 @@ export function normalizeWindowsNormalCandidatePerformancePageDiagnostic(value) 
     sectionAriaHidden: boolean("sectionAriaHidden"),
     sectionInactive: boolean("sectionInactive"),
     documentHidden: boolean("documentHidden"),
-    providerPresent: boolean("providerPresent"),
-    providerNonempty: boolean("providerNonempty"),
+    selectPresent: boolean("selectPresent"),
+    selectEnabled: boolean("selectEnabled"),
     statusState: category("statusState", ["missing", "unset", "cancelled", "error", "unavailable",
       "loading", "updating", "ready", "waiting"]),
     staleStatusPresent: boolean("staleStatusPresent"),
     reportingPeriod: category("reportingPeriod", ["missing", "24h", "7d", "30d", "all"]),
     speedMode: category("speedMode", ["missing", "standard", "fast", "ultrafast"]),
-    modelTabCountCapped16: count("modelTabCountCapped16", 16),
-    expectedModelTabPresent: boolean("expectedModelTabPresent"),
-    expectedModelTabSelected: boolean("expectedModelTabSelected"),
+    modelOptionCountCapped16: count("modelOptionCountCapped16", 16),
+    expectedModelOptionPresent: boolean("expectedModelOptionPresent"),
+    expectedModelOptionSelected: boolean("expectedModelOptionSelected"),
     modelPanelPresent: boolean("modelPanelPresent"),
     expectedModelPanelLinked: boolean("expectedModelPanelLinked"),
     chartCountCapped8: count("chartCountCapped8", 8),
@@ -2892,16 +2895,20 @@ export function normalizeWindowsNormalCandidatePerformancePageDiagnostic(value) 
 export async function inspectWindowsNormalCandidatePerformancePage(cdp) {
   const value = await cdp.evaluate(`(() => {
     const section = document.querySelector('#performance');
-    const provider = section?.querySelector('.performance-provider');
+    const select = section?.querySelector('.performance-model-select');
     const status = section?.querySelector('.performance-status');
-    // Preserve the existing admission predicate while collecting its refusal context.
-    const ready = Boolean(section && !section.inert && section.getAttribute('aria-hidden') !== 'true'
-      && provider?.textContent?.trim() && status?.dataset?.state === 'ready');
     const navigation = document.querySelector('[data-nav="performance"]');
     const period = document.querySelector('#reporting-period-controls [aria-pressed="true"]');
     const mode = section?.querySelector('.performance-modes [aria-pressed="true"]');
-    const model = section?.querySelector('[data-performance-focus="model-gpt-5.6-sol"]');
+    const model = select?.querySelector('option[value="gpt-5.6-sol"]');
     const panel = section?.querySelector('#performance-model-panel');
+    const selected = Boolean(model && select.value === model.value && model.textContent === 'GPT-5.6 Sol');
+    const linked = Boolean(selected && panel?.getAttribute('aria-label') === model.textContent);
+    const charts = panel?.querySelectorAll('.performance-card svg[role="group"]').length ?? 0;
+    // Settled results have no transient status row.
+    const ready = Boolean(section && !section.inert && section.getAttribute('aria-hidden') !== 'true'
+      && !section.classList.contains('dashboard-page-inactive') && !status && !select?.disabled
+      && mode?.dataset.performanceFocus === 'mode-standard' && linked && charts === 2);
     const category = (value, allowed) => allowed.includes(value) ? value : 'other';
     return { ready, diagnostic: {
       navigationPresent: Boolean(navigation), navigationCurrent: navigation?.getAttribute('aria-current') === 'page',
@@ -2909,16 +2916,16 @@ export async function inspectWindowsNormalCandidatePerformancePage(cdp) {
       sectionAriaHidden: section?.getAttribute('aria-hidden') === 'true',
       sectionInactive: section?.classList.contains('dashboard-page-inactive') === true,
       documentHidden: document.hidden === true,
-      providerPresent: Boolean(provider), providerNonempty: Boolean(provider?.textContent?.trim()),
+      selectPresent: Boolean(select), selectEnabled: Boolean(select && !select.disabled),
       statusState: !status ? 'missing' : !status.dataset.state ? 'unset'
         : category(status.dataset.state, ['cancelled', 'error', 'unavailable', 'loading', 'updating', 'ready', 'waiting']),
       staleStatusPresent: Boolean(section?.querySelector('.performance-status[data-state="stale"]')),
       reportingPeriod: !period ? 'missing' : category(period.dataset.period, ['24h', '7d', '30d', 'all']),
       speedMode: !mode ? 'missing' : category(mode.dataset.performanceFocus?.replace(/^mode-/, ''), ['standard', 'fast', 'ultrafast']),
-      modelTabCountCapped16: Math.min(section?.querySelectorAll('.performance-models [role="tab"]').length ?? 0, 16),
-      expectedModelTabPresent: Boolean(model), expectedModelTabSelected: model?.getAttribute('aria-selected') === 'true',
-      modelPanelPresent: Boolean(panel), expectedModelPanelLinked: panel?.getAttribute('aria-labelledby') === 'performance-tab-gpt-5.6-sol',
-      chartCountCapped8: Math.min(panel?.querySelectorAll('.performance-card svg[role="group"]').length ?? 0, 8),
+      modelOptionCountCapped16: Math.min(select?.options.length ?? 0, 16),
+      expectedModelOptionPresent: Boolean(model), expectedModelOptionSelected: selected,
+      modelPanelPresent: Boolean(panel), expectedModelPanelLinked: linked,
+      chartCountCapped8: Math.min(charts, 8),
       emptyStatePresent: Boolean(section?.querySelector('.performance-empty')),
     }};
   })()`);
@@ -2936,7 +2943,7 @@ export function verifyWindowsNormalCandidateProjectsAndThreads(projects, threads
     && projects.status === "available" && projects.namesAvailable !== false
     && Array.isArray(projects.rows) && projects.rows.length === 1 && project?.kind === "project"
     && typeof projects.snapshotId === "string" && projects.snapshotId.length > 0
-    && typeof project.id === "string" && !["non-project", "unassigned"].includes(project.id)
+    && typeof project.id === "string" && !["non-project", "unassigned", "ssh-remote"].includes(project.id)
     && project.tokens === 120 && projects.display?.[project.id]?.name === SYNTHETIC_PROJECT_NAME
     && threads?.schemaVersion === "local-work-usage-v1"
     && threads.status === "available" && threads.namesAvailable !== false
@@ -3119,7 +3126,9 @@ async function assertDashboard({ cdp, target, fetchImpl, launch, onPhase = () =>
     onPhase("model_performance");
     let timingState = 'INVALID';
     const timing = await waitFor(async () => {
-      const value = await jsonFetch(new URL("/api/local/model-performance?period=all", dashboard), { fetchImpl });
+      const value = await jsonFetch(new URL("/api/local/model-performance?period=all", dashboard), {
+        fetchImpl: (url, options) => fetchImpl(url, { ...options, headers: { "x-usage-monitor-local": "1" } }),
+      });
       timingState = classifyWindowsNormalCandidateModelPerformance(value);
       return verifyWindowsNormalCandidateModelPerformance(value);
     }, OPERATION_TIMEOUT_MS);

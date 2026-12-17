@@ -19,7 +19,7 @@ function fixture(store={read:async()=>null,write:async()=>true}){
   const worker=new Worker(),controller=createModelPerformanceController({directory:'synthetic',codexHome:'synthetic',workerFactory:()=>worker,snapshotStoreFactory:()=>store});
   return {worker,controller};
 }
-test('collection failures retain a completed v6 snapshot and diagnostics recover independently',async()=>{
+test('collection failures retain a completed v8 snapshot and diagnostics recover independently',async()=>{
   const {worker,controller}=fixture();
   try {
     await controller.read('all');worker.emit('message',{type:'snapshots',values:[snapshot()]});
@@ -64,8 +64,8 @@ test('intact snapshots for another source are distinct from real corruption, inc
   const root=await createProtectedFixtureTempDirectory(join(tmpdir(),'performance-diagnostic-'));t.after(()=>rm(root,{recursive:true,force:true}));
   const a=createModelPerformanceSnapshotStore({directory:root,codexHome:join(root,'source-a')});
   assert.equal(await a.write([snapshot()]),true);
-  const file=join(root,'model-performance-snapshot.json');
-  await copyProtectedFixture(join(root,`model-performance-snapshot-v6-${modelPerformanceSourceScope(join(root,'source-a'))}.json`),file);
+  const file=join(root,`model-performance-snapshot-v8-${modelPerformanceSourceScope(join(root,'source-b'))}.json`);
+  await copyProtectedFixture(join(root,`model-performance-snapshot-v8-${modelPerformanceSourceScope(join(root,'source-a'))}.json`),file);
   const codes=[],b=createModelPerformanceSnapshotStore({directory:root,codexHome:join(root,'source-b'),onDiagnostic:code=>codes.push(code)});
   assert.equal(await b.read(),null);assert.deepEqual(codes,['timing_snapshot_scope_mismatch']);
   const envelope=JSON.parse(await readFile(file,'utf8'));
@@ -77,10 +77,10 @@ test('intact snapshots for another source are distinct from real corruption, inc
 
 test('source-specific writes preserve both another source and the legacy receipt; current corruption cannot fall back',async t=>{
   const root=await createProtectedFixtureTempDirectory(join(tmpdir(),'performance-isolation-'));t.after(()=>rm(root,{recursive:true,force:true}));
-  const home=join(root,'source-a'),file=join(root,`model-performance-snapshot-v6-${modelPerformanceSourceScope(home)}.json`);
+  const home=join(root,'source-a'),file=join(root,`model-performance-snapshot-v8-${modelPerformanceSourceScope(home)}.json`);
   const a=createModelPerformanceSnapshotStore({directory:root,codexHome:home});await a.write([snapshot()]);
   const bytes=await readFile(file),legacy=join(root,'model-performance-snapshot.json');await copyProtectedFixture(file,legacy);await rm(file);
-  assert.ok(await a.read(),'matching legacy receipt remains usable');
+  assert.equal(await a.read(),null,'unscoped legacy receipts cannot seed a new generation');
   const b=createModelPerformanceSnapshotStore({directory:root,codexHome:join(root,'source-b')});await b.write([snapshot()]);
   assert.deepEqual(await readFile(legacy),bytes);await a.write([snapshot()]);
   const codes=[],strict=createModelPerformanceSnapshotStore({directory:root,codexHome:home,onDiagnostic:c=>codes.push(c)});
@@ -92,15 +92,16 @@ test('a finished partial scan saves its stale state and recovers the old-source 
   const root=await createProtectedFixtureTempDirectory(join(tmpdir(),'performance-recovery-'));t.after(()=>rm(root,{recursive:true,force:true}));
   const oldHome=join(root,'old-source'),home=join(root,'current-source');
   const old=createModelPerformanceSnapshotStore({directory:root,codexHome:oldHome});await old.write([snapshot()]);
-  const legacy=join(root,'model-performance-snapshot.json');await copyProtectedFixture(join(root,`model-performance-snapshot-v6-${modelPerformanceSourceScope(oldHome)}.json`),legacy);
-  const original=await readFile(legacy),worker=new Worker();
+  const oldFile=join(root,`model-performance-snapshot-v8-${modelPerformanceSourceScope(oldHome)}.json`);
+  await copyProtectedFixture(oldFile,join(root,`model-performance-snapshot-v8-${modelPerformanceSourceScope(home)}.json`));
+  const original=await readFile(oldFile),worker=new Worker();
   const controller=createModelPerformanceController({directory:root,codexHome:home,workerFactory:()=>worker});
   await controller.read('all');assert.deepEqual(controller.diagnostics(),['timing_snapshot_scope_mismatch']);
   worker.emit('message',{type:'diagnostics',codes:['timing_history_unavailable']});
   const partial={...snapshot(),stale:true,historyProgress:{checked:1,total:1}};
   assert.equal(isCompleteModelPerformanceSnapshot(partial),false);
   worker.emit('message',{type:'snapshots',cacheable:true,values:[partial]});await controller.close();
-  assert.deepEqual(controller.diagnostics(),['timing_history_unavailable']);assert.deepEqual(await readFile(legacy),original);
+  assert.deepEqual(controller.diagnostics(),['timing_history_unavailable']);assert.deepEqual(await readFile(oldFile),original);
   const restarted=createModelPerformanceController({directory:root,codexHome:home,workerFactory:()=>new Worker()});
   try{const r=await restarted.read('all');assert.equal(r.stale,true);assert.equal(r.status,'ready');assert.deepEqual(restarted.diagnostics(),[]);}
   finally{await restarted.close();}

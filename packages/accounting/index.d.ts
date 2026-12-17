@@ -53,6 +53,13 @@ export interface PriceRegistryManifest {
 export interface OfficialPriceRegistryManifest extends PriceRegistryManifest {
   sha256: string;
   observedAt: string;
+  temporaryAdjustments: readonly {
+    model: string;
+    serviceTier: string;
+    contextBand: string | null;
+    source: Readonly<Record<string, string>>;
+    adjustment: { numerator: string; denominator: string };
+  }[];
 }
 
 export interface UsageComponentResult {

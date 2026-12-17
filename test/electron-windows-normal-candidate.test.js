@@ -282,13 +282,14 @@ test("disposable Windows source is created with current-user owner and fixed err
 });
 
 test("packaged Windows timing smoke requires a complete ready source scan", () => {
-  const ready = { schemaVersion: 6, method: 5, speedMode: "standard", excludedUnknownTurns: 0,
+  const ready = { schemaVersion: 8, method: 6, speedMode: "standard", excludedUnknownTurns: 0,
     status: "ready", collecting: false,
     stale: false, period: "all", models: [{ id: "gpt-5.6-sol", turns: 1,
       speed: [{ points: [{ median: 13.3, mean: 13.3 }] }], ttft: [{ median: 1, mean: 1 }] }],
     historyProgress: { checked: 1, total: 1 } };
   assert.equal(verifyWindowsNormalCandidateModelPerformance(ready), true);
-  for (const value of [null, { ...ready, schemaVersion: 2 }, { ...ready, schemaVersion: 4 }, { ...ready, schemaVersion: 5 }, { ...ready, method: 3 },
+  for (const value of [null, { ...ready, schemaVersion: 2 }, { ...ready, schemaVersion: 4 }, { ...ready, schemaVersion: 5 }, { ...ready, schemaVersion: 6 }, { ...ready, method: 3 },
+    { ...ready, models: [{ ...ready.models[0], label: "Sol" }] },
     { ...ready, speedMode: "fast" }, { ...ready, speedMode: undefined },
     { ...ready, excludedUnknownTurns: 1 }, { ...ready, excludedUnknownTurns: undefined },
     { ...ready, status: "unavailable" },
@@ -316,19 +317,20 @@ function performanceRendererFixture() {
   });
   const navigation = element({ "aria-current": "page" });
   const period = element({ "aria-pressed": "true" }, { period: "7d" });
-  const provider = { textContent: "Synthetic provider label" };
+
   const status = element({}, { state: "ready" });
   const mode = element({ "aria-pressed": "true" }, { performanceFocus: "mode-standard" });
-  const model = element({ "aria-selected": "true" });
-  const panel = element({ "aria-labelledby": "performance-tab-gpt-5.6-sol" });
+  const model = { value: "gpt-5.6-sol", textContent: "GPT-5.6 Sol" };
+  const select = { value: model.value, options: [model], disabled: false,
+    querySelector: selector => selector === 'option[value="gpt-5.6-sol"]' ? model : null };
+  const panel = element({ "aria-label": model.textContent });
   const section = element({ "aria-hidden": "false" });
   section.inert = false;
   section.inactive = false;
   section.classList = { contains: value => value === "dashboard-page-inactive" && section.inactive };
   const sectionSelectors = new Map([
-    [".performance-provider", provider], [".performance-status", status],
+    [".performance-model-select", select],
     ['.performance-modes [aria-pressed="true"]', mode],
-    ['[data-performance-focus="model-gpt-5.6-sol"]', model],
     ["#performance-model-panel", panel],
   ]);
   const documentSelectors = new Map([
@@ -336,10 +338,9 @@ function performanceRendererFixture() {
     ['#reporting-period-controls [aria-pressed="true"]', period],
   ]);
   section.querySelector = selector => sectionSelectors.get(selector) ?? null;
-  section.querySelectorAll = selector => selector === '.performance-models [role="tab"]' ? [model] : [];
   panel.querySelectorAll = selector => selector === '.performance-card svg[role="group"]' ? [{}, {}] : [];
   const document = { hidden: false, querySelector: selector => documentSelectors.get(selector) ?? null };
-  return { navigation, period, provider, status, mode, model, panel, section, document,
+  return { navigation, period, select, status, mode, model, panel, section, document,
     sectionSelectors, documentSelectors,
     inspect: () => inspectWindowsNormalCandidatePerformancePage({
       evaluate: expression => runInNewContext(expression, { document }),
@@ -347,58 +348,57 @@ function performanceRendererFixture() {
   };
 }
 
-test("Windows performance page diagnostics preserve the existing ready predicate", async () => {
+test("Windows performance page requires the selected catalog model and both settled measurements", async () => {
   const f = performanceRendererFixture();
   const result = await f.inspect();
   assert.equal(result.ready, true);
   assert.deepEqual(result.diagnostic, {
     navigationPresent: true, navigationCurrent: true,
     sectionPresent: true, sectionInert: false, sectionAriaHidden: false, sectionInactive: false,
-    documentHidden: false, providerPresent: true, providerNonempty: true, statusState: "ready",
+    documentHidden: false, selectPresent: true, selectEnabled: true, statusState: "missing",
     staleStatusPresent: false, reportingPeriod: "7d", speedMode: "standard",
-    modelTabCountCapped16: 1, expectedModelTabPresent: true, expectedModelTabSelected: true,
+    modelOptionCountCapped16: 1, expectedModelOptionPresent: true, expectedModelOptionSelected: true,
     modelPanelPresent: true, expectedModelPanelLinked: true, chartCountCapped8: 2, emptyStatePresent: false,
   });
   for (const change of [
     item => item.documentSelectors.delete("#performance"),
     item => { item.section.inert = true; },
     item => { item.section.attributes["aria-hidden"] = "true"; },
-    item => item.sectionSelectors.delete(".performance-provider"),
-    item => { item.provider.textContent = " "; },
-    item => item.sectionSelectors.delete(".performance-status"),
-    item => { item.status.dataset.state = "updating"; },
+    item => item.sectionSelectors.delete(".performance-model-select"),
+    item => { item.select.disabled = true; },
+    item => { item.model.textContent = "Sol"; },
+    item => { item.select.value = ""; },
+    item => { item.panel.querySelectorAll = () => [{}]; },
+    item => item.sectionSelectors.delete("#performance-model-panel"),
+    item => { item.section.inactive = true; },
+    item => { item.mode.dataset.performanceFocus = "mode-fast"; },
   ]) {
     const blocked = performanceRendererFixture(); change(blocked);
     assert.equal((await blocked.inspect()).ready, false);
   }
-  // Context fields are observations, not additional acceptance or bypass conditions.
-  f.document.hidden = true; f.section.inactive = true;
-  f.navigation.attributes["aria-current"] = null;
-  f.sectionSelectors.delete('[data-performance-focus="model-gpt-5.6-sol"]');
-  f.sectionSelectors.delete("#performance-model-panel");
-  assert.equal((await f.inspect()).ready, true);
 });
 
 test("Windows performance page diagnostics classify loading and strip unknown DOM values", async () => {
   const f = performanceRendererFixture();
+  f.sectionSelectors.set(".performance-status", f.status);
   for (const state of ["cancelled", "error", "unavailable", "loading", "updating", "ready", "waiting"]) {
     f.status.dataset.state = state;
     const observation = await f.inspect();
     assert.equal(observation.diagnostic.statusState, state);
-    assert.equal(observation.ready, state === "ready");
+    assert.equal(observation.ready, false);
   }
   f.status.dataset.state = "private-status";
   f.period.dataset.period = "private-period";
   f.mode.dataset.performanceFocus = "private-mode";
-  f.provider.textContent = "private-provider";
-  f.section.querySelectorAll = () => Array(30).fill({});
+  f.model.textContent = "private-model";
+  f.select.options = Array(30).fill({});
   f.panel.querySelectorAll = () => Array(30).fill({});
   const result = await f.inspect();
   assert.equal(result.ready, false);
   assert.equal(result.diagnostic.statusState, "other");
   assert.equal(result.diagnostic.reportingPeriod, "other");
   assert.equal(result.diagnostic.speedMode, "other");
-  assert.equal(result.diagnostic.modelTabCountCapped16, 16);
+  assert.equal(result.diagnostic.modelOptionCountCapped16, 16);
   assert.equal(result.diagnostic.chartCountCapped8, 8);
   assert.doesNotMatch(JSON.stringify(result), /private/u);
 });
@@ -408,23 +408,23 @@ test("Windows performance page diagnostic normalization closes arbitrary receipt
     assert.equal(normalizeWindowsNormalCandidatePerformancePageDiagnostic(value), null);
   }
   const diagnostic = normalizeWindowsNormalCandidatePerformancePageDiagnostic({
-    navigationPresent: "private", sectionInert: {}, providerNonempty: 1,
+    navigationPresent: "private", sectionInert: {}, selectEnabled: 1,
     statusState: "private", reportingPeriod: "private", speedMode: "private",
-    modelTabCountCapped16: Number.MAX_SAFE_INTEGER, chartCountCapped8: -1,
+    modelOptionCountCapped16: Number.MAX_SAFE_INTEGER, chartCountCapped8: -1,
     privateText: "private", privatePath: "C:\\private\\profile", toJSON: () => "private",
   });
   assert.equal(diagnostic.navigationPresent, null);
   assert.equal(diagnostic.sectionInert, null);
-  assert.equal(diagnostic.providerNonempty, null);
+  assert.equal(diagnostic.selectEnabled, null);
   assert.equal(diagnostic.statusState, "other");
   assert.equal(diagnostic.reportingPeriod, "other");
   assert.equal(diagnostic.speedMode, "other");
-  assert.equal(diagnostic.modelTabCountCapped16, 16);
+  assert.equal(diagnostic.modelOptionCountCapped16, 16);
   assert.equal(diagnostic.chartCountCapped8, null);
   for (const count of ["private", Infinity, NaN, 1.5, -1]) {
     assert.equal(normalizeWindowsNormalCandidatePerformancePageDiagnostic({
-      modelTabCountCapped16: count,
-    }).modelTabCountCapped16, null);
+      modelOptionCountCapped16: count,
+    }).modelOptionCountCapped16, null);
   }
   assert.doesNotMatch(JSON.stringify(diagnostic), /private/u);
   assert.equal(Object.isFrozen(diagnostic), true);
@@ -443,6 +443,7 @@ test("packaged Windows projects proof requires saved task name inside the actual
     { ...projects, status: "loading" }, { ...projects, rows: [] },
     { ...projects, rows: undefined }, { ...projects, snapshotId: null },
     { ...projects, rows: [{ ...projects.rows[0], id: "non-project" }] },
+    { ...projects, rows: [{ ...projects.rows[0], id: "ssh-remote" }] },
     { ...projects, rows: [{ ...projects.rows[0], tokens: 240 }] },
     { ...projects, display: {} }]) {
     assert.equal(verifyWindowsNormalCandidateProjectsAndThreads(changed, threads), false);
@@ -1579,7 +1580,7 @@ function normalCandidateSeedDependencies(overrides = {}) {
 }
 
 const NORMAL_CANDIDATE_PROFILE = Object.freeze({
-  userData: String.raw`C:\usagemonitor-normal-candidate-test-${randomUUID()}\user-data`,
+  appdata: String.raw`C:\usagemonitor-normal-candidate-test-${randomUUID()}\user-data`,
 });
 
 // Pinning the clock keeps the source byte-exact under assertion while the
@@ -2366,6 +2367,7 @@ test("normal candidate profile seeding writes only the first-run acknowledgement
   }));
   assert.equal(saved.length, 1);
   assert.deepEqual(saved[0], { schemaVersion: "usagemonitor-desktop-first-run-v1", acknowledged: true });
+  assert.equal(seed.settingsRoot, NORMAL_CANDIDATE_PROFILE.appdata + String.raw`\UsageMonitor\profiles\stable\desktop-settings`);
   assert.deepEqual(Object.keys(seed).sort(), ["adapter", "settingsRoot", "store"]);
 });
 

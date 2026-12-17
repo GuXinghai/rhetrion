@@ -212,12 +212,12 @@ test("cancelled late build cannot overwrite durable saved results", async t => {
   assert.equal((await store.read(query)).cells[0].tokens, 20);
 });
 
-test("saved non-project figures preserve the public classification", async t => {
+for (const group of ["non-project", "ssh-remote"]) test(`saved ${group} figures preserve the public classification`, async t => {
   const { store } = await fixture(t);
   const candidate = result();
-  candidate.cells[0].projects = ["non-project"];
+  candidate.cells[0].projects = [group];
   await store.write(query, candidate);
-  assert.deepEqual((await store.read(query)).cells[0].projects, ["non-project"]);
+  assert.deepEqual((await store.read(query)).cells[0].projects, [group]);
 });
 
 test("older exact-window warming cannot roll back the latest saved report across restart", async t => {

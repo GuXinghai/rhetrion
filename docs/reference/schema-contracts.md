@@ -220,8 +220,10 @@ Missing input context cannot become observed zero. This does not
 rewrite stored source observations or alter retained price-card evidence.
 Old formats are accepted only by the explicit one-time copy converter;
 v0.24/v0.25 results are retained losslessly as historical evidence in a new envelope,
-not interpreted by runtime compatibility or relabelled as v0.26. Settings v6
-likewise require explicit conversion from v5. The selected unknown-speed policy
+not interpreted by runtime compatibility or relabelled as v0.26. Settings v7 adds a closed billing policy with two booleans. Exact v6 records
+load with both adjustments enabled and are persisted as v7 on the next save.
+Settings v5 still require explicit conversion. The local pricing version
+separates cached amounts, work reports and retained dashboard projections. The selected unknown-speed policy
 and active custom ratio are part of cache calculation identity. Missing or empty token observations
 are unavailable, while explicitly observed zero remains zero. Valid `Date`
 timestamps and their canonical ISO strings select the same event-time prices.
@@ -323,6 +325,24 @@ Unknown schemas, parser revisions, or identity markers are refused. The explicit
 admits schemas 12 and 13, preserves the predecessor, and verifies the copied
 observations, cursor state and projection. Ordinary startup performs no schema
 transition. Older writers refuse the successor schema.
+
+Dashboard performance schema 8 (method 6) carries exact model IDs without
+display labels. The Codex catalog defines the ordered performance subset
+independently of pricing. Reporting reads it from the public package, and
+the dashboard resolves names from its generated mirror. The parser also
+retains the timing-only `auto-review` identity outside that subset.
+Source-scoped v8 snapshots keep older files untouched. Only response-timed
+turns contribute to speed. Full-turn estimates are disjoint from speed
+and may appear without any measured speed. For each model, timedResponses
+counts segments used in speed and observedResponses counts recorded response
+opportunities, including untimed ones. Counts cannot exceed 512 per turn.
+Coverage is unavailable when no responses were observed.
+
+Timing parser revision 28 keeps the eligibility of revision 27 for the reviewed
+catalog except the forecast placeholder and automatic review. Available
+sources replay through staged replacement for both timing stores. No date
+or price can establish a missing model. Earlier parsers refuse newer
+checkpoints. Restoring only a dashboard snapshot cannot downgrade them.
 
 Local dashboard buckets qualify each TPS and TTFT measurement against the
 snapshot bounds before aggregation. An out-of-range measurement is omitted

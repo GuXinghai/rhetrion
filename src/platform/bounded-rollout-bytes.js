@@ -56,12 +56,14 @@ function abortIfNeeded(signal) {
 
 function samePhysicalState(left, right) {
   return left.dev === right.dev && left.ino === right.ino
+    && left.nlink === right.nlink
     && left.size === right.size && left.mtimeMs === right.mtimeMs
     && left.ctimeMs === right.ctimeMs && left.birthtimeMs === right.birthtimeMs;
 }
 
 function assertRegularOwned(stats) {
-  if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1
+  if (!stats.isFile() || stats.isSymbolicLink()
+      || !Number.isSafeInteger(stats.nlink) || stats.nlink < 1
       || (typeof process.getuid === "function" && stats.uid !== process.getuid())) {
     throw readError("codex_rollout_source_changed");
   }

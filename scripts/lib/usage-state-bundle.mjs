@@ -41,7 +41,7 @@ const TIMING_ROOT = "(?:inference-timing-v2|inference-timing-tool-free-v1)";
 const SCOPE = "source-[a-f0-9]{64}";
 const timingDirectory = new RegExp(`^${TIMING_ROOT}(?:/${SCOPE})?$`, "u");
 const timingDatabase = new RegExp(`^${TIMING_ROOT}(?:/${SCOPE})?/timing-experiment\\.sqlite$`, "u");
-const timingSnapshot = /^inference-timing-v2\/model-performance-snapshot(?:-(?:v6-)?[a-f0-9]{64})?\.json$/u;
+const timingSnapshot = /^inference-timing-v2\/model-performance-snapshot(?:-(?:v[678]-)?[a-f0-9]{64})?\.json$/u;
 const legacySnapshot = /^local-unified-index-v1\.sqlite\.snapshot-[0-9a-z]{1,12}-[a-f0-9]{32}$/u;
 const errors = new WeakSet();
 function fail(category) {

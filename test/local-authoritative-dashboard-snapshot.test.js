@@ -23,6 +23,7 @@ import {
 } from "../src/local-authoritative-dashboard-snapshot.js";
 import {
   LOCAL_COMPANION_SCHEMA_VERSION,
+  LOCAL_PRICING_VERSION,
   LocalCompanionDataStore,
   RETAINED_EVIDENCE_RELABELED_WARNINGS,
 } from "../src/local-companion-data.js";
@@ -63,6 +64,7 @@ function authoritativeSnapshot({ toolHistoryPartial = false } = {}) {
     mode: "real_local_evidence",
     generatedAt: "2026-08-27T12:00:00.000Z",
     overview: {
+      pricing: { registryVersion: LOCAL_PRICING_VERSION },
       warnings: toolHistoryPartial ? [TOOL_WARNING] : [],
       activity: {
         usageEvents: 12,
@@ -898,6 +900,25 @@ test("a restored receipt initializes the hourly persistence cadence", async () =
   nowMs += 31 * 60 * 1_000;
   await store.reload({ purpose: "full" });
   assert.equal(writes, 1);
+});
+
+test("a previous Astra price policy cannot suppress publication of the current calculation", async () => {
+  const previous = authoritativeSnapshot();
+  previous.overview.pricing.registryVersion = "app-official-api-prices-v0.14";
+  const writes = [];
+  const store = new LocalCompanionDataStore({
+    snapshotFile: "/private/test-dashboard-price-change.json",
+    snapshotNow: () => Date.parse(previous.generatedAt) + 1000,
+    snapshotWriteIntervalMs: 60 * 60 * 1000,
+    snapshotReader: async () => ({ savedAt: previous.generatedAt, snapshot: previous }),
+    snapshotWriter: async ({ snapshot }) => {
+      writes.push(snapshot.overview.pricing.registryVersion);
+      return true;
+    },
+    builder: async () => authoritativeSnapshot(),
+  });
+  await store.initialize({ purpose: "full" });
+  assert.deepEqual(writes, [LOCAL_PRICING_VERSION]);
 });
 
 test("a future restored receipt cannot suppress current snapshot persistence", async () => {

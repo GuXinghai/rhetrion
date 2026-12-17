@@ -21,7 +21,7 @@ import {
 
 export const DESKTOP_BRIDGE_VERSION = "v1";
 export const DESKTOP_IPC_CHANNEL = "usagemonitor:desktop:v1";
-export const DESKTOP_SETTINGS_SCHEMA_VERSION = "usagemonitor-desktop-settings-v6";
+export const DESKTOP_SETTINGS_SCHEMA_VERSION = "usagemonitor-desktop-settings-v7";
 export const DESKTOP_CODEX_ROOT_LIMIT = DESKTOP_CODEX_ROOT_MAX;
 
 export const DESKTOP_LANGUAGES = Object.freeze([
@@ -100,6 +100,7 @@ export const DESKTOP_ACTIONS = Object.freeze([
   "restoreWindowBackground",
   "setRefreshInterval",
   "setUnknownSpeedPolicy",
+  "setBillingPolicy",
   "setRefreshPaused",
   "setStartAtLogin",
   "setNotificationPreferences",
@@ -144,6 +145,7 @@ const ACTION_ARGUMENT_KEYS = Object.freeze({
   chooseWindowBackground: Object.freeze([]),
   restoreWindowBackground: Object.freeze([]),
   setRefreshInterval: Object.freeze(["seconds"]),
+  setBillingPolicy: Object.freeze(["value"]),
   setUnknownSpeedPolicy: Object.freeze(["value"]),
   setRefreshPaused: Object.freeze(["paused"]),
   setStartAtLogin: Object.freeze(["enabled"]),
@@ -177,6 +179,7 @@ export const DESKTOP_DEFAULT_SETTINGS = Object.freeze({
   appearance: "system",
   refreshIntervalSeconds: 300,
   refreshPaused: false,
+  billingPolicy: Object.freeze({ longContext: true, astraThird: false }),
   unknownSpeedPolicy: Object.freeze({ mode: "standard", customFastRatioBps: null }),
   startAtLogin: false,
   notifications: DEFAULT_NOTIFICATIONS,
@@ -288,6 +291,9 @@ export function validateDesktopRequest(request) {
     case "setAppearance":
       assertEnum(args.value, DESKTOP_APPEARANCES, "value");
       break;
+    case "setBillingPolicy":
+      validateDesktopBillingPolicy(args.value);
+      break;
     case "setUnknownSpeedPolicy":
       validateDesktopUnknownSpeedPolicy(args.value);
       break;
@@ -336,7 +342,7 @@ export function validateDesktopRequest(request) {
 
   return Object.freeze({
     action,
-    args: Object.freeze({ ...args, ...(action === "setTrayPreferences" ? { value: validateDesktopTrayPreferences(args.value) } : {}), ...(action === "setUnknownSpeedPolicy" ? { value: validateDesktopUnknownSpeedPolicy(args.value) } : {}) }),
+    args: Object.freeze({ ...args, ...(action === "setTrayPreferences" ? { value: validateDesktopTrayPreferences(args.value) } : {}), ...(action === "setBillingPolicy" ? { value: validateDesktopBillingPolicy(args.value) } : {}), ...(action === "setUnknownSpeedPolicy" ? { value: validateDesktopUnknownSpeedPolicy(args.value) } : {}) }),
   });
 }
 
@@ -352,11 +358,19 @@ const SETTINGS_KEYS = Object.freeze([
   "refreshIntervalSeconds",
   "refreshPaused",
   "unknownSpeedPolicy",
+  "billingPolicy",
   "startAtLogin",
   "notifications",
   "sidebarCollapsed",
   "tray",
 ]);
+
+export function validateDesktopBillingPolicy(value) {
+  assertExactKeys(value, ["longContext", "astraThird"], "billingPolicy");
+  assertBoolean(value.longContext, "billingPolicy.longContext");
+  assertBoolean(value.astraThird, "billingPolicy.astraThird");
+  return Object.freeze({ ...value });
+}
 
 export function validateDesktopUnknownSpeedPolicy(value) {
   assertExactKeys(value, ["mode", "customFastRatioBps"], "unknownSpeedPolicy");
@@ -389,13 +403,21 @@ function validateSettingsScalarFields(snapshot) {
 }
 
 /**
- * Validate the persisted v6 settings schema with a persistent refresh pause. This does not resolve or
+ * Validate the persisted v7 settings schema with a persistent refresh pause. This does not resolve or
  * inspect paths; path policy belongs to the injected main-process picker and
  * platform validator.  A missing custom path therefore remains valid so its
  * configured root can report partial/LKG coverage after reload.
  */
 export function validateDesktopSettingsSnapshot(snapshot) {
   assertPlainRecord(snapshot, "settings");
+  // Only the exact prior shape can be upgraded. Persist on the next explicit save.
+  if (snapshot.schemaVersion === "usagemonitor-desktop-settings-v6"
+      && hasExactKeys(snapshot, SETTINGS_KEYS.filter(key => key !== "billingPolicy"))) {
+    // v6 implicitly used the one-third estimate. Keep that choice across upgrades
+    // even when defaults for profiles without a settings record change.
+    snapshot = { ...snapshot, schemaVersion: DESKTOP_SETTINGS_SCHEMA_VERSION,
+      billingPolicy: { longContext: true, astraThird: true } };
+  }
   if (!hasExactKeys(snapshot, SETTINGS_KEYS)) {
     throw new TypeError("settings has unexpected keys");
   }
@@ -411,6 +433,7 @@ export function validateDesktopSettingsSnapshot(snapshot) {
     appearance: snapshot.appearance,
     refreshIntervalSeconds: snapshot.refreshIntervalSeconds,
     refreshPaused: snapshot.refreshPaused,
+    billingPolicy: validateDesktopBillingPolicy(snapshot.billingPolicy),
     unknownSpeedPolicy: validateDesktopUnknownSpeedPolicy(snapshot.unknownSpeedPolicy),
     startAtLogin: snapshot.startAtLogin,
     notifications: Object.freeze({ ...snapshot.notifications }),
@@ -437,6 +460,7 @@ export function validateDesktopSettingsProjection(snapshot) {
     appearance: snapshot.appearance,
     refreshIntervalSeconds: snapshot.refreshIntervalSeconds,
     refreshPaused: snapshot.refreshPaused,
+    billingPolicy: validateDesktopBillingPolicy(snapshot.billingPolicy),
     unknownSpeedPolicy: validateDesktopUnknownSpeedPolicy(snapshot.unknownSpeedPolicy),
     startAtLogin: snapshot.startAtLogin,
     notifications: Object.freeze({ ...snapshot.notifications }),
@@ -455,6 +479,7 @@ export function projectDesktopSettingsPathFree(snapshot) {
     appearance: validated.appearance,
     refreshIntervalSeconds: validated.refreshIntervalSeconds,
     refreshPaused: validated.refreshPaused,
+    billingPolicy: validated.billingPolicy,
     unknownSpeedPolicy: validated.unknownSpeedPolicy,
     startAtLogin: validated.startAtLogin,
     notifications: { ...validated.notifications },

@@ -945,6 +945,10 @@ export async function launchDesktopRuntime({
     sendDashboardCommand,
     onLanguageChanged: (value) => updateDesktopLanguage(value),
     onAppearanceChanged: updateDesktopAppearance,
+    onBillingPolicyChanged: async (policy, restart) => {
+      childEnvironment.USAGE_MONITOR_BILLING_POLICY = JSON.stringify(policy);
+      if (restart) await lifecycle.retry();
+    },
     onUnknownSpeedPolicyChanged: async (policy) => {
       childEnvironment.USAGE_MONITOR_UNKNOWN_SPEED_POLICY = JSON.stringify(policy);
       await supervisor.setUnknownSpeedPolicy(policy);
@@ -1137,7 +1141,7 @@ export async function launchDesktopRuntime({
           if (["setWindowBackground", "chooseWindowBackground", "restoreWindowBackground"].includes(action)) {
             return lifecycle?.isAuthorizedSettingsFrame?.(event?.senderFrame, { sender: event?.sender }) === true;
           }
-          if (action === "sendTestNotification" || SETTINGS_CODEX_ROOT_ACTIONS.has(action)) {
+          if (action === "sendTestNotification" || action === "setBillingPolicy" || SETTINGS_CODEX_ROOT_ACTIONS.has(action)) {
             return lifecycle?.isAuthorizedSettingsFrame?.(
               event?.senderFrame,
               { sender: event?.sender },

@@ -25,6 +25,7 @@ const nativeSkip = process.platform === "win32" && process.arch === "x64" ? fals
 function oldSettings() {
   const result = structuredClone(DESKTOP_DEFAULT_SETTINGS);
   delete result.unknownSpeedPolicy;
+  delete result.billingPolicy;
   result.schemaVersion = "usagemonitor-desktop-settings-v5";
   result.refreshPaused = true;
   return result;
@@ -34,9 +35,10 @@ test("v5 settings convert once with all existing values and pause preserved", ()
   const input = oldSettings(), original = structuredClone(input);
   const converted = convertDesktopSettingsV5(input);
   assert.deepEqual(input, original);
-  assert.equal(converted.schemaVersion, "usagemonitor-desktop-settings-v6");
+  assert.equal(converted.schemaVersion, "usagemonitor-desktop-settings-v7");
   assert.deepEqual(converted.unknownSpeedPolicy, { mode: "standard", customFastRatioBps: null });
   const restored = { ...converted, schemaVersion: original.schemaVersion }; delete restored.unknownSpeedPolicy;
+  delete restored.billingPolicy;
   assert.deepEqual(restored, original);
   assert.throws(() => convertDesktopSettingsV5(converted), failure("SETTINGS_VERSION"));
   assert.throws(() => convertDesktopSettingsV5({ ...input, unexpected: true }), failure("SETTINGS_INVALID"));

@@ -61,11 +61,16 @@ test("timing siblings and source-bound snapshots stay in scope without assuming 
   assert.ok(controller.includes('`source-${sourceScope}`'));
   assert.ok(worker.includes("'inference-timing-tool-free-v1'"));
   assert.ok(filesystem.includes("'timing-experiment.sqlite'"));
-  assert.ok(snapshots.includes('`model-performance-snapshot-v6-${source}.json`'));
+  assert.ok(snapshots.includes('`model-performance-snapshot-v8-${source}.json`'));
   const result = select([primary, supplement, `inference-timing-v2/model-performance-snapshot-v6-${scope}.json`,
+    `inference-timing-v2/model-performance-snapshot-v7-${scope}.json`,
+    `inference-timing-v2/model-performance-snapshot-v8-${scope}.json`,
     "inference-timing-v2/model-performance-snapshot.json", "inference-timing-v2/timing-experiment.sqlite"]);
-  assert.equal(result.privateSelection.length, 5);
+  assert.equal(result.privateSelection.length, 7);
   assert.equal(issue(result, "unknown_usage_dependency"), undefined);
+  for (const version of ["v9", "v07", "v7-extra"]) {
+    assert.ok(issue(select([`inference-timing-v2/model-performance-snapshot-${version}-${scope}.json`]), "unknown_usage_dependency"));
+  }
   assert.ok(issue(result, "timing_conversion_review"));
 });
 

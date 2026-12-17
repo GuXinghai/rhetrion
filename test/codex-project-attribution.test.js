@@ -1,4 +1,5 @@
-import { mkdtemp, mkdir, writeFile } from "./helpers/windows-source-fixture.js";
+import { mkdtemp, mkdir, sourceFixtureFile, writeFile } from "./helpers/windows-source-fixture.js";
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { readFile, rm, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,6 +12,7 @@ import { refreshLocalIndex } from "../src/local-index-refresh.js";
 import { openLocalIndexStore } from "../src/local-index-store.js";
 import { readLocalIndexWorkUsage } from "../src/local-index-work-usage.js";
 import { queryWorkUsageSnapshot } from "../src/reporting/index.js";
+import { enrichWorkUsageRows } from "../src/work-usage-display.js";
 
 const id = n => `${n}0000000-0000-4000-8000-000000000000`;
 const at = "2026-10-01T12:00:00.000Z";
@@ -116,6 +118,98 @@ test("nearest explicit parent wins, while own projectless, conflicts and incompl
   assert.equal(resolve(id(7), location).project, undefined);
 });
 
+test("Sidechat ownership needs matching scopes and cannot replace direct or conflicting evidence", () => {
+  const threads = new Map([[id(1), { kind: "project", projectId: "a" }]]);
+  const scopeByThread = new Map([[id(1), 1], [id(2), 2], [id(3), 1]]);
+  const resolve = createCodexWorkUsageProjectResolver({
+    memberships: { threads, projects: new Map([["a", { name: "A" }]]) },
+    relations: new Map([[id(2), { ancestryKnown: true, root: id(2), ancestors: [] }],
+      [id(3), { ancestryKnown: true, root: id(2), ancestors: [id(2)] }]]),
+    sideChats: new Map([[id(2), id(1)]]), scopeByThread, digest: (_, key) => key,
+  });
+  for (const scope of [null, 2]) {
+    scopeByThread.set(id(2), scope);
+    assert.equal(resolve(id(2)), null);
+    assert.equal(resolve(id(3)), null);
+  }
+  scopeByThread.set(id(2), 1);
+  assert.equal(resolve(id(2)).project, "a");
+  assert.equal(resolve(id(3)).project, "a");
+  threads.set(id(2), { kind: "unknown" });
+  assert.equal(resolve(id(2)), null);
+  assert.equal(resolve(id(3)), null);
+  threads.set(id(2), { kind: "non_project" });
+  assert.equal(resolve(id(2)).project, "non-project");
+  assert.equal(resolve(id(3)).project, "non-project");
+});
+
+test("verified Sidechats keep separate rows, workers and prices through replay", async t => {
+  const f = await homeFixture(t);
+  const state = join(f.root, "state");
+  createWindowsFilesystemAdapter().ensureDirectory(state);
+  const indexFile = join(state, "index.sqlite"), secretFile = join(state, "local-unified-index-device-salt-v1");
+  const registry = new DatabaseSync(sourceFixtureFile(join(f.home, ".codex-global-state.sqlite")));
+  try {
+    registry.exec("PRAGMA user_version=1; CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key)) WITHOUT ROWID");
+    const put = registry.prepare("INSERT INTO settings VALUES('global',?,?)");
+    put.run("local-projects", JSON.stringify({ a: { id: "a", name: "A", rootPaths: [] } }));
+    put.run("thread-project-assignments", JSON.stringify({ [id(1)]: { projectKind: "local", projectId: "a" } }));
+    put.run("projectless-thread-ids", JSON.stringify([id(8)]));
+  } finally { registry.close(); }
+  const metadata = new DatabaseSync(sourceFixtureFile(join(f.home, "state_5.sqlite")));
+  try {
+    metadata.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, thread_source TEXT, attached_thread_parent_id TEXT, creator_account_id TEXT, creator_user_id TEXT)");
+    const put = metadata.prepare("INSERT INTO threads VALUES(?,'user',?,?,?)");
+    for (let n = 1; n <= 9; n++) {
+      const uuid = id(n), meta = header(uuid, f.root, n === 3 ? id(2) : null);
+      meta.payload.history_mode = "paginated";
+      // 4 is a plain fork, 5 has a conflicting fork witness, 6 and 7 fail ownership.
+      if (![1, 3, 8].includes(n)) meta.payload.forked_from_id = [5, 9].includes(n) ? id(8) : id(1);
+      put.run(uuid, [1, 3, 4, 8].includes(n) ? null : n === 9 ? id(8) : id(1),
+        n === 6 ? "other" : "synthetic", n === 7 ? null : "owner");
+      const tokens = { input_tokens: 100, cached_input_tokens: 0, cache_write_input_tokens: 0,
+        output_tokens: 0, reasoning_output_tokens: 0, total_tokens: 100 };
+      const path = await f.source(uuid);
+      await writeFile(path, [meta,
+        { timestamp: at, type: "turn_context", payload: { cwd: f.root, model: "gpt-5.6-sol", effort: "high" } },
+        { timestamp: at, type: "token_usage_record", payload: {
+          thread_id: uuid, turn_id: "synthetic-turn", response_id: `synthetic-${n}`,
+          usage: tokens, turn_token_usage: tokens } },
+      ].map((record, ordinal) => JSON.stringify({ ...record, ordinal })).join("\n") + "\n");
+    }
+  } finally { metadata.close(); }
+  const inspect = async () => {
+    await refreshLocalIndex({ codexHome: f.home, indexFile, secretFile, workerCount: 1 });
+    const database = openLocalIndexStore(indexFile, { readOnly: true });
+    try {
+      const work = await readLocalIndexWorkUsage({ database, indexFile, secretFile, codexHome: f.home,
+        nowMs: Date.parse(at) + 60_000, resolveProject: async () => null });
+      return Object.values(work.periods.all.snapshots)[0];
+    } finally { database.close(); }
+  };
+  const s = await inspect(), thread = n => s.threadLookup[id(n)];
+  const side = thread(2);
+  assert.equal(s.threadFamilies[side], side);
+  assert.equal(s.threadFamilies[thread(3)], side);
+  assert.deepEqual(Object.keys(s.display.threads).filter(t => s.display.threads[t].sideChat).sort(), [side, thread(9)].sort());
+  const project = n => s.cells.find(c => c.threads[0] === thread(n)).projects[0];
+  assert.match(project(1), /^[a-f0-9]{64}$/u);
+  assert.equal(project(2), project(1));
+  assert.equal(project(3), project(1));
+  for (const n of [4, 5, 6, 7]) assert.equal(project(n), "unassigned");
+  assert.equal(project(9), "non-project");
+  const report = queryWorkUsageSnapshot(s, { grouping: "thread", sort: "tokens", offset: 0, pageSize: 100 });
+  assert.equal(report.totals.events, 9);
+  assert.equal(report.totals.tokens, 900);
+  assert.equal(report.rows.length, 8);
+  assert.equal(report.rows.find(r => r.id === side).tokens, 200);
+  assert.equal(report.rows.find(r => r.id === thread(1)).tokens, 100);
+  const display = await enrichWorkUsageRows({ result: s, rows: report.rows, codexHome: f.home });
+  assert.equal(display[side].sideChat, true);
+  assert.equal(display[thread(1)].sideChat, undefined);
+  assert.deepEqual((await inspect()).cells, s.cells);
+});
+
 test("source ancestry bounds deep chains and per-thread source counts", async t => {
   const f = await homeFixture(t);
   const chainId = n => `${n.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`;
@@ -186,7 +280,7 @@ test("stored facts classify non-Git projects and nested workers without rewritin
   const b = Object.entries(snapshot.display.projects).find(([, p]) => p.name === "Synthetic project B")[0];
   const amounts = Object.fromEntries(query.rows.map(r => [r.id, r.tokens]));
   assert.deepEqual(amounts, { [a]: 300, [b]: 100, "non-project": 100, unassigned: 100 });
-  assert.equal(snapshot.metadata.resolverVersion, "work-location-v5-codex-project-membership");
+  assert.equal(snapshot.metadata.resolverVersion, "work-location-v6-codex-attachments");
   assert.deepEqual(await readFile(indexFile), before);
   assert.deepEqual(await readFile(metadataFile), metadataBefore);
   assert.deepEqual(await Promise.all(records.map(p => readFile(p))), sourceBefore);

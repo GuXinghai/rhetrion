@@ -4323,8 +4323,8 @@ export class LocalCompanionClient {
     }
   }
 
-  async refresh() {
-    return fetchJson(this.fetchImpl, `${LOCAL_ROOT}/refresh/overview`, {
+  async refresh({ quotaOnly = false } = {}) {
+    return fetchJson(this.fetchImpl, quotaOnly ? `${LOCAL_ROOT}/refresh/quick` : `${LOCAL_ROOT}/refresh/overview`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

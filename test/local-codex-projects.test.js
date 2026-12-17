@@ -1,8 +1,9 @@
-import { writeSourceFixture as writeFile } from './helpers/windows-source-fixture.js';
+import { writeSourceFixture as writeFile, sourceFixtureFile } from './helpers/windows-source-fixture.js';
+import { DatabaseSync } from "node:sqlite";
 import { createProtectedFixtureTempDirectory } from './helpers/windows-owner-only-fixture.js';
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { link, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadWindowsSourceReadBinding } from "../src/platform/windows-filesystem.js";
@@ -44,6 +45,65 @@ function baseDocument() {
     ignoredGlobalField: PRIVATE_CANARY,
   };
 }
+
+test("SQLite global membership overrides stale JSON, isolates hosts and never merges scopes", async t => {
+  let db;
+  t.after(() => db?.close());
+  const { codexHome } = await fixture(t, baseDocument());
+  const path = sourceFixtureFile(join(codexHome, ".codex-global-state.sqlite"));
+  db = new DatabaseSync(path);
+  db.exec("PRAGMA user_version=1; CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key)) WITHOUT ROWID");
+  const put = db.prepare("INSERT OR REPLACE INTO settings VALUES(?,?,?)");
+  const data = baseDocument();
+  data["thread-project-assignments"] = {
+    [REMOTE_THREAD]: { projectId: "local-example", projectKind: "local" },
+    [PROJECTLESS_THREAD]: { projectId: "local-example", projectKind: "local" },
+  };
+  data["thread-project-membership-host-ids"] = { [REMOTE_THREAD]: "remote", [PROJECTLESS_THREAD]: "local" };
+  data["projectless-thread-ids"] = [CONFLICT_THREAD];
+  for (const [key, value] of Object.entries(data)) put.run("global", key, JSON.stringify(value));
+  put.run("atom", "thread-project-assignments", JSON.stringify(baseDocument()["thread-project-assignments"]));
+  put.run("global", "unrelated", "invalid");
+  const before = await readFile(path);
+  const actual = await readCodexLocalProjectMemberships(codexHome);
+  assert.equal(actual.status, "available");
+  assert.equal(actual.threads.has(PROJECT_THREAD), false);
+  assert.equal(actual.threads.get(REMOTE_THREAD).kind, "unknown");
+  assert.equal(actual.threads.get(PROJECTLESS_THREAD).kind, "project");
+  assert.equal(actual.threads.get(CONFLICT_THREAD).kind, "non_project");
+  assert.deepEqual(await readFile(path), before);
+  for (const bad of ['{"a":1,"a":2}', 'null', '{', ' '.repeat(8 * 1024 * 1024 + 1)]) {
+    put.run("global", "thread-project-assignments", bad);
+    assert.equal((await readCodexLocalProjectMemberships(codexHome)).status, "unavailable");
+  }
+  put.run("global", "thread-project-assignments", "{}");
+  db.exec("PRAGMA user_version=2");
+  assert.equal((await readCodexLocalProjectMemberships(codexHome)).status, "unavailable");
+});
+
+test("a damaged SQLite file or lone sidecar blocks fallback to older JSON", async t => {
+  for (const suffix of ["", "-wal"]) {
+    const { codexHome } = await fixture(t, baseDocument());
+    await writeFile(join(codexHome, ".codex-global-state.sqlite" + suffix), "invalid");
+    assert.equal((await readCodexLocalProjectMemberships(codexHome)).status, "unavailable");
+  }
+});
+
+test("global membership observes committed WAL rows only and refuses a multiply linked database", async t => {
+  const { codexHome } = await fixture(t, baseDocument());
+  const path = sourceFixtureFile(join(codexHome, ".codex-global-state.sqlite"));
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA journal_mode=WAL; PRAGMA user_version=1; CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key)) WITHOUT ROWID");
+    db.prepare("INSERT INTO settings VALUES('global','projectless-thread-ids',?)").run(JSON.stringify([PROJECT_THREAD]));
+    db.exec("BEGIN; UPDATE settings SET value='[]'");
+    const result = await readCodexLocalProjectMemberships(codexHome);
+    assert.equal(result.threads.get(PROJECT_THREAD)?.kind, "non_project");
+    db.exec("ROLLBACK");
+  } finally { db.close(); }
+  await link(path, join(codexHome, "linked.sqlite"));
+  assert.equal((await readCodexLocalProjectMemberships(codexHome)).status, "unavailable");
+});
 
 test("reads explicit local project and projectless membership without leaking other global state", async t => {
   const { codexHome, file } = await fixture(t, baseDocument());

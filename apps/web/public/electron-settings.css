@@ -450,6 +450,13 @@
   display: none;
 }
 
+.settings-billing-controls {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+}
+.settings-billing-controls .settings-switch-track { flex-shrink: 0; }
+
 .settings-switch {
   display: inline-flex;
   align-items: center;
@@ -979,7 +986,7 @@ main .settings-window[data-dashboard-page] { width: 100%; margin: 0; padding: 0 
 .settings-window .window-background-controls .background-rgb input:not([type="range"]):not([type="color"]) { width: 7ch; }
 .settings-window .settings-auto-update-row > .settings-switch { justify-self: end; grid-column: 1 / -1; }
 .settings-window .settings-tray-grid { display: grid; grid-template-columns: 1fr; }
-.settings-window .settings-tray-group { display: flex; flex-direction: column; align-items: stretch; gap: 16px; }
+.settings-window .settings-tray-group { display: flex; flex-direction: column; align-items: stretch; gap: 16px; border-top: 0; }
 .settings-window .settings-tray-group legend { padding: 0; font-weight: 700; }
 .settings-window .settings-tray-group > .settings-field,
 .settings-window .settings-tray-checkbox { display: flex; justify-content: space-between; align-items: center; width: 100%; gap: 20px; }

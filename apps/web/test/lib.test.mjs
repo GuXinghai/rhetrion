@@ -2407,6 +2407,9 @@ test("local refresh uses the closed same-origin contract and exposes polling", a
   assert.equal(calls[1].options.method, "POST");
   assert.equal(calls[2].url, "/api/local/refresh");
   assert.equal(calls[2].options.method, undefined);
+  await client.refresh({ quotaOnly: true });
+  assert.equal(calls[3].url, "/api/local/refresh/quick");
+  assert.deepEqual(calls[3].options, calls[0].options);
 });
 
 test("local health exposes the content-free preparation mode", async () => {
