@@ -19,7 +19,8 @@ async function rendererProbe() {
   let server, window;
   try {
     await app.whenReady();
-    const files = new Set(["styles.css", "window-background.css", "weekly-api-chart.js", "weekly-api-intervals.js", "localization.js", "i18n.generated.js"]);
+    const files = new Set(["styles.css", "window-background.css", "weekly-api-chart.js", "weekly-api-intervals.js",
+      "overview-workload.js", "codex-catalog.generated.js", "localization.js", "i18n.generated.js"]);
     server = http.createServer((request, response) => {
       const name = new URL(request.url, "http://127.0.0.1").pathname.slice(1);
       if (name === "") {
@@ -38,6 +39,17 @@ async function rendererProbe() {
     await window.webContents.executeJavaScript(`(async () => {
       const {mountWeeklyApiChart} = await import('/weekly-api-chart.js');
       const {translate} = await import('/localization.js');
+      const {renderOverviewWorkload} = await import('/overview-workload.js');
+      const overview=document.createElement('section');
+      renderOverviewWorkload(overview,{status:'available',errors:[],workHoursByWindow:{1:[],3:[],7:[]}},
+        {translate:(key,values)=>translate(key,values,'zh-Hans'),locale:'zh-CN'});
+      overview.replaceChildren(overview.querySelector('[data-workload-card="hours"]'));
+      // The allowance screen overrides the dashboard palette. Compare each
+      // control against the shared style in its own section.
+      const reference=document.querySelector('#reference').cloneNode(true);
+      reference.id='hours-reference';
+      overview.append(reference);
+      document.querySelector('.dashboard-shell').prepend(overview);
       const chart = mountWeeklyApiChart({documentRef:document,t:(key,values)=>translate(key,values,'zh-Hans'),
         formatMoney:n=>'$'+n,formatInstant:()=>'',onDetails:()=>{},onRetry:()=>{}});
       document.querySelector('#allowance-screen').append(chart.root);
@@ -61,8 +73,11 @@ async function rendererProbe() {
             document.querySelector('#window-background-layer').style.backgroundImage=
               ${JSON.stringify(background === "image" ? "linear-gradient(120deg,#f0f9ff,#f5f3ff)" : "none")};
           })()`);
-          for (const mode of ["time", "quota"]) {
-            await window.webContents.executeJavaScript(`document.querySelector('#weekly-api-view-${mode}').click()`);
+          const hours = days => `[data-work-hours-days="${days}"]`;
+          const time = "#weekly-api-view-time", quota = "#weekly-api-view-quota";
+          for (const [mode, other] of [[time, quota], [quota, time],
+            [hours(1), hours(3)], [hours(3), hours(7)], [hours(7), hours(1)]]) {
+            await window.webContents.executeJavaScript(`document.querySelector('${mode}').click()`);
             window.webContents.focus();
             for (const type of ["keyDown", "keyUp"]) {
               await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
@@ -73,16 +88,16 @@ async function rendererProbe() {
             // Await Chromium's input acknowledgement; sendInputEvent plus a fixed
             // delay can sample the previous hover in a hidden window.
             const point = await window.webContents.executeJavaScript(`(() => {
-              document.querySelector('#weekly-api-view-${mode}').focus({preventScroll:true});
+              document.querySelector('${mode}').focus({preventScroll:true});
               document.getAnimations().forEach(animation=>animation.finish());
-              const r=document.querySelector('#weekly-api-view-${mode === "time" ? "quota" : "time"}').getBoundingClientRect();
+              const r=document.querySelector('${other}').getBoundingClientRect();
               return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)};
             })()`);
             // Hidden windows need an explicit frame to commit hit-test geometry.
             await window.webContents.capturePage();
             await window.webContents.debugger.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
             const state = await window.webContents.executeJavaScript(`(() => {
-              const selected=document.querySelector('#weekly-api-view-${mode}');
+              const selected=document.querySelector('${mode}');
               // Finish CSS transitions deterministically, including offscreen
               // windows where Chromium may defer their first rendered frame.
               document.getAnimations().forEach(animation=>animation.finish());
@@ -90,8 +105,9 @@ async function rendererProbe() {
                 color:s.color,background:s.backgroundColor,border:s.borderTopColor,
                 outline:s.outlineStyle,outlineWidth:s.outlineWidth,pressed:el.getAttribute('aria-pressed'),
                 text:el.textContent,hovered:el.matches(':hover')};};
-              return {selected:sample(selected),reference:sample(document.querySelector('#reference button')),
-                other:sample(document.querySelector('#weekly-api-view-${mode === "time" ? "quota" : "time"}')),
+              const reference=selected.closest('#allowance-screen, .workload-overview').querySelector('#reference button, #hours-reference button');
+              return {selected:sample(selected),reference:sample(reference),
+                other:sample(document.querySelector('${other}')),
                 focused:document.activeElement===selected};
             })()`);
             results.push({ width, theme, background, mode, state });
@@ -110,7 +126,7 @@ async function rendererProbe() {
   }
 }
 
-test("time/quota controls retain visible ink, selection, hover and focus with custom backgrounds", {
+test("time, quota and work-hour controls retain visible ink, selection, hover and focus with custom backgrounds", {
   skip: process.platform !== "win32" || process.arch !== "x64",
   timeout: 30_000,
 }, async () => {
@@ -122,7 +138,7 @@ test("time/quota controls retain visible ink, selection, hover and focus with cu
     await promisify(execFile)(electron, [script, fileURLToPath(new URL("../../../", import.meta.url)), temporary],
       { env: environment, windowsHide: true, timeout: 25_000, maxBuffer: 64 * 1024 });
     const results = JSON.parse(await readFile(join(temporary, "result.json"), "utf8"));
-    assert.equal(results.length, 32);
+    assert.equal(results.length, 80);
     for (const { width, theme, background, mode, state } of results) {
       const context = `${width}/${theme}/${background}/${mode} ${JSON.stringify(state)}`;
       for (const key of ["color", "background", "border"]) {

@@ -3993,10 +3993,8 @@ html[data-theme="dark"] {
 .workload-card-header + .workload-remaining { margin-top:16px; }
 .workload-current-plan { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 7px; margin:0 0 0 auto; color:var(--neutral-muted); font-size:13px; }
 .workload-current-plan strong { color:var(--neutral-ink); }
-.workload-hours-windows { display:inline-flex; gap:2px; padding:3px; border:1px solid var(--neutral-line); border-radius:9px; }
-.workload-hours-windows button { min-height:30px; padding:4px 8px; border:0; border-radius:6px; background:transparent; color:var(--neutral-muted); font:inherit; white-space:nowrap; }
-.workload-hours-windows button[aria-pressed="true"] { background:var(--neutral-ink); color:var(--neutral-surface); }
-@media(pointer:coarse) { .workload-hours-windows button { min-width:44px; min-height:44px; } }
+.dashboard-shell .workload-hours-windows > button { min-height:30px; padding:4px 8px; white-space:nowrap; }
+@media(pointer:coarse) { .dashboard-shell .workload-hours-windows > button { min-width:44px; min-height:44px; } }
 .workload-hours-row { display:grid; grid-template-columns:76px minmax(0,1fr) 94px; gap:12px; align-items:center; margin:25px 0; }
 .workload-hours-row strong { text-align:end; font-size:15px; white-space:nowrap; font-variant-numeric:tabular-nums; }
 .workload-hour-track { height:9px; border-radius:5px; overflow:hidden; background:var(--neutral-track); }

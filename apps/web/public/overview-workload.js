@@ -164,7 +164,7 @@ export function renderOverviewWorkload(root,data,{translate:t,locale="en-US",cur
   const view=views.get(root)??{open:false,page:0};
   views.set(root,view);
   const buttons=[];
-  const choices=windowResults?node("div","workload-hours-windows"):null;
+  const choices=windowResults?node("div","segmented-control workload-hours-windows"):null;
   if(choices){
     choices.setAttribute("role","group");
     choices.setAttribute("aria-label",t("workload.estimateWindow"));
