@@ -1,5 +1,9 @@
 import { SIGMAS, createWeeklyApiSmoother, intervalAt, quotaAxisLayout, quotaWeeklyUsdAverage, weeklyApiDomain } from './weekly-api-intervals.js';
 
+// [ceiling, divisions] repeats at each power of ten.
+const usdTicks = [[1,5],[1.2,6],[1.5,6],[2,5],[2.5,5],[3,6],[3.5,7],
+  [4,4],[4.5,6],[5,5],[6,6],[7,7],[8,4],[9,6],[10,5]];
+
 export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onDetails,onRetry}){
   const make=(tag,cls,text)=>{const el=documentRef.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el;};
   const root=make('section','weekly-api-primary dashboard-section');root.id='weekly-api-primary';
@@ -119,18 +123,25 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
     return `${range} · ${amount}`;
   }
 
-  function drawQuota(){
-    let maximum=1;
-    for(const row of quotaRows)if(row.reason===null)maximum=Math.max(maximum,row.weeklyUsd);
-    const magnitude=10**Math.floor(Math.log10(maximum/4));
-    const step=Math.ceil(maximum/4/magnitude)*magnitude;
-    const y=value=>chartBottom-value/(step*4)*218;
-    const money=new Intl.NumberFormat(documentRef.documentElement.lang||'en',{notation:'compact',maximumFractionDigits:2});
-    for(let i=0;i<=4;i++){
-      const amount=i*step,yy=y(amount);
+  function drawUsdAxis(plotted){
+    let peak=null;
+    for(const row of plotted)if(row.reason===null)peak=Math.max(peak??0,row.weeklyUsd);
+    if(peak===null)return null;
+    const target=peak===0?1:peak*1.05;
+    const unit=10**Math.floor(Math.log10(target));
+    const [factor,divisions]=usdTicks.find(([limit])=>limit*unit>=target)??usdTicks.at(-1);
+    const ceiling=factor*unit;
+    const y=value=>chartBottom-value/ceiling*218;
+    const money=new Intl.NumberFormat(documentRef.documentElement.lang||'en',{notation:'compact',maximumSignificantDigits:3});
+    for(let i=0;i<=divisions;i++){
+      const amount=ceiling*(i/divisions),yy=y(amount);
       svg.append(ns('line',{x1:62,x2:width-14,y1:yy,y2:yy,class:'weekly-api-grid'}),
         ns('text',{x:54,y:yy+4,'text-anchor':'end'},`$${money.format(amount)}`));
     }
+    return y;
+  }
+
+  function drawQuota(y){
     const percent=new Intl.NumberFormat(documentRef.documentElement.lang||'en',{style:'percent',maximumFractionDigits:1});
     let lastTick=-Infinity;
     const lastSpan=quotaLayout.spans.at(-1);
@@ -235,14 +246,8 @@ export function mountWeeklyApiChart({documentRef,t,formatMoney,formatInstant,onD
       stateRetry.disabled=loadState==='loading';
       value.textContent='—';qualifier.replaceChildren();quotaQualifier.replaceChildren();return;
     }
-    if(isQuota){drawQuota();return;}
-    const maximum=valid.reduce((v,r)=>Math.max(v,r.weeklyUsd),1)*1.08;
-    const y=v=>252-v/maximum*218;
-    for(let i=0;i<=4;i++){
-      const v=maximum*i/4,yy=y(v);
-      svg.append(ns('line',{x1:62,x2:width-14,y1:yy,y2:yy,class:'weekly-api-grid'}),
-        ns('text',{x:54,y:yy+4,'text-anchor':'end'},`$${new Intl.NumberFormat(documentRef.documentElement.lang||'en',{notation:'compact',maximumFractionDigits:1}).format(v)}`));
-    }
+    const y=drawUsdAxis(isQuota?quotaRows:valid);
+    if(isQuota){drawQuota(y);return;}
     const tickCount=width<500?1:2;
     for(let i=0;i<=tickCount;i++){
       const at=domain.start+(domain.end-domain.start)*i/tickCount;

@@ -53,6 +53,29 @@ test('sigma is display-only, remembered by period, and explicit off survives swi
  chart.update(data({projection:{status:'available',rows:[...rows]},generatedAt:new Date(start+5*hour).toISOString(),endMs:start+5*hour}));
  assert.equal(chart.reading().sigma,0);
 });
+test('both views rescale the visible peak with 5% headroom on refresh',()=>{
+ const {chart,find}=fixture();
+ const svg=chart.root.children.at(-1).children[0];
+ const ticks=()=>svg.children.filter(el=>el.tagName==='text'&&el.getAttribute('x')==='54').map(el=>el.textContent);
+ for(const [peak,top,count] of [[4000,'$4.5K',7],[4001,'$4.5K',7],[4286,'$5K',6],
+   [9500,'$10K',6],[0.41,'$0.45',7],[0,'$1',6],[4100,'$4.5K',7]]){
+  chart.update(data({projection:{status:'available',rows:[positioned(0,1,0,1,String(peak/100))]}}));
+  const labels=ticks();
+  assert.equal(labels.at(-1),top);
+  assert.equal(new Set(labels).size,count);
+  find('weekly-api-view-quota').onclick();
+  assert.deepEqual(ticks(),labels);
+  if(peak===4100){
+   assert.deepEqual(labels,['$0','$750','$1.5K','$2.25K','$3K','$3.75K','$4.5K']);
+   assert.ok(Math.abs(Number(svg.querySelector('rect').getAttribute('height'))-218*4100/4500)<1e-8);
+  }
+  find('weekly-api-view-time').onclick();
+ }
+ chart.update(data({projection:{status:'available',rows:[positioned(0,1,0,1,'1','unpriced')]}}));
+ find('weekly-api-view-quota').onclick();
+ assert.deepEqual(ticks(),[]);
+ assert.equal(svg.querySelector('rect').getAttribute('class'),'weekly-api-quota-gap');
+});
 test('quota uses the actual quota fraction and selects chronologically across cycles',()=>{
  const {chart,find,calls}=fixture();
  const first=positioned(0,1,8,11,'4.5'),half=positioned(1,1,11,11.5,'0.75'),
@@ -117,8 +140,8 @@ test('quota layout preserves reset order, fractional widths and explicit gaps',(
  chart.update(data({period:'all',projection:{status:'available',rows:list},endMs:start+6*hour}));
  find('weekly-api-view-quota').onclick();
  const svg=chart.root.children.at(-1).children[0];
- const labels=svg.children.filter(e=>e.tagName==='text').map(e=>e.textContent);
- assert.deepEqual(labels.slice(5),['95%','96%','1%','2%','3%','4%']);
+ const labels=svg.children.filter(e=>e.tagName==='text'&&e.getAttribute('y')==='281').map(e=>e.textContent);
+ assert.deepEqual(labels,['95%','96%','1%','2%','3%','4%']);
  const pick=position=>svg.listeners.pointerdown({clientX:62+position/layout.end*(900-76)});
  pick(3.5);assert.equal(chart.root.children[1].children[2].children[0].textContent,'1% → 2%');
  pick(2.5);assert.equal(chart.root.children[1].children[0].textContent,'—');
